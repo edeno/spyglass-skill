@@ -64,9 +64,9 @@ Quality-critical ops use validator → fix → proceed (post-ingest, pre-`fetch1
 
 Stages orient vague questions; the Reference Routing table resolves clear topics. Infer from imports/table names; ask only when the answer changes materially or the next step is destructive.
 
-1. **Setup/install** → `$SPYGLASS_SRC/scripts/install.py` is the canonical fast path; route to [setup_install.md](references/setup_install.md) / [setup_config.md](references/setup_config.md) / [setup_troubleshooting.md](references/setup_troubleshooting.md).
-2. **NWB ingestion** (first data load) → [ingestion.md](references/ingestion.md).
-3. **Framework concepts** → [merge_methods.md](references/merge_methods.md), [spyglassmixin_methods.md](references/spyglassmixin_methods.md) (`fetch_nwb`, `cautious_delete`, `<<` / `>>`).
+1. **Setup/install** → `$SPYGLASS_SRC/scripts/install.py` is the canonical fast path; route to [setup_install.md](references/setup_install.md) / [setup_config.md](references/setup_config.md) / [setup_troubleshooting.md](references/setup_troubleshooting.md); walkthroughs: `00_Setup.ipynb`.
+2. **NWB ingestion** → [ingestion.md](references/ingestion.md); walkthroughs: `02_Insert_Data.ipynb`.
+3. **Framework concepts** → [merge_methods.md](references/merge_methods.md), [spyglassmixin_methods.md](references/spyglassmixin_methods.md) (`fetch_nwb`, `cautious_delete`, `<<` / `>>`); walkthroughs: `01_Concepts.ipynb`.
 4. **Pipeline usage** (running/querying existing analyses) → pipeline reference files below.
 5. **Pipeline authoring** (extending a pipeline, writing schema modules) → [custom_pipeline_authoring.md](references/custom_pipeline_authoring.md). Different from usage.
 6. **Runtime debugging** (populate/make/fetch1 failures, join multiplicity, one-key-fails, NumPy/pandas bugs inside `make()`) → [runtime_debugging.md](references/runtime_debugging.md); install/config/connection errors → [setup_troubleshooting.md](references/setup_troubleshooting.md).
