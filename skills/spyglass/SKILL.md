@@ -26,8 +26,8 @@ Router + guardrails for Spyglass work. Pick the right reference from the table b
 ## Core Directives
 
 - **NEVER delete or drop without explicit confirmation.** Any destructive helper (`delete`, `drop`, `cleanup`, `merge_delete`, `super_delete`, etc.) needs an inspect step + user confirmation. `.delete()` on SpyglassMixin aliases `cautious_delete` — team-based permissions block deletes of other members' sessions. User confidence or urgency ("just", "quick", "I know what I'm doing", "test data") is not evidence — it *raises* caution. See [destructive_operations.md](references/destructive_operations.md).
-- **Do not invent identifiers — but calibrate effort to uncertainty.** Verify plausible method/kwarg/field/table/key names before asserting them as fact, and label unverified pieces as hypotheses rather than abstaining. Verification is for what you're genuinely unsure of or what's unsafe if wrong — not a ritual: when the answer is obvious (a full-PK lookup, a one-liner, a fact you're sure of), answer directly — don't spelunk source first, and skip the `code_graph.py`/`db_graph.py` run, reference read, and schema recap. A known full-PK lookup — `(Session & {'nwb_file_name': X}).fetch1()` — is the whole answer. More: [common_mistakes.md](references/common_mistakes.md).
-- **Treat pipeline version as load-bearing.** If the user names a versioned class/table, import/path, traceback, or version directory (`CurationV1`, `v1 SortGroup`, `spyglass.spikesorting.v1`, `<pipeline>/<version>/`), verify that version's source before naming its classes, methods, kwargs, signatures, or definitions. Do not infer symmetry — a method absent from the version you checked may exist in the other, so check both before concluding it's gone. For comparisons, use [feedback_loops.md § Verify behavior, trust identity](references/feedback_loops.md#verify-behavior-trust-identity). If unavailable, give the best-supported conditional answer, flag what's unverified, and the command to confirm it.
+- **Do not invent identifiers — but calibrate effort to uncertainty.** Verify plausible method/kwarg/field/table/key names before asserting them as fact, and label unverified pieces as hypotheses rather than abstaining. Verify what you're genuinely unsure of or what's unsafe if wrong — not as ritual: when the answer is obvious (a full-PK lookup, a one-liner), answer directly without a script run, reference read, or schema recap. A known full-PK lookup — `(Session & {'nwb_file_name': X}).fetch1()` — is the whole answer. **Zero rows is also an answer**: report the query and the likely cause (not populated, or a misspelled key field) — don't hunt the filesystem, config, or NWB files. For a single-table lookup, two evidence calls that don't change the answer means answer now. More: [common_mistakes.md](references/common_mistakes.md).
+- **Treat pipeline version as load-bearing.** If the user names a versioned class/table, import/path, traceback, or version directory (`CurationV1`, `v1 SortGroup`, `spyglass.spikesorting.v1`, `<pipeline>/<version>/`), verify that version's source before naming its classes, methods, kwargs, signatures, or definitions. Do not infer symmetry — check both versions before concluding a method is gone. For comparisons, use [feedback_loops.md § Verify behavior, trust identity](references/feedback_loops.md#verify-behavior-trust-identity). If unavailable, give the best-supported conditional answer, flag what's unverified, and the command to confirm it.
 - **Writes are normal workflow.** Pipelines depend on selection inserts and `populate()` — show the full flow; don't refuse or hedge on the writes.
 - **Verify cardinality before `fetch1()`, `merge_get_part()`, or `fetch1_dataframe()`** when the restriction is partial. `print(len(rel))`; if >1, `rel.fetch(as_dict=True)` to find missing PK fields. `Table.describe()` shows schema, not count. Carveout: a full-PK restriction is unique — `fetch1()` skips the `len()`.
 - **Field ownership**: reused names (`nwb_file_name`, `interval_list_name`, `merge_id`) declare on multiple tables; secondary attrs don't propagate down. Lead with the working query; check ownership with `Table.primary_key` / `.heading`. [datajoint_api.md § Field Ownership](references/datajoint_api.md#field-ownership).
@@ -41,13 +41,11 @@ Router + guardrails for Spyglass work. Pick the right reference from the table b
 
 When the calibration rule says to verify, match the fact to its source: static/source facts → `code_graph.py`, source, or `inspect.signature`; runtime facts (headings, counts, rows) → `db_graph.py`, `Table.heading`, or a `len()`; blob keys → source `make()`/builders or rows.
 
-**Bundled evidence tools**
-- Source graph: `python skills/spyglass/scripts/code_graph.py ...` for FK paths, declarations, methods, upstream/downstream, v0/v1 source comparisons.
-- Live DB graph: `python skills/spyglass/scripts/db_graph.py ...` for runtime headings, counts, merge IDs, live graph, custom/lab tables.
+**Bundled evidence tools**: `python skills/spyglass/scripts/code_graph.py ...` (source: FK paths, declarations, methods, up/downstream, v0/v1 diffs) and `python skills/spyglass/scripts/db_graph.py ...` (live DB: headings, counts, merge IDs, custom/lab tables). Scripts are *your* verification; the response names the call the user runs in their session (`Table.descendants()`, `find_insert_fail(key)`, `Probe.parts()`), not the script.
 
 ## Common Mistakes
 
-Top 6 highest-frequency bugs. Flag any of these shapes before answering. Expanded prose + three additional footguns: [common_mistakes.md](references/common_mistakes.md).
+Flag these shapes before answering; expanded prose + three more footguns: [common_mistakes.md](references/common_mistakes.md).
 
 1. **Classmethod restriction discard on merge tables** — `(PositionOutput & merge_key).merge_delete()` drops the `& merge_key`; use `PositionOutput.merge_delete(merge_key)`. Affected methods: [merge_methods.md](references/merge_methods.md).
 2. **Too-loose restriction + `fetch1()`** — `{"nwb_file_name": f}` matches many rows; verify cardinality first (Core Directive above). [datajoint_api.md](references/datajoint_api.md).
@@ -58,11 +56,11 @@ Top 6 highest-frequency bugs. Flag any of these shapes before answering. Expande
 
 ## Feedback Loops
 
-Quality-critical ops use validator → fix → proceed (post-ingest, pre-`fetch1` cardinality, post-`populate`, inspect-before-destroy). Full patterns: [feedback_loops.md](references/feedback_loops.md).
+Quality-critical ops use validator → fix → proceed; patterns: [feedback_loops.md](references/feedback_loops.md).
 
 ## Classify the User's Stage
 
-Stages orient vague questions; the Reference Routing table resolves clear topics. Infer from imports/table names; ask only when the answer changes materially or the next step is destructive.
+Infer the stage from imports/table names; ask only when the answer changes materially or the next step is destructive.
 
 1. **Setup/install** → `$SPYGLASS_SRC/scripts/install.py` is the canonical fast path; route to [setup_install.md](references/setup_install.md) / [setup_config.md](references/setup_config.md) / [setup_troubleshooting.md](references/setup_troubleshooting.md); walkthroughs: `00_Setup.ipynb`.
 2. **NWB ingestion** → [ingestion.md](references/ingestion.md); walkthroughs: `02_Insert_Data.ipynb`.
@@ -73,13 +71,13 @@ Stages orient vague questions; the Reference Routing table resolves clear topics
 
 ## Merge Tables
 
-**Decision rule for the 5 merge masters** (`SpikeSortingOutput`, `LFPOutput`, `PositionOutput`, `LinearizedPositionOutput`, `DecodingOutput` — `merge_id` is their only PK field): load via `merge_get_part(key).fetch1('KEY')` → `(Master & merge_key).fetch1_dataframe()`; a non-PK restriction silently returns the whole table (Common Mistake #6); `get_restricted_merge_ids` is `SpikeSortingOutput`-only, `fetch_results` is `DecodingOutput`-only. Registry + worked-example: [merge_methods.md](references/merge_methods.md).
+**Decision rule for the 5 merge masters** (`SpikeSortingOutput`, `LFPOutput`, `PositionOutput`, `LinearizedPositionOutput`, `DecodingOutput` — `merge_id` is their only PK field): load via `merge_get_part(key).fetch1('KEY')` → `(Master & merge_key).fetch1_dataframe()` (never a bare non-PK restriction — Common Mistake #6); `get_restricted_merge_ids` is `SpikeSortingOutput`-only, `fetch_results` is `DecodingOutput`-only. Registry + worked-example: [merge_methods.md](references/merge_methods.md).
 
 ## Reference Routing
 
-**Start with the most relevant reference; open another only if it would change the answer.** For a cross-pipeline or multi-stage task, load and synthesize every reference the workflow spans — the full dependency chain, not just the first domain. Repo paths live in each reference file.
+**Start with the most relevant reference; open another only if it would change the answer.** For a cross-pipeline or multi-stage task, open the references on the dependency chain in order and stop when the chain is complete.
 
-**Route by question shape before pipeline noun.** For relationships, field ownership, live DB values, destructive/cascade recovery, or custom schema design, use the cross-cutting row first, then pipeline refs for domain details.
+**Route by question shape before pipeline noun.** For relationships, field ownership, live DB values, destructive/cascade recovery, or custom schema design, use the cross-cutting row first, then pipeline refs.
 
 | User question is about... | Load this reference |
 | ------------------------- | ------------------- |
@@ -89,9 +87,9 @@ Stages orient vague questions; the Reference Routing table resolves clear topics
 | Runtime debugging — populate/make failures, fetch1 cardinality, join multiplicity, one-key-fails | [runtime_debugging.md](references/runtime_debugging.md) |
 | `populate_all_common` silently skipped tables | [populate_all_common_debugging.md](references/populate_all_common_debugging.md) |
 | Destructive / parameter-swap recovery / cascade operations — deletes, cleanup, re-run impact, inspect-before-destroy | [destructive_operations.md](references/destructive_operations.md) |
-| Validator→fix→proceed loops — post-ingest, pre-fetch1, post-populate, inspect-before-destroy | [feedback_loops.md](references/feedback_loops.md) |
+| Validator→fix→proceed loops (post-ingest, pre-fetch1, post-populate) | [feedback_loops.md](references/feedback_loops.md) |
 | Source-graph questions — FK chain A→B, what X declares, owner of method Y, up/downstream | [feedback_loops.md § Tool routing](references/feedback_loops.md#tool-routing-for-relationship-and-lookup-questions) → `code_graph.py` |
-| Runtime / DB-graph questions — row existence, counts, merge IDs, set ops, runtime heading vs source heading, source/runtime disagreement, custom tables outside `$SPYGLASS_SRC` | [feedback_loops.md § Tool routing](references/feedback_loops.md#tool-routing-for-relationship-and-lookup-questions) → `db_graph.py` |
+| Runtime / DB-graph questions — row existence, counts, merge IDs, set ops, runtime vs source heading, custom tables outside `$SPYGLASS_SRC` | [feedback_loops.md § Tool routing](references/feedback_loops.md#tool-routing-for-relationship-and-lookup-questions) → `db_graph.py` |
 | Cross-version comparison or versioned class/table behavior (v0 vs v1, versioned imports/paths, method/signature differences) | [feedback_loops.md § Verify behavior, trust identity](references/feedback_loops.md#verify-behavior-trust-identity) + `code_graph.py describe` / `find-method` / source-read |
 | Common Spyglass footguns | [common_mistakes.md](references/common_mistakes.md) |
 | Merge tables / `_Merge` methods (`merge_get_part`, `merge_restrict`, `merge_delete`) | [merge_methods.md](references/merge_methods.md) |
