@@ -239,7 +239,7 @@ LFPOutput.merge_get_part(restriction={'nwb_file_name': f},
 LFPOutput.merge_view(restriction={'nwb_file_name': f})
 
 # Fetch a specific attribute across parts:
-LFPOutput.merge_fetch('filter_name', restriction={'nwb_file_name': f})
+LFPOutput().merge_fetch('filter_name', restriction={'nwb_file_name': f})
 ```
 
 ### Finding Part Tables
@@ -311,11 +311,14 @@ cls = PositionOutput().merge_get_parent_class("TrodesPosV1")
 
 Fetch data across all part tables. Similar to `fetch()` but works across the union of all parts. **Instance method** — call on a restricted relation or an instance, not the bare class.
 
-**Return-shape footgun.** Source returns `results[0] if len(results) == 1 else results` (`utils/dj_merge_tables.py:841`): exactly one part-fetch produces the inner object directly (a list / array / dict, depending on the `attrs` you asked for), but two-or-more parts produces a list of those objects. Don't write code that assumes either shape — branch on `isinstance(out, list)`, or restrict via `merge_get_part(...)` and call `.fetch(...)` on the resolved part directly when you need a stable return type.
+**Return-shape footgun.** `merge_fetch` extends one result list with each part's `fetch(...)` output, then returns `results[0]` when that combined list has one item (`utils/dj_merge_tables.py`, `merge_fetch`). With `as_dict=True`, zero rows returns `[]`, one row returns a dict, and multiple rows return a flat list of dicts, even when they all come from one part. Normalize that explicit format as below. Other fetch formats iterate differently (for example, fetching multiple attributes returns column arrays); do not infer nesting from the number of source parts or apply the dict-row normalization to arbitrary formats. For a stable native fetch shape, resolve a single part, guard `None`, then call its `.fetch(...)` directly.
 
 ```python
-# Preferred — explicit restriction kwarg routes the dict to each part:
-data = PositionOutput().merge_fetch(restriction={'nwb_file_name': nwb_file})
+# Explicit dict-row format and restriction, normalized to a list of rows:
+out = PositionOutput().merge_fetch(
+    restriction={'nwb_file_name': nwb_file}, as_dict=True
+)
+rows = [out] if isinstance(out, dict) else out
 
 # Or resolve through the right part directly when you know which one:
 data = (PositionOutput.TrodesPosV1 & {'nwb_file_name': nwb_file}).fetch(...)
