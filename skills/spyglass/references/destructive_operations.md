@@ -221,10 +221,10 @@ Table.ancestors()    # upstream in a Python/DataJoint session
 ```
 
 ```bash
-python skills/spyglass/scripts/db_graph.py path --down <Class>  # live DB topology
-python skills/spyglass/scripts/db_graph.py path --up <Class>
-python skills/spyglass/scripts/code_graph.py path --down <Class>  # source-only fallback
-python skills/spyglass/scripts/code_graph.py path --up <Class>
+python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" path --down <Class>  # live DB topology
+python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" path --up <Class>
+python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" path --down <Class>  # source-only fallback
+python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" path --up <Class>
 ```
 
 **Slot 5 - Qualitative direction of the change.** After enumerating the structural cascade in slots 1-4, name the *qualitative impact* the user should expect: faster vs. slower, finer vs. coarser, more vs. fewer rows, different vs. same numerical output. This is what tells the user whether to commit. Examples: raising `place_bin_size` from 2 cm to 5 cm produces ~2.5x fewer state bins in 1D (~6.25x in 2D), so fits run faster and posteriors are coarser; raising `zscore_threshold` from 2.0 to 3.0 in ripple detection produces fewer-or-equal detected ripple events (usually fewer; equal only if no events fell in the 2.0-3.0 z-score band) — a stricter cut keeps the highest-amplitude events only; upsampling position from 30 Hz to 250 Hz produces ~8x more rows in `TrodesPosV1` and larger analysis NWB files but finer-grained downstream fits. The cascade structure is necessary but not sufficient - without slot 5 the user has the mechanics but not the intuition for whether the swap is worth running.
@@ -315,7 +315,7 @@ for child in RippleParameters().descendants(as_objects=True):
     assert n == 0, f"{child.table_name} has {n} rows under this params name"
 
 # Or, for the database-graph topology view, run:
-#   python skills/spyglass/scripts/db_graph.py path --down RippleParameters
+#   python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" path --down RippleParameters
 # (db_graph.py reads from the connected DataJoint database, NOT
 # from source — see scripts/README.md for the source-vs-runtime split.)
 ```

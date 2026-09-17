@@ -58,9 +58,9 @@ See `dj_local_conf_example.json` in the repo root for a complete template. The k
 **Never `Read` or `cat` `dj_local_conf.json` or `~/.datajoint_config.json` directly** — they may contain a plaintext password. Once the password enters a tool result, it is in the model's context and can be echoed back inadvertently. Use the bundled scrub script:
 
 ```bash
-python skills/spyglass/scripts/scrub_dj_config.py
+python "$SPYGLASS_SKILL_DIR/scripts/scrub_dj_config.py"
 # Or, with an explicit path:
-python skills/spyglass/scripts/scrub_dj_config.py path/to/dj_local_conf.json
+python "$SPYGLASS_SKILL_DIR/scripts/scrub_dj_config.py" path/to/dj_local_conf.json
 ```
 
 The script masks `password`, `access_key`, `secret_key`, `token`, `credential`, `api_key`, and `auth` leaves (anywhere in the tree, including nested `stores.*` and `custom.kachery_cloud.*` sections) while preserving host / user / port / dir paths so the rest of the config is still inspectable. Header goes to stderr, scrubbed body to stdout — pipe the body into `jq` or similar without contamination.
@@ -74,7 +74,7 @@ python3 -c 'import json; d=json.load(open("dj_local_conf.json")); d.pop("databas
 
 Use these forms from the `Bash` tool (not the `Read` tool). Apply the same pattern for `~/.datajoint_config.json`. If you need to inspect `dj.config` at runtime from Python, print `{k: v for k, v in dj.config.items() if k != "database.password"}` — never bare `dict(dj.config)`.
 
-**For *validating* config resolution rather than *reading* config values**, use the skill-side triage script: `python skills/spyglass/scripts/verify_spyglass_env.py --check dj_config_loaded --check base_dir_resolved`. It confirms the resolved values without echoing secrets — the right tool when the goal is "does Spyglass see the config it should?" rather than "what's in the file?"
+**For *validating* config resolution rather than *reading* config values**, use the skill-side triage script: `python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py" --check dj_config_loaded --check base_dir_resolved`. It confirms the resolved values without echoing secrets — the right tool when the goal is "does Spyglass see the config it should?" rather than "what's in the file?"
 
 ### Generating Config Programmatically
 
@@ -176,7 +176,7 @@ The base directory can be set via (in order of precedence):
 3. **`SPYGLASS_BASE_DIR` environment variable**
 4. No default — errors if unset. The installer prompts with `~/spyglass_data/` as a suggestion, but this is not a runtime fallback
 
-Which of the tiers actually resolved the base dir on a given machine is often what you want to know when debugging "my SPYGLASS_BASE_DIR isn't what I expected." `python skills/spyglass/scripts/verify_spyglass_env.py --check base_dir_resolved` walks this exact priority order and reports the winning source.
+Which of the tiers actually resolved the base dir on a given machine is often what you want to know when debugging "my SPYGLASS_BASE_DIR isn't what I expected." `python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py" --check base_dir_resolved` walks this exact priority order and reports the winning source.
 
 ```bash
 # Environment variable approach

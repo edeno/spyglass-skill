@@ -123,7 +123,7 @@ MuaEventsV1().populate(mua_key)
 mua_times = (MuaEventsV1 & mua_key).fetch1_dataframe()   # start_time, end_time columns
 ```
 
-`MuaEventsV1` also exposes `get_speed`, `get_firing_rate`, and `create_figurl` for post-populate plotting and interactive visualization — see [figurl.md](figurl.md) for the FigURL workflow; introspect the rest with `python skills/spyglass/scripts/code_graph.py describe MuaEventsV1` (no DB or import required) — see [feedback_loops.md § Tool routing](feedback_loops.md#tool-routing-for-relationship-and-lookup-questions).
+`MuaEventsV1` also exposes `get_speed`, `get_firing_rate`, and `create_figurl` for post-populate plotting and interactive visualization — see [figurl.md](figurl.md) for the FigURL workflow; introspect the rest with `python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" describe MuaEventsV1` (no DB or import required) — see [feedback_loops.md § Tool routing](feedback_loops.md#tool-routing-for-relationship-and-lookup-questions).
 
 ## Dependency: ripple_detection
 

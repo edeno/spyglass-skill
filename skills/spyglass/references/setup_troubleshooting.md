@@ -6,7 +6,7 @@ Common errors during installation and first-run. For installation steps, see [se
 
 This file covers **install, import, config, connection, and base-dir** failures only — symptoms that surface before the user can run a normal Spyglass query at all. `populate` / `make` / `fetch1` failures, NumPy / pandas errors inside `make()`, and join-multiplicity issues belong to runtime debugging — see [runtime_debugging.md](runtime_debugging.md) and [common_mistakes.md](common_mistakes.md).
 
-When a user reports something is "not working" at install / import / connection time — a base-dir warning, a `dj.conn()` timeout, a missing-symbol `ImportError` after `git pull` — run `python skills/spyglass/scripts/verify_spyglass_env.py` first. It's a single command that checks DataJoint config, base-dir resolution and writability, subdir layout, DB connection (with a 10-second timeout so it doesn't hang), and version-pin drift. The output tells you which of those seven surfaces is actually broken before you start reading tracebacks. Pass `--json` if you want machine-parseable output; pass `--check <name>` to run one specific check.
+When a user reports something is "not working" at install / import / connection time — a base-dir warning, a `dj.conn()` timeout, a missing-symbol `ImportError` after `git pull` — run `python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py"` first. It's a single command that checks DataJoint config, base-dir resolution and writability, subdir layout, DB connection (with a 10-second timeout so it doesn't hang), and version-pin drift. The output tells you which of those seven surfaces is actually broken before you start reading tracebacks. Pass `--json` if you want machine-parseable output; pass `--check <name>` to run one specific check.
 
 ## Contents
 
@@ -27,7 +27,7 @@ When a user reports something is "not working" at install / import / connection 
 
 ## "Could not find SPYGLASS_BASE_DIR"
 
-Run `python skills/spyglass/scripts/verify_spyglass_env.py --check base_dir_resolved` first — it reports which resolution path (dj.config vs env var) the base dir did or didn't come from, before you start patching either one.
+Run `python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py" --check base_dir_resolved` first — it reports which resolution path (dj.config vs env var) the base dir did or didn't come from, before you start patching either one.
 
 The base directory is not set. Fix by setting the environment variable or adding it to your DataJoint config:
 
@@ -52,7 +52,7 @@ Or in a DataJoint config file (`~/.datajoint_config.json` if you want it global,
 2. Verify non-secret config fields: **never `Read`/`cat` `dj_local_conf.json` or `~/.datajoint_config.json` directly** — these files may contain a plaintext `database.password`, and any tool output enters the model context. Run the bundled scrub script (masks password, S3 / kachery creds, tokens):
 
     ```bash
-    python skills/spyglass/scripts/scrub_dj_config.py
+    python "$SPYGLASS_SKILL_DIR/scripts/scrub_dj_config.py"
     ```
 
     If the script isn't available in your checkout, the inline fallback — note this only strips `database.password` and still leaks any S3 store or kachery credentials:
@@ -64,7 +64,7 @@ Or in a DataJoint config file (`~/.datajoint_config.json` if you want it global,
 
     Check `database.host`, `database.user`, `database.port`, and `database.use_tls` in the scrubbed output. If the password itself is the suspected problem, have the user verify it locally — don't read it through the tool surface. Full pattern: [setup_config.md](setup_config.md) "Reading the config file safely".
 3. For remote databases: confirm TLS settings (`database.use_tls`) match server requirements
-4. Test connection with a timeout: `python skills/spyglass/scripts/verify_spyglass_env.py --check dj_connection --timeout 10` (the bare `python -c "import datajoint as dj; dj.conn()"` hangs indefinitely on an unreachable server, which is itself a useful signal — the script gives you that answer in 10 seconds).
+4. Test connection with a timeout: `python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py" --check dj_connection --timeout 10` (the bare `python -c "import datajoint as dj; dj.conn()"` hangs indefinitely on an unreachable server, which is itself a useful signal — the script gives you that answer in 10 seconds).
 
 ## "Cannot import spyglass"
 

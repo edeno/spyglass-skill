@@ -85,8 +85,8 @@ If the membership path is unresolved, inspect the declarations or use `code_grap
 
 ```bash
 # Owner = table declaring the semantic label; member = table whose keys/merge_ids the group part stores.
-python skills/spyglass/scripts/code_graph.py path --to <OwnerTable> <GroupMemberTable>
-python skills/spyglass/scripts/code_graph.py describe <GroupMemberTable> --json
+python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" path --to <OwnerTable> <GroupMemberTable>
+python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" describe <GroupMemberTable> --json
 ```
 
 Do not pass all session rows or all session merge IDs and say "filter upstream if needed"; that creates the wrong group.

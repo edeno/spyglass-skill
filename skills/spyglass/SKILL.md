@@ -21,7 +21,7 @@ allowed-tools: Read, Grep, Glob, Bash
 
 # Spyglass Data Analysis Skill
 
-Router + guardrails for Spyglass work. Pick the right reference from the table below; each reference has the details.
+Use the relevant reference below. For helper commands, set `SPYGLASS_SKILL_DIR` to this `SKILL.md` file's absolute parent directory; run from the user's working directory.
 
 ## Core Directives
 
@@ -34,7 +34,7 @@ Router + guardrails for Spyglass work. Pick the right reference from the table b
 - **Verify cardinality before `fetch1()`, `merge_get_part()`, or `fetch1_dataframe()`** when the restriction is partial. `print(len(rel))`; if >1, `rel.fetch(as_dict=True)` to find missing PK fields. `Table.describe()` shows schema, not count. Carveout: a full-PK restriction is unique — `fetch1()` skips the `len()`.
 - **Preserve query scope.** Carry every requested filter into the final result. Check field ownership and retain attributes needed by later joins/restrictions when projecting. Selection rows establish configuration; require computed rows for completed results. [Field ownership and query scope](references/datajoint_api.md#field-ownership).
 - **Environment**: detect setup; don't assume Jupyter or remote NWB.
-- **DataJoint config files**: `dj_local_conf.json` / `~/.datajoint_config.json` hold plaintext `database.password`. Don't `Read`/`cat`; run `python skills/spyglass/scripts/scrub_dj_config.py` (auto-detects; pass a path to override; masks secret leaves). Details: [setup_config.md](references/setup_config.md).
+- **DataJoint config files**: `dj_local_conf.json` / `~/.datajoint_config.json` hold plaintext `database.password`. Don't `Read`/`cat`; run `python "$SPYGLASS_SKILL_DIR/scripts/scrub_dj_config.py"` (auto-detects; pass a path to override; masks secret leaves). Details: [setup_config.md](references/setup_config.md).
 - **Source of truth**: when the skill and repo disagree, trust the repo. Cite `src/spyglass/...` (drop `src/` for pip installs; locate with `python -c "import spyglass, os; print(os.path.dirname(spyglass.__file__))"`). Notebooks are user-facing walkthroughs, not implementation authority.
 - **For analysis work, do not edit installed Spyglass source.** Source changes belong to an explicitly requested development task. Editable reinstalls keep local edits; restore a clean checkout or unmodified release to remove them.
 
@@ -44,7 +44,7 @@ When the calibration rule says to verify, match the fact to its source: static/s
 
 Each additional lookup should resolve an uncertainty that could change the answer.
 
-**Bundled evidence tools**: `python skills/spyglass/scripts/code_graph.py ...` (source: FK paths, declarations, methods, up/downstream, v0/v1 diffs) and `python skills/spyglass/scripts/db_graph.py ...` (live DB: headings, counts, merge IDs, custom/lab tables). Scripts are *your* verification; the response names the call the user runs in their session (`Table.descendants()`, `find_insert_fail(key)`, `Probe.parts()`), not the script.
+**Bundled evidence tools**: `python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" ...` (source) and `python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" ...` (live DB). Use them for verification; give users the corresponding DataJoint calls (`Table.descendants()`, `find_insert_fail(key)`, `Probe.parts()`).
 
 ## Common Mistakes
 
@@ -65,7 +65,7 @@ Quality-critical ops use validator → fix → proceed; patterns: [feedback_loop
 
 Infer the stage from imports/table names; ask only when the answer changes materially or the next step is destructive.
 
-1. **Setup/install** → `$SPYGLASS_SRC/scripts/install.py` is the canonical fast path; route to [setup_install.md](references/setup_install.md) / [setup_config.md](references/setup_config.md) / [setup_troubleshooting.md](references/setup_troubleshooting.md); walkthroughs: `00_Setup.ipynb`.
+1. **Setup/install** → run `python scripts/install.py` from the Spyglass checkout root; route to [setup_install.md](references/setup_install.md) / [setup_config.md](references/setup_config.md) / [setup_troubleshooting.md](references/setup_troubleshooting.md); walkthroughs: `00_Setup.ipynb`.
 2. **NWB ingestion** → [ingestion.md](references/ingestion.md); walkthroughs: `02_Insert_Data.ipynb`.
 3. **Framework concepts** → [merge_methods.md](references/merge_methods.md), [spyglassmixin_methods.md](references/spyglassmixin_methods.md) (`fetch_nwb`, `cautious_delete`, `<<` / `>>`); walkthroughs: `01_Concepts.ipynb`.
 4. **Pipeline usage** (running/querying existing analyses) → pipeline reference files below.

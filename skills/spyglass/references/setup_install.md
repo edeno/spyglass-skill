@@ -179,7 +179,7 @@ To generate just the DataJoint config file without creating a conda environment:
 python scripts/install.py --config-only --remote --db-host db.example.test --db-user testuser --base-dir ~/data
 ```
 
-This writes `~/.datajoint_config.json` (the global DataJoint config). The installer's `run_config_only()` / `create_database_config()` helpers in `scripts/install.py` always target the home-directory file (`scripts/install.py:1407, 3070`), not a per-project `dj_local_conf.json`. The file contains a plaintext `database.password` — never `Read` / `cat` it; use `python skills/spyglass/scripts/scrub_dj_config.py` to inspect safely. See [setup_config.md](setup_config.md) § "Reading the config file safely".
+This writes `~/.datajoint_config.json` (the global DataJoint config). The installer's `run_config_only()` / `create_database_config()` helpers in `scripts/install.py` always target the home-directory file (`scripts/install.py:1407, 3070`), not a per-project `dj_local_conf.json`. The file contains a plaintext `database.password` — never `Read` / `cat` it; use `python "$SPYGLASS_SKILL_DIR/scripts/scrub_dj_config.py"` to inspect safely. See [setup_config.md](setup_config.md) § "Reading the config file safely".
 
 ### Lab Administrator Setup
 
@@ -263,7 +263,7 @@ Post-install validation script. Run it to check your Spyglass installation:
 python scripts/validate.py
 ```
 
-**Two validators, different scopes.** `python scripts/validate.py` is the upstream post-install validator that ships in the Spyglass repo and runs the full prerequisites / env / install / config / DB / dirs / validation sweep listed below. If install completed but imports / config / base-dir / DB connection still look broken, run the skill-side script instead: `python skills/spyglass/scripts/verify_spyglass_env.py` is focused triage with timeout-bounded DB checks and per-surface `--check` options (e.g. `--check spyglass_importable`, `--check dj_config_loaded`, `--check base_dir_resolved`, `--check dj_connection --timeout 10`). Use the upstream validator for "did the install finish?"; use the skill-side script for "this surface specifically is failing."
+**Two validators, different scopes.** `python scripts/validate.py` is the upstream post-install validator that ships in the Spyglass repo and runs the full prerequisites / env / install / config / DB / dirs / validation sweep listed below. If install completed but imports / config / base-dir / DB connection still look broken, run the skill-side script instead: `python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py"` is focused triage with timeout-bounded DB checks and per-surface `--check` options (e.g. `--check spyglass_importable`, `--check dj_config_loaded`, `--check base_dir_resolved`, `--check dj_connection --timeout 10`). Use the upstream validator for "did the install finish?"; use the skill-side script for "this surface specifically is failing."
 
 **Checks performed:**
 

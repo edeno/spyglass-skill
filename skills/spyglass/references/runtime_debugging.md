@@ -87,7 +87,7 @@ Also helpful when available:
 
 If the user pastes only the final traceback line, ask for the full traceback before guessing. The real cause is typically several frames above the line they pasted.
 
-**Evidence shortcuts.** Before asking the user to paste table headings, parents, or row counts, try the bundled scripts: `python skills/spyglass/scripts/db_graph.py describe Cls --count --json` returns the runtime heading + parent / child / part adjacency + row count in one call; `python skills/spyglass/scripts/db_graph.py find-instance --class Cls --key f=v --count --json` confirms whether a specific key exists or how many rows match a partial restriction. Both run read-only against the live DB and emit JSON the user can paste back. For source-only declarations (FK definition, mixin-inherited methods), `python skills/spyglass/scripts/code_graph.py describe Cls --json` is faster and needs no DB.
+**Evidence shortcuts.** Before asking the user to paste table headings, parents, or row counts, try the bundled scripts: `python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" describe Cls --count --json` returns the runtime heading + parent / child / part adjacency + row count in one call; `python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" find-instance --class Cls --key f=v --count --json` confirms whether a specific key exists or how many rows match a partial restriction. Both run read-only against the live DB and emit JSON the user can paste back. For source-only declarations (FK definition, mixin-inherited methods), `python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" describe Cls --json` is faster and needs no DB.
 
 ## Core philosophy
 
@@ -562,7 +562,7 @@ Populate/insert the missing ancestor first, then retry.
 
 Long idle stalls (no CPU, no progress) often mean **lock contention** — another worker or an abandoned transaction is holding a MySQL lock your call is waiting on, not a slow `make()` body. But that's not the only cause: large result materialization (a `.fetch()` returning many MB of blob columns), network / server latency, and bad query shape (missing index, accidental cross-product) all look like idle hangs from the user's seat. Triage in order:
 
-1. **Rule out connectivity first.** `python skills/spyglass/scripts/verify_spyglass_env.py --check dj_connection --timeout 10` — `check_threads` itself needs a live connection and will hang the same way if the server is unreachable.
+1. **Rule out connectivity first.** `python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py" --check dj_connection --timeout 10` — `check_threads` itself needs a live connection and will hang the same way if the server is unreachable.
 2. **Check query size / shape next.** Print `len(rel)` (cheap, single COUNT) and the column list — a `.fetch()` returning thousands of rows × multiple `longblob` columns is materialization-bound, not lock-bound. Fix with `.proj()` to drop heavy columns, `limit=...`, or restricting before fetching.
 3. **Then check threads.** `AnyTable().check_threads(detailed=True)` — any `SpyglassMixin` table works because the helper lives on `HelperMixin` (`check_threads` at `utils/mixins/helpers.py:206-233`). It returns a DataFrame of live threads from `performance_schema` including lock owner / status and per-thread state — there is no explicit blocker→waiter graph, so inspect the **Lock Status** and **State** columns to infer which thread is the blocker. Coordinate with the lab before killing an abandoned transaction.
 

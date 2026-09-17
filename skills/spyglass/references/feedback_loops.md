@@ -20,7 +20,7 @@ Evidence-gathering is a feedback loop too: the question shape determines the rig
 For an unresolved table-to-table relationship, inspect the declarations or use the source graph:
 
 ```bash
-python skills/spyglass/scripts/code_graph.py path --to A B
+python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" path --to A B
 ```
 
 If no path appears, flip the endpoints before concluding there is no relationship. `code_graph.py path --to` answers dependency and FK-chain questions; `code_graph.py describe` or a source read answers declaration, method-owner, and version-specific structure questions. Reuse evidence already established for the relevant version and environment; a question's vocabulary alone does not require a tool call. Each additional lookup should resolve an uncertainty that could change the answer.
@@ -28,8 +28,8 @@ If no path appears, flip the endpoints before concluding there is no relationshi
 For live database facts, use DataJoint introspection or queries in the user's environment, or the bundled `db_graph.py`:
 
 ```bash
-python skills/spyglass/scripts/db_graph.py describe TableName --count --json
-python skills/spyglass/scripts/db_graph.py find-instance --class TableName --key field=value --count --json
+python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" describe TableName --count --json
+python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" find-instance --class TableName --key field=value --count --json
 ```
 
 Reach for this when the prompt asks how many rows exist, what values exist, which `merge_id` matches a key, what the runtime heading shows, whether source and DB disagree, or when custom/lab tables outside `$SPYGLASS_SRC` are involved.

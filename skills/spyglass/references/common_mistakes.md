@@ -116,12 +116,12 @@ The failure mode is uniform: LLMs and humans alike pattern-match from similar co
 
 ```bash
 # Does this class / method / FK actually exist? (Source identity, fast, no DB.)
-python skills/spyglass/scripts/code_graph.py describe Cls --json
-python skills/spyglass/scripts/code_graph.py find-method the_method_name --json
+python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" describe Cls --json
+python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" find-method the_method_name --json
 
 # Does this table / heading actually exist on the live server? (Runtime truth.)
-python skills/spyglass/scripts/db_graph.py describe Cls --json
-python skills/spyglass/scripts/db_graph.py find-instance --class Cls --key f=v --fields KEY
+python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" describe Cls --json
+python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" find-instance --class Cls --key f=v --fields KEY
 
 # Fallback: method body, signature, blob-key shape — things the scripts don't surface.
 grep -rn "def the_method_name" src/spyglass/
@@ -132,9 +132,9 @@ If the symbol doesn't surface in at least one of those checks, assume it doesn't
 
 **Before generating insert / fetch / populate code.** Code generation is where invented identifiers become executable damage. Run this five-step check; if any step is unavailable, mark the response a *template* and name the missing facts so the user can fill them in:
 
-1. **Verify the table / class exists.** `python skills/spyglass/scripts/code_graph.py describe <Class> --json` (source) or `python skills/spyglass/scripts/db_graph.py describe <Class> --json` (runtime).
+1. **Verify the table / class exists.** `python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" describe <Class> --json` (source) or `python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" describe <Class> --json` (runtime).
 2. **Verify primary-key fields + attribute names + types.** Same `describe` calls — the heading is in `pk_fields` / `non_pk_fields` (code-graph) or `describe.primary_key` / `describe.attributes` (db-graph). Do not write a `--key` / `insert1` dict against names you have not just read.
-3. **Verify at least one upstream key or row count.** `python skills/spyglass/scripts/db_graph.py find-instance --class <Upstream> --key f=v --count` (or `--fields KEY` for a sample). Confirms the upstream row you'll FK into actually exists for the user's session.
+3. **Verify at least one upstream key or row count.** `python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" find-instance --class <Upstream> --key f=v --count` (or `--fields KEY` for a sample). Confirms the upstream row you'll FK into actually exists for the user's session.
 4. **Verify parameter-table names + heading fields via `describe`; verify blob/dict parameter keys separately.** Spyglass parameter sets (`*Parameters`, `*Params`, `<Pipeline>Selection`) are real DataJoint tables — `describe` confirms the table exists and lists its top-level heading attributes. **It does not see inside a blob / dict parameter payload**, which is exactly where `welch_nperseg`-style hallucinations land. To verify keys nested inside a blob params dict, read the source (the pipeline's `make()` or its parameter-builder helper), the existing rows (fetch the table's *actual* blob attribute — e.g. `ripple_param_dict`, `mua_param_dict`, `model_params`, or `params`; there is no universal `param_dict` field), or the docs — those are outside what the bundled scripts surface.
 5. **If a verification step cannot run** (no DB connection, custom-class outside `$SPYGLASS_SRC` and `--import` not provided, exit-5 from `db_graph.py`): mark the generated code as a *template*, list each unverified identifier explicitly, and tell the user which facts to fill in before running. Do not present an unverified template as ready-to-run code.
 
