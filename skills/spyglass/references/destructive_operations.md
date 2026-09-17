@@ -308,7 +308,11 @@ When `update1()` *is* fine: only when nothing downstream consumes the row yet. V
 # For each child of the param table, check no rows reference this key.
 # `descendants()` returns table NAMES by default (datajoint table.py:220);
 # pass `as_objects=True` to get FreeTable objects you can restrict.
-for child in RippleParameters().descendants(as_objects=True):
+# The result includes the starting table; its own row is not downstream use.
+params = RippleParameters()
+for child in params.descendants(as_objects=True):
+    if child.full_table_name == params.full_table_name:
+        continue
     if "ripple_param_name" not in child.heading.names:
         continue  # skip descendants that don't carry this PK field
     n = len(child & {"ripple_param_name": "default"})
