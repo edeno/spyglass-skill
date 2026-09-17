@@ -77,7 +77,7 @@ If the selection was inserted against a different interval than the one you're n
 
 ## 7. Fragmenting lab-wide search with inconsistent names
 
-DataJoint restrictions are exact string matches. When lab members insert the same anatomical structure as `CA1`, `hippocampus`, `HPC`, `CA1_1`, `Hippocampus`, and `Hipp`, a query like `(Electrode & {"region_name": "CA1"})` returns only the `CA1` rows — the other five spellings are invisible. Lab-wide analyses silently return partial data, and nobody notices until someone audits row counts by hand.
+Different labels for the same anatomical structure can fragment searches. `Electrode & (BrainRegion & {"region_name": "CA1"})` selects electrodes through `BrainRegion.region_id`; labels such as `HPC` or `CA1_1` will not match that name. Restrict `region_name` on `BrainRegion`, where it is stored: `Electrode & {"region_name": "CA1"}` silently ignores the unknown field and returns all electrodes. Lab-wide analyses can otherwise return the wrong population without an error.
 
 The same splits happen with any free-form string PK field: subject names (`j16` vs `J16` vs `j1620210710`), electrode group names (`tet1` vs `tetrode_1` vs `1`), interval list names (`sleep` vs `Sleep` vs `sleep_1`), parameter-set names (`default` vs `default_v2` vs `lab_default`), experimenter names, filter names, sort-group labels. Each variant fragments a field that downstream joins and restrictions depend on.
 
