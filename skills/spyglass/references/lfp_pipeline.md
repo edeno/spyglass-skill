@@ -65,9 +65,9 @@ key = {"nwb_file_name": nwb_file,
        "lfp_electrode_group_name": "my_lfp_group",
        "target_interval_list_name": "02_r1",
        "filter_name": "LFP 0-400 Hz",
-       "filter_sampling_rate": raw_sampling_rate,
-       "target_sampling_rate": 1000}
-LFPSelection.insert1(key, skip_duplicates=True)
+       "filter_sampling_rate": raw_sampling_rate}
+# Keep selection-only settings out of the key used to resolve merge rows.
+LFPSelection.insert1({**key, "target_sampling_rate": 1000}, skip_duplicates=True)
 LFPV1.populate(key)
 
 # 3. Fetch via the merge table
@@ -146,6 +146,8 @@ from spyglass.lfp.v1 import LFPSelection, LFPV1
 - Key: `nwb_file_name`, `lfp_electrode_group_name`, `target_interval_list_name`, `filter_name`, `filter_sampling_rate`
 - Also stores: `target_sampling_rate`
 
+Keep `target_sampling_rate` in the selection insert, separate from its primary-key dictionary. Merge parts inherit `LFPV1`'s primary key, which excludes this setting; passing the whole selection row to `merge_get_part()` can exclude the matching part and return `None`.
+
 **Nyquist note on filter/sampling-rate fields.** The three sampling-rate fields interact strictly; mis-setting any one aliases real signal into the passband. The rules: `filter_sampling_rate` must match the actual sampling rate of the input the filter will be applied to (typically 20–30 kHz for raw neural recordings), `target_sampling_rate` must strictly exceed 2× the filter's high cutoff (e.g., `LFP 0-400 Hz` → target > 800; Spyglass's 1000 Hz LFP default is the canonical choice), and a downstream `LFPBandSelection` picking a band filter must choose a `filter_sampling_rate` that matches LFPV1's `target_sampling_rate` (1000 Hz), with the band's high cutoff strictly below 500 Hz (Nyquist of the LFP stream). `FirFilterParameters` keys on `(filter_name, filter_sampling_rate)` — a filter named for one rate won't apply to a stream at another rate. Picking an arbitrary `target_sampling_rate` without checking it against the filter passband is the most common mis-configuration.
 
 **Sampling-rate divisibility.** `LFPV1.make()` and `LFPBandV1.make()` use integer decimation. If your requested `target_sampling_rate` (or `lfp_band_sampling_rate` downstream) does not divide the input rate cleanly, the *actual* stored / normalized rate can differ from what you asked for. Prefer the canonical 1000 Hz, and confirm the rate that was actually used before treating the user-provided value as ground truth: after `set_lfp_band_electrodes()`, fetch the full `LFPBandSelection` key to see the normalized `lfp_band_sampling_rate`; after `LFPV1.populate()`, check `LFPV1.lfp_sampling_rate` on the computed row.
@@ -166,8 +168,8 @@ from spyglass.lfp.v1 import LFPSelection, LFPV1
 #   raw_rate = int((Raw & {"nwb_file_name": nwb_file}).fetch1("sampling_rate"))
 key = {"nwb_file_name": nwb_file, "lfp_electrode_group_name": group_name,
        "target_interval_list_name": interval_name, "filter_name": "LFP 0-400 Hz",
-       "filter_sampling_rate": 30000, "target_sampling_rate": 1000}
-LFPSelection.insert1(key, skip_duplicates=True)
+       "filter_sampling_rate": 30000}
+LFPSelection.insert1({**key, "target_sampling_rate": 1000}, skip_duplicates=True)
 LFPV1.populate(key)
 ```
 
@@ -300,14 +302,13 @@ FirFilterParameters().add_filter(
     comments="theta band for 1 kHz LFP",
 )
 
-# 2. Resolve the upstream LFPV1 entry's merge_id.
+# 2. Resolve the upstream LFPV1 entry's merge_id using only selection PK fields.
 lfp_selection_key = {
     "nwb_file_name": nwb_file,
     "lfp_electrode_group_name": "my_lfp_group",
     "target_interval_list_name": "02_r1",
     "filter_name": "LFP 0-400 Hz",
     "filter_sampling_rate": 30000,
-    "target_sampling_rate": 1000,
 }
 lfp_merge_id = LFPOutput.merge_get_part(lfp_selection_key).fetch1("merge_id")
 
