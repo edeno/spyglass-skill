@@ -59,7 +59,10 @@ LinearizedPositionV1.populate(selection_key)
 #    matches the selection key — clearer than `merge_get_part` here
 #    because the selection key already names the part. Notebook
 #    `24_Linearization.py:281` uses this form.
-merge_key = LinearizedPositionOutput.merge_restrict(selection_key).fetch1("KEY")
+linearized = LinearizedPositionOutput.merge_restrict(selection_key)
+if linearized is None:
+    raise LookupError(f"No linearized output for {selection_key}")
+merge_key = linearized.fetch1("KEY")
 linear_pos = (LinearizedPositionOutput & merge_key).fetch1_dataframe()
 # Output columns (from track_linearization.get_linearized_position):
 #   linear_position, track_segment_id, projected_x_position, projected_y_position
@@ -121,7 +124,10 @@ selection_key = {
     "track_graph_name": "6-arm-radial",
     "linearization_param_name": "default",
 }
-merge_key = LinearizedPositionOutput.merge_restrict(selection_key).fetch1("KEY")
+linearized = LinearizedPositionOutput.merge_restrict(selection_key)
+if linearized is None:
+    raise LookupError(f"No linearized output for {selection_key}")
+merge_key = linearized.fetch1("KEY")
 linear_pos = (LinearizedPositionOutput & merge_key).fetch1_dataframe()
 # Columns: linear_position, track_segment_id, projected_x_position,
 #          projected_y_position.

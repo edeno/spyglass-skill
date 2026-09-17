@@ -110,10 +110,13 @@ from spyglass.spikesorting.analysis.v1.group import (
 #    `merge_id` — `create_group` splats the dict straight into the part
 #    (`group.py:97-103`). Project the renamed column when fetching.
 nwb_file = "j1620210710_.nwb"
+unit_rows = SpikeSortingOutput.merge_restrict({"nwb_file_name": nwb_file})
 candidate_units = (
-    SpikeSortingOutput.merge_restrict({"nwb_file_name": nwb_file})
+    unit_rows
     .proj(spikesorting_merge_id="merge_id")
     .fetch("KEY", as_dict=True)
+    if unit_rows is not None
+    else []
 )
 print(len(candidate_units), "candidate unit sets")
 

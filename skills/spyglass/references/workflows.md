@@ -61,7 +61,7 @@ sessions = (Session.Experimenter & {'lab_member_name': 'Name'}).fetch('nwb_file_
 
 for s in sessions:
     results = PositionOutput.merge_restrict({'nwb_file_name': s})
-    if len(results):
+    if results is not None and len(results):
         print(f"{s}: {len(results)} position entries")
 ```
 
@@ -90,7 +90,7 @@ for row in lfp_electrodes:
         continue
     seen.add(ident)
     lfp = LFPOutput.merge_restrict(lfp_key)
-    if len(lfp):
+    if lfp is not None and len(lfp):
         print(f"Found LFP for: {lfp_key}")
 ```
 
