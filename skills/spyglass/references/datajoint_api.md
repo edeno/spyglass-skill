@@ -100,11 +100,8 @@ names, times = (Session & key).fetch('nwb_file_name', 'session_start_time')
 # Fetch with limit
 (IntervalList & key).fetch('valid_times', limit=10)
 
-# Fetch single row (errors if not exactly one)
+# Fetch single row as a dict (errors if not exactly one)
 (Session & key).fetch1()
-
-# Fetch single row as dict
-(Session & key).fetch1(as_dict=True)
 
 # Fetch primary key only
 (Session & key).fetch('KEY')

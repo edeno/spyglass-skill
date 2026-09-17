@@ -192,10 +192,10 @@ Both accept the same restriction shapes and both are classmethods — they diffe
 
 | Method | Returns | Use when |
 | --- | --- | --- |
-| `merge_restrict(restriction)` | `dj.U` — a unified view across all parts (secondary attrs become `NULL` where a part lacks them) | You don't know which part the entry lives in, or you want a single query over the whole merge. Good for `.fetch1('KEY')` when resolving a merge-master key. |
-| `merge_get_part(restriction)` | The specific part-table query (one of `PositionOutput.TrodesPosV1`, `.DLCPosV1`, etc.) | You need part-specific attributes for downstream code — fetching part-table secondary columns, joining against the part directly, or running `fetch1_dataframe()` on a source-specific result. |
+| `merge_restrict(restriction)` | `dj.U` — a unified view across all parts (secondary attrs become `NULL` where a part lacks them) | You don't know which part the entry lives in, or you want a single query over the whole merge. After confirming one row, `.fetch1('merge_id')` resolves the master identifier. |
+| `merge_get_part(restriction)` | The specific part-table query (one of `PositionOutput.TrodesPosV1`, `.DLCPosV1`, etc.) | You need part-specific attributes or a merge ID for loading through the master. The part does not inherit the upstream source's data loaders. |
 
-**For discovering a `merge_id` from upstream keys, both work** — `.fetch1('KEY')` on either returns the merge-master primary key (just `merge_id`). Pick the one whose return type matches what you do next.
+**For discovering a `merge_id` from fields exposed on the parts, both work** — after checking for one matching row, use `.fetch1('merge_id')`. A unified view can promote other attributes into its key, so `.fetch1('KEY')` is not guaranteed to contain only `merge_id`.
 
 **Failure modes differ:**
 
@@ -267,7 +267,8 @@ Fix by running the merge insert path (e.g. `PositionOutput.insert(...)`
 with the correct `part_name`) before retrying the fetch.
 
 ```python
-# Single source (default) - raises ValueError if 0 or >1 matches
+# Single source (default): None on zero sources; ValueError on multiple sources.
+# One source may still contain multiple rows.
 part = PositionOutput.merge_get_part(key)
 
 # Multiple sources allowed
@@ -279,10 +280,14 @@ part = PositionOutput.merge_get_part(key, join_master=True)
 
 **Common pattern:**
 ```python
-merge_key = PositionOutput.merge_get_part(key).fetch1("KEY")
-# Treat merge_key as an opaque restriction; don't assume it's only
-# {"merge_id": ...}. Pass it to `&`, don't read fields out of it.
-data = (PositionOutput & merge_key).fetch1_dataframe()
+part = PositionOutput.merge_get_part(key)
+if part is None:
+    print("No matching position output")
+elif len(part) != 1:
+    raise ValueError("Select one position output before loading its data")
+else:
+    merge_key = {"merge_id": part.fetch1("merge_id")}
+    data = (PositionOutput & merge_key).fetch1_dataframe()
 ```
 
 #### `merge_get_parent(restriction, join_master=False, multi_source=False) -> dj.FreeTable`
@@ -427,12 +432,12 @@ Returns the source name for a given key.
 
 ## Per-master method availability
 
-The methods above all live on the `_Merge` base — they exist on every merge master. A few helpers look similar but are defined on a **single master** and don't exist on the others. Calling them on the wrong master raises `AttributeError`.
+Merge routing lives on `_Merge`; `fetch1_dataframe()` is defined separately by the Position/LFP/Linearized masters. Resolve the part's merge ID, then call the supported master loader.
 
 | Method | Defined on | NOT available on | Replacement for the other masters |
 |--------|-----------|------------------|-----------------------------------|
 | `get_restricted_merge_ids(key, sources=..., restrict_by_artifact=..., as_dict=...)` | `SpikeSortingOutput` only (`src/spyglass/spikesorting/spikesorting_merge.py:111`) | `PositionOutput`, `LFPOutput`, `DecodingOutput`, `LinearizedPositionOutput` | Resolve with `merge_restrict(...)` or `merge_get_part(...)`; guard the possible `None` return, then `.fetch("merge_id")` |
-| `fetch_results(key)` | `DecodingOutput` only (`src/spyglass/decoding/decoding_merge.py:94`) | `PositionOutput`, `LFPOutput`, `SpikeSortingOutput`, `LinearizedPositionOutput` | Use `merge_get_part(key).fetch1_dataframe()` or `(Master & merge_key).fetch1_dataframe()` |
+| `fetch_results(key)` | `DecodingOutput` only (`src/spyglass/decoding/decoding_merge.py:94`) | `PositionOutput`, `LFPOutput`, `SpikeSortingOutput`, `LinearizedPositionOutput` | Position/LFP/Linearized masters: `(Master & merge_key).fetch1_dataframe()` after resolving one merge ID. Spike sorting: `SpikeSortingOutput().get_spike_times(merge_key)` for spike times. |
 
 The base-`_Merge` methods (`merge_view`, `merge_restrict`, `merge_get_part`, `merge_get_parent`, `merge_fetch`, `merge_populate`, `merge_delete`, `merge_delete_parent`, `extract_merge_id`, `get_source_from_key`) are the portable way to work across all five masters — reach for a per-master helper only when you are on that specific master and want its convenience shape.
 

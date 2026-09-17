@@ -74,7 +74,7 @@ Infer the stage from imports/table names; ask only when the answer changes mater
 
 ## Merge Tables
 
-**Decision rule for the 5 merge masters** (`SpikeSortingOutput`, `LFPOutput`, `PositionOutput`, `LinearizedPositionOutput`, `DecodingOutput` — `merge_id` is their only PK field): load via `merge_get_part(key).fetch1('KEY')` → `(Master & merge_key).fetch1_dataframe()` for the Position/LFP/Linearized masters (never a bare non-PK restriction — Common Mistake #6); `merge_get_part` returns `None` on zero matches. `SpikeSortingOutput` loads via `get_restricted_merge_ids`, `DecodingOutput` via `fetch_results` — neither has `fetch1_dataframe`. Registry + worked-example: [merge_methods.md](references/merge_methods.md).
+**Decision rule for the 5 merge masters** (`SpikeSortingOutput`, `LFPOutput`, `PositionOutput`, `LinearizedPositionOutput`, `DecodingOutput` — `merge_id` is their only PK field): resolve one merge ID with `merge_get_part(key)` before `(Master & merge_key).fetch1_dataframe()` for the Position/LFP/Linearized masters; guard the possible `None` return. Never use a bare non-PK restriction (Common Mistake #6). `SpikeSortingOutput` resolves IDs with `get_restricted_merge_ids`, then loads via `get_spike_times`; `DecodingOutput` uses `fetch_results` — neither has `fetch1_dataframe`. Registry + worked-example: [merge_methods.md](references/merge_methods.md).
 
 ## Reference Routing
 
