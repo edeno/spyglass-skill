@@ -93,7 +93,7 @@ Do not pass all session rows or all session merge IDs and say "filter upstream i
 
 ## Worked example
 
-Group three sorted-unit sets into one `SortedSpikesGroup`, then point a sorted-spikes decoding run at it.
+Group the session's sorted-unit sets into one `SortedSpikesGroup`, then point a sorted-spikes decoding run at it. This example applies a unit-label filter; it does not select a brain region or cell type.
 
 ```python
 from spyglass.common import Session
@@ -125,7 +125,7 @@ print(len(candidate_units), "candidate unit sets")
 filter_name = "exclude_noise"
 
 # 3. Inspect before write — is the group name already taken?
-group_name = "ca1_pyramidals_for_decoding"
+group_name = "session_units_exclude_noise"
 existing = SortedSpikesGroup & {
     "nwb_file_name": nwb_file,
     "sorted_spikes_group_name": group_name,

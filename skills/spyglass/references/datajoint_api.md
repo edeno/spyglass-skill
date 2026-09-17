@@ -319,6 +319,26 @@ populated = MyComputed & (
 ).proj()
 ```
 
+### Preserve scope through the final query
+
+Carry each requested condition to the final result: session, interval, anatomical region, parameter set, and completion status are separate constraints. A selection row only records configuration; restrict by the computed table when the user asks for completed analyses.
+
+Projection must retain the attributes needed by the *next* restriction or join. Bare `.proj()` keeps primary-key fields only. That works for the selection-to-computed restriction above, but can discard a secondary field needed to identify sessions afterward:
+
+```python
+# Generic schema: MySelection has analysis_id as its PK and
+# nwb_file_name + interval_list_name as secondary attributes.
+# MyComputed inherits analysis_id from MySelection.
+completed_selections = (
+    MySelection & {"interval_list_name": interval_name}
+) & MyComputed
+
+# Keep the session field explicitly when restricting Session.
+sessions = Session & completed_selections.proj("nwb_file_name")
+```
+
+Here, `completed_selections.proj()` alone would lose `nwb_file_name`. With no shared attributes, a restriction by a nonempty relation keeps every row on the left. A query running without error is therefore insufficient evidence that it preserves the intended scope.
+
 ### Sub-restriction vs. natural-join restriction
 
 Two shapes both work for "downstream rows whose upstream-secondary-attribute matches X":

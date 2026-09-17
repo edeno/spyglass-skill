@@ -16,6 +16,8 @@ For tutorial flow, see `notebooks/11_Spike_Sorting_Analysis.ipynb`; for schema/A
 
 Groups units across sort groups for downstream analysis (decoding, population analysis).
 
+A group contains the entries supplied to it. Its name does not select a brain region, interval, or experimental condition; derive the intended members before creating the group. See [group_tables.md § Semantic subsets before create_group](group_tables.md#semantic-subsets-before-create_group).
+
 ```python
 from spyglass.spikesorting.analysis.v1.group import SortedSpikesGroup, UnitSelectionParams
 ```
@@ -38,8 +40,9 @@ from spyglass.spikesorting.analysis.v1.group import SortedSpikesGroup, UnitSelec
 # `SpikeSortingOutput.proj(spikesorting_merge_id='merge_id')`
 # (`spikesorting/analysis/v1/group.py:97-103`). Each entry must
 # therefore use the renamed key, NOT raw `merge_id`.
+# `merge_ids` must already identify the intended subset.
 SortedSpikesGroup().create_group(
-    group_name='HPC_02_r1',
+    group_name='selected_unit_sets',
     nwb_file_name=nwb_file,
     unit_filter_params_name='all_units',
     keys=[{"spikesorting_merge_id": merge_id} for merge_id in merge_ids],
