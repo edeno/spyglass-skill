@@ -93,35 +93,34 @@ Do not pass all session rows or all session merge IDs and say "filter upstream i
 
 ## Worked example
 
-Group the session's sorted-unit sets into one `SortedSpikesGroup`, then point a sorted-spikes decoding run at it. This example applies a unit-label filter; it does not select a brain region or cell type.
+Group a session's v1 sorted-unit sets at a selected curation into one `SortedSpikesGroup`, then point a sorted-spikes decoding run at it. This example applies a unit-label filter; it does not select a brain region or cell type.
 
 ```python
-from spyglass.common import Session
 from spyglass.spikesorting.spikesorting_merge import SpikeSortingOutput
 from spyglass.spikesorting.analysis.v1.group import (
     SortedSpikesGroup,
     UnitSelectionParams,
 )
 
-# 1. Discover the merge keys for the unit sets you want to group.
-#    `SortedSpikesGroup.Units` FKs `SpikeSortingOutput.proj(
-#    spikesorting_merge_id='merge_id')` (`spikesorting/analysis/v1/group.py:100-103`),
-#    so each `keys` entry must carry `spikesorting_merge_id`, NOT
-#    `merge_id` — `create_group` splats the dict straight into the part
-#    (`group.py:97-103`). Project the renamed column when fetching.
+# 1. Resolve through the v1 selection tables: the CurationV1 merge part
+#    has sorting_id + curation_id, but no nwb_file_name. A bare
+#    merge_restrict session filter therefore cannot find these rows.
 nwb_file = "j1620210710_.nwb"
-unit_rows = SpikeSortingOutput.merge_restrict({"nwb_file_name": nwb_file})
-candidate_units = (
-    unit_rows
-    .proj(spikesorting_merge_id="merge_id")
-    .fetch("KEY", as_dict=True)
-    if unit_rows is not None
-    else []
+curation_id = 0  # Initial curation; choose the intended curation for your analysis.
+merge_ids = SpikeSortingOutput().get_restricted_merge_ids(
+    {"nwb_file_name": nwb_file, "curation_id": curation_id},
+    sources=["v1"],
+    restrict_by_artifact=False,  # Session-wide lookup, no artifact-interval filter.
 )
+# The group part uses the renamed FK; pass only the member identifier.
+candidate_units = [{"spikesorting_merge_id": mid} for mid in merge_ids]
 print(len(candidate_units), "candidate unit sets")
+if not candidate_units:
+    raise ValueError("No matching v1 unit sets; inspect the selection before creating a group")
 
 # 2. Pick a parameter row that tells the group how to filter labels.
 #    UnitSelectionParams ships defaults like "all_units" and "exclude_noise".
+UnitSelectionParams().insert_default()  # Ensure defaults exist on a fresh database.
 filter_name = "exclude_noise"
 
 # 3. Inspect before write — is the group name already taken?
