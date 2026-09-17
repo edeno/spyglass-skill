@@ -81,7 +81,8 @@ nwb_copy_file_name = "mediumnwb20230802_.nwb"
 #    `fetch1` zero rows.
 candidate_pos = (PositionOutput.TrodesPosV1 & {
     "nwb_file_name": nwb_copy_file_name,
-}).fetch("KEY", as_dict=True)
+}).fetch("merge_id", "interval_list_name", "trodes_pos_params_name", as_dict=True)
+# The merge part's KEY contains only merge_id; fetch discovery fields explicitly.
 # Pick the row whose (interval_list_name, trodes_pos_params_name)
 # tuple matches the run epoch + processing variant you want. For the
 # tutorial fixture, that tuple is:
