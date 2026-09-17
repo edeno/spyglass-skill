@@ -115,7 +115,7 @@ spikes = SpikeSortingOutput().get_spike_times({"merge_id": known_merge_id})
 
 ```python
 import numpy as np
-from spyglass.common import IntervalList
+from spyglass.common import Interval, IntervalList
 
 # Get interval boundaries
 interval_times = (IntervalList & {
@@ -128,13 +128,18 @@ spike_times, unit_ids = SortedSpikesGroup().fetch_spike_data(
     spike_group_key, return_unit_ids=True
 )
 
-# Compute per-unit firing rate
+# Use the same union of valid intervals for spike counts and duration.
+# Consolidation prevents overlapping intervals from counting time twice.
+if len(interval_times) == 0:
+    raise ValueError("No valid intervals for this analysis")
+valid = Interval(interval_times, no_overlap=True)
+duration = np.sum(valid.times[:, 1] - valid.times[:, 0])
+if duration <= 0:
+    raise ValueError("Valid intervals must have positive total duration")
+
 for unit_id, spikes in zip(unit_ids, spike_times):
-    n_spikes = np.sum(
-        (spikes >= interval_times[0, 0]) &
-        (spikes <= interval_times[-1, 1])
-    )
-    duration = np.sum(interval_times[:, 1] - interval_times[:, 0])
+    # Count each spike once, including at a shared interval endpoint.
+    n_spikes = len(np.unique(valid.contains(spikes, as_indices=True)))
     print(f"Unit {unit_id}: {n_spikes / duration:.2f} Hz")
 ```
 
