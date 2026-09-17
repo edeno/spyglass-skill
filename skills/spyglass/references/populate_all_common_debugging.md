@@ -12,7 +12,7 @@ Triage failures from the common-ingest driver `spyglass.common.populate_all_comm
 
 ## Why this needs its own page
 
-`populate_all_common` is the common-ingest driver that calls each common-module table in sequence. By default (`raise_err=False`) it catches exceptions per-table and writes only a short message to `common_usage.InsertError` — the full traceback is lost. This is the single most common cause of "fresh ingest completed but my common tables are missing rows."
+`populate_all_common` is the common-ingest driver that calls each common-module table's `insert_from_nwbfile` method in sequence. By default (`raise_err=False`) it catches exceptions per-table and writes only a short message to `InsertError` — the full traceback is lost (`src/spyglass/common/populate_all_common.py:42,49-78`). This is the single most common cause of "fresh ingest completed but my common tables are missing rows."
 
 The failure is *quieter* than a normal Python exception, but not fully silent — current Spyglass emits two recoverable signals before returning:
 
@@ -23,7 +23,7 @@ Both signals are easy to miss — the logger.error is one line in a long ingest 
 
 ## Primary fix — pass `raise_err=True`
 
-The function accepts a `raise_err` parameter (see `src/spyglass/common/populate_all_common.py:159-161`); it's the built-in way to propagate tracebacks:
+The function accepts a `raise_err` parameter (see `src/spyglass/common/populate_all_common.py:125-139`); it's the built-in way to propagate tracebacks:
 
 ```python
 from spyglass.common import populate_all_common
@@ -32,7 +32,7 @@ from spyglass.common import populate_all_common
 # that lives in `Nwbfile`), not the raw filename. `insert_sessions`
 # creates the copy via `copy_nwb_link_raw_ephys` and then passes
 # `out_nwb_file_name` to `populate_all_common`
-# (`data_import/insert_sessions.py:67-90`). Querying
+# (`data_import/insert_sessions.py:93-104`). Querying
 # `(Nwbfile & {"nwb_file_name": ...})` shows the form already
 # registered for the session.
 populate_all_common("raw_file_.nwb", raise_err=True)  # note trailing _
@@ -42,47 +42,23 @@ Once you have the traceback, route back to the matching failure signature in [ru
 
 ## Alternative — skip the driver and run the failing table directly
 
-Useful when you want to isolate which table is failing without re-running the ones that succeeded. The faithful isolation pattern is **NOT** `T().populate(...)` — `populate_all_common` doesn't go through `populate()` for most tables. The driver's per-table loop lives in `single_transaction_make` (`common/populate_all_common.py:114-150`):
+Useful when you want to isolate which table is failing without re-running the ones that succeeded. Every table in the current common-ingest lists is a `SpyglassIngestion` table, and the driver's per-table loop always calls `table().insert_from_nwbfile(nwb_file_name, config=merged_config)` (`src/spyglass/common/populate_all_common.py:81-122`). Do **not** call `.make()`: migrated tables such as `PositionSource` (`src/spyglass/common/common_behav.py:150-154`), `RawPosition` (`:267-271`), and `OptogeneticProtocol` (`src/spyglass/common/common_optogenetics.py:121-125`) keep only deprecation stubs that raise `NotImplementedError`.
 
-- **`SpyglassIngestion` tables — direct `insert_from_nwbfile` branch.** The bulk of the common-tier list — `Session`, `Raw`, `Electrode`, `ElectrodeGroup`, `DIOEvents`, `CameraDevice`, `Probe`, `ProbeType`, `RawCompassDirection`, `Virus`, etc. (imports at `populate_all_common.py:7-40`; the gate is `isinstance(table(), SpyglassIngestion)` at `:114`). The driver calls `table().insert_from_nwbfile(nwb_file_name, config=table_config)` directly. The `config` dict comes from `entries.yaml` if present and overrides defaults; calling bare `populate()` skips this.
-- **Non-`SpyglassIngestion` tables — `make(pop_key)` branch.** Includes `PositionSource` (`SpyglassMixin, dj.Manual` at `common_behav.py:34` — not `SpyglassIngestion`, despite shipping in the common-tier list), plus `RawPosition` (`common_behav.py:178`) and `VideoFile` (`common_behav.py:452`), both `SpyglassMixin, dj.Imported`, and `OptogeneticProtocol` (`SpyglassMixin, dj.Manual` at `common_optogenetics.py:15`) — none subclass `SpyglassIngestion`, and `RawPosition` / `VideoFile` have no `insert_from_nwbfile` method at all, so the direct branch would `AttributeError`. The driver derives a key from upstream parents and calls `table().make(pop_key)` (`:127, 150`); `PositionSource.make` then delegates to its own `insert_from_nwbfile` (`common_behav.py:59-69`).
-
-Patterns matching the actual driver:
+Pattern matching the actual driver:
 
 ```python
-from spyglass.common import Session, Raw, DIOEvents, PositionSource
+from spyglass.common import DIOEvents, PositionSource, Raw, Session
 
-# SpyglassIngestion tables — pass the copied (trailing-underscore)
-# filename. Note: this propagates exceptions but does NOT preserve
-# entries.yaml. The driver loads entries.yaml and threads
-# config=table_config into insert_from_nwbfile (see
-# populate_all_common.py:111, :116, :242); the bare call below
-# skips that. Pass `config=...` yourself if a yaml override matters
-# for the table you're isolating.
+# Pass the copied (trailing-underscore) filename. A direct call propagates
+# exceptions. Pass the same whole config mapping used by the driver if an
+# entries.yaml or sidecar override matters for the table being isolated.
 copy_name = "raw_file_.nwb"  # see "Primary fix" above for why this form
-for T in [Session, Raw, DIOEvents]:                    # SpyglassIngestion only
-    T().insert_from_nwbfile(copy_name)                  # exception propagates
-# PositionSource is NOT SpyglassIngestion — see the next snippet
-# (it goes through the make(pop_key) branch).
-
-# Non-SpyglassIngestion tables — derive the key from upstream parents
-# (the driver does this via `parents().proj()` joins; the simplest
-# manual form when one parent is `Session` is to pass the registered
-# Nwbfile name) and call .make(key) directly. Note: the driver
-# special-cases a few of these before the generic make() loop —
-# PositionSource (nwb_file_name only; populate_all_common.py:137)
-# and ImportedPose / ImportedLFP / OptogeneticProtocol (`:141-143`).
-# ImportedPose / ImportedLFP are pulled in via the in-function
-# late-import block at `:186-188`; OptogeneticProtocol is a
-# module-top-level import from spyglass.common.common_optogenetics
-# (`:33-39`). For those, the faithful isolation is
-# `Table().make({"nwb_file_name": copy_name})` rather than
-# reconstructing the parent-derived key.
-# from spyglass.common.<module> import OtherTable
-# OtherTable().make({"nwb_file_name": copy_name})
+config = {}  # or the merged {TableName: [row, ...]} mapping
+for Table in [Session, Raw, DIOEvents, PositionSource]:
+    Table().insert_from_nwbfile(copy_name, config=config)
 ```
 
-`T().populate(...)` may happen to work for some listed tables whose `make()` body delegates appropriately, but it's not the driver's path and it drops the `entries.yaml` config — so a populate that succeeded under `populate_all_common` can fail under bare `populate()` purely because the config wasn't applied.
+`PositionSource.insert_from_nwbfile` also generates the corresponding `RawPosition` rows from the same spatial series, so isolating `PositionSource` is the useful check for both tables (`src/spyglass/common/common_behav.py:73-148`). The driver merges lab-wide `entries.yaml` with the file's sidecar config, with the sidecar taking precedence, before handing the whole mapping to each table (`src/spyglass/common/populate_all_common.py:95-116,217-230`). A bare `populate()` or `.make()` is not the driver's path and can either omit this config or hit a deprecation stub.
 
 ## When to reach for this
 

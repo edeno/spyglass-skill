@@ -49,7 +49,7 @@ See `dj_local_conf_example.json` in the repo root for a complete template. The k
 
 - **`database.host`**: MySQL server hostname. Use `localhost` for Docker, or your lab's database server address for remote
 - **`database.port`**: Default 3306
-- **`database.use_tls`**: TLS encryption for the connection. The installer auto-detects (enabled for remote hosts, disabled for localhost). The programmatic path differs: `SpyglassConfig.save_dj_config()` forwards `**kwargs` to `_generate_dj_config`, which defaults `database_use_tls=True` (`spyglass/settings.py:346`). So when calling `save_dj_config()` for a localhost setup, pass `database_use_tls=False` explicitly.
+- **`database.use_tls`**: TLS encryption for the connection. The installer auto-detects (enabled for remote hosts, disabled for localhost). The programmatic path differs: `SpyglassConfig.save_dj_config()` forwards `**kwargs` to `_generate_dj_config`, which defaults `database_use_tls=True` (`spyglass/settings.py:520-528`). So when calling `save_dj_config()` for a localhost setup, pass `database_use_tls=False` explicitly.
 - **`database.password`**: **Strongly prefer to omit this field.** Storing a plaintext password in a config file means every `cat`, `Read`, or screen-share exposes it — and since `dj_local_conf.json` is the first thing people inspect to debug connection errors, the exposure surface is large. Move the password to the `DJ_PASS` env var, a `~/.my.cnf` MySQL defaults file, or let DataJoint prompt interactively. If you must keep it in the file, restrict perms (`chmod 600 dj_local_conf.json`).
 - **`filepath_checksum_size_limit`**: Max file size (bytes) for checksum verification of externally stored files. Default is 1 GB
 
@@ -125,9 +125,9 @@ DataJoint "stores" tell the database where externally stored files (raw data, an
 machine-local — it carries absolute filesystem paths (`location`)
 that point at where the data is mounted on *this* machine. When
 `SpyglassConfig.load_config()` runs, `_set_dj_config_stores()`
-(`src/spyglass/settings.py:268, 316`) refreshes the **in-memory**
+(`src/spyglass/settings.py:447,472-504`) refreshes the **in-memory**
 `dj.config['stores']` from the resolved dirs, applying this
-precedence (`settings.py:133`):
+precedence (`settings.py:190-205`):
 
 1. explicit `SpyglassConfig(base_dir=...)`
 2. `dj.config['custom']['spyglass_dirs']`
@@ -289,7 +289,7 @@ SpyglassConfig(base_dir="/path/to/spyglass_data").save_dj_config(
 )
 ```
 
-`save_method="global"` writes `~/.datajoint_config.json` (no extra `dj.config.save_global()` needed). Avoid the legacy `config/dj_config.py` helper in the Spyglass repo — it passes `filename=` to `SpyglassConfig.save_dj_config` (now `output_filename=`, `src/spyglass/settings.py:388`), and crashes with no args by assigning `None` to `SPYGLASS_BASE_DIR` (`config/dj_config.py:8`).
+`save_method="global"` writes `~/.datajoint_config.json` (no extra `dj.config.save_global()` needed). Avoid the legacy `config/dj_config.py` helper in the Spyglass repo — it passes `filename=` to `SpyglassConfig.save_dj_config` (now `output_filename=`, `src/spyglass/settings.py:569-575`), and crashes with no args by assigning `None` to `SPYGLASS_BASE_DIR` (`config/dj_config.py:8`).
 
 Sanity check at session start:
 

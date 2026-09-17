@@ -26,7 +26,7 @@ Four sources feed `PositionOutput`. Their operational shapes differ:
 | Trodes (`TrodesPosV1`) | params → selection → populate | Yes — `make()` calls `_merge_insert` (`position/v1/position_trodes_position.py:241`) |
 | DLC (`DLCPosV1`) | 7-step pose-estimation chain | Yes — `make()` calls `_merge_insert` (`position/v1/position_dlc_selection.py:85`) |
 | Legacy common (`IntervalPositionInfo`, surfaced as `PositionOutput.CommonPos`) | params → selection → populate (older path; `common.common_position`) | Yes via the legacy populate path |
-| Imported (`ImportedPose`) | NWB-import path; no params and no selection table | Indirect — `make()` (`position/v1/imported_pose.py:44`) just calls `insert_from_nwbfile` and does not call `_merge_insert`; common-ingest invokes it via `populate_all_common`'s ImportedPose special-case which overrides `key_source` to `Nwbfile()` for `ImportedPose` (`populate_all_common.py:141-145`). To surface a row under `PositionOutput.ImportedPose`, call `PositionOutput.insert([key], part_name="ImportedPose")` yourself. |
+| Imported (`ImportedPose`) | Direct NWB ingestion; no params or selection table | Indirect — the source is a `SpyglassIngestion` table (`position/v1/imported_pose.py:18`). The ingestion pass creates the source rows. Common ingest includes it in the normal table list (`populate_all_common.py:152-154,203-230`) and invokes it through the shared driver loop (`:81-122`), but it is not surfaced under the merge master automatically. Call `PositionOutput.insert([key], part_name="ImportedPose")` yourself. |
 
 For the source-specific canonical examples, gotchas, and parameter tables, open the corresponding file above. Legacy `CommonPos` is not covered in detail here — most active analyses use Trodes or DLC, and `IntervalPositionInfo` predates the v1 split.
 
@@ -57,7 +57,7 @@ In short: for Trodes/DLC/CommonPos, use the merge-level `fetch1_dataframe` / `fe
 
 ## Imported Pose (manual NWB import)
 
-For pre-computed pose data stored in NWB files. **No parameters table, no selection table, and no normal user-facing populate** — `ImportedPose.make()` (`position/v1/imported_pose.py:44`) is just a thin wrapper around `insert_from_nwbfile`, and it is invoked by common ingest (`populate_all_common` special-cases `ImportedPose` so its `key_source` is `Nwbfile()` — see the `if table_name in ["ImportedPose", ...]` branch at `populate_all_common.py:141-145`). Calling `ImportedPose().populate()` directly is not a user-facing pattern; use `insert_from_nwbfile` (defined at `position/v1/imported_pose.py:47`, implementation at `:105`) when manually importing outside the common-ingest driver.
+For pre-computed pose data stored in NWB files. **No parameters table, no selection table, and no normal user-facing populate.** `ImportedPose` subclasses `SpyglassIngestion` (`position/v1/imported_pose.py:18`). Its `make()` is a deprecation stub that raises `NotImplementedError` (`:100-104`). Common ingest instead calls each listed table's `insert_from_nwbfile` path (`common/populate_all_common.py:81-122`). Calling `ImportedPose().populate()` directly is not the driver path; use `insert_from_nwbfile` when manually importing outside common ingest.
 
 ```python
 from spyglass.position.v1.imported_pose import ImportedPose

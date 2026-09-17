@@ -102,13 +102,15 @@ from spyglass.common import Interval
 
 Interval(interval1).intersect(interval2).times    # intersection -> (N, 2) array
 Interval(interval1).union(interval2).times          # union -> (N, 2) array
-Interval(intervals).by_length(min_length=5.0).times # keep intervals >= 5 s
+Interval(intervals).by_length(min_length=5.0).times # keep intervals > 5 s
 Interval(intervals).contains(timestamps)            # timestamps inside the intervals
 Interval(intervals).excludes(timestamps)            # timestamps outside the intervals
 ```
 
 - `intersect`, `union`, and `by_length` return a new `Interval` — chain
   `.times` for the underlying array.
+- `by_length` uses strict bounds: intervals equal to `min_length` or
+  `max_length` are excluded.
 - `contains` / `excludes` return a NumPy array of the matching timestamps
   directly (pass `as_indices=True` for their indices instead).
 
@@ -199,7 +201,7 @@ FirFilterParameters & 'filter_name LIKE "Theta%"'
 - **Primary Key**: `nwb_file_name`, `interval_list_name` (FKs to `Session` and `IntervalList`; `common_behav.py:34`).
 - Non-PK: `source` (e.g. `"trodes"`, `"dlc"`, `"imported"`), `import_file_name`.
 - Part table: `PositionSource.SpatialSeries` — one row per spatial series in the NWB file.
-- **Populated during `insert_sessions()` via `populate_all_common()`.** `insert_sessions` writes the `Nwbfile` row, then calls `populate_all_common()` (`spyglass/data_import/insert_sessions.py:90`); `populate_all_common` lists `PositionSource` in its table sequence at line 227 and special-cases its key source down to just `nwb_file_name` (line 137) because the per-session insert is idempotent across `interval_list_name`. You can also call `PositionSource().insert_from_nwbfile(nwb_file_name)` directly. DLC-only sessions that lack a Trodes `'pos N valid times'` interval may skip insertion — see the DLC gotchas in [position_dlc_v1_pipeline.md](position_dlc_v1_pipeline.md).
+- **Populated during `insert_sessions()` via `populate_all_common()`.** `insert_sessions` writes the `Nwbfile` row, then calls `populate_all_common()` (`spyglass/data_import/insert_sessions.py:93-104`). The common driver includes `PositionSource` in its ingestion list (`common/populate_all_common.py:203-215`) and calls every listed table's `insert_from_nwbfile` method (`:81-122`); that pass also creates the matching `RawPosition` rows. You can isolate it with `PositionSource().insert_from_nwbfile(nwb_file_name)`. DLC-only sessions that lack a Trodes `'pos N valid times'` interval may skip insertion — see the DLC gotchas in [position_dlc_v1_pipeline.md](position_dlc_v1_pipeline.md).
 
 ### `RawPosition`
 
@@ -225,7 +227,7 @@ FirFilterParameters & 'filter_name LIKE "Theta%"'
 ### `VideoFile` / `DIOEvents`
 
 - Video file registry and digital I/O events (TTL pulses, sync lines).
-- **`VideoFile` field-ownership trap.** `VideoFile` is PK-keyed by `-> TaskEpoch` + `video_file_num`. `camera_name: varchar(80)` is a **secondary attribute** — *not* a declared `-> CameraDevice` FK (`common_behav.py:470`). The string match is enforced at ingest, not by the relational layer: `VideoFile._prepare_video_entry()` checks `CameraDevice & {"camera_name": camera_name}` and raises `KeyError` if no row matches (`common_behav.py:506`). FK propagation does *not* carry the camera identity from `VideoFile` to `CameraDevice` — to resolve cameras for a session, restrict `VideoFile` by `nwb_file_name`, fetch distinct `camera_name`, then restrict or join `CameraDevice` on that shared name (a natural join works because both tables expose `camera_name`; it just is not FK-driven). Do not write `CameraDevice & {"nwb_file_name": ...}` (no such field) and do not assume a declared FK path from `VideoFile` to `CameraDevice`. Distinct from `TaskEpoch`, which has both `-> [nullable] CameraDevice` and a separate `camera_names: blob` (plural list per epoch, `common_task.py:124`).
+- **`VideoFile` field-ownership trap.** `VideoFile` is PK-keyed by `-> TaskEpoch` + `video_file_num`. `camera_name: varchar(80)` is a **secondary attribute** — *not* a declared `-> CameraDevice` FK (`common_behav.py:466-471`). The string match is enforced at ingest, not by the relational layer: `VideoFile._prepare_video_entry()` checks `CameraDevice & {"camera_name": camera_name}` and raises `KeyError` if no row matches (`common_behav.py:607-639`). FK propagation does *not* carry the camera identity from `VideoFile` to `CameraDevice` — to resolve cameras for a session, restrict `VideoFile` by `nwb_file_name`, fetch distinct `camera_name`, then restrict or join `CameraDevice` on that shared name (a natural join works because both tables expose `camera_name`; it just is not FK-driven). Do not write `CameraDevice & {"nwb_file_name": ...}` (no such field) and do not assume a declared FK path from `VideoFile` to `CameraDevice`. Distinct from `TaskEpoch`, which has both `-> [nullable] CameraDevice` and a separate `camera_names: blob` (plural list per epoch, `common_task.py:124`).
 
 ## Brain Regions
 

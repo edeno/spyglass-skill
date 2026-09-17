@@ -299,16 +299,16 @@ field is `int` (`common/common_task.py:128`). Two distinct failure
 modes flow from non-numeric values, and they fail at different
 stages:
 
-- **Nonnumeric `task_epochs` value (e.g. `'custom_name'` in `nwbfile.processing['tasks'].task_table.task_epochs`).** This is the value destined for the int `epoch` PK, but it only reaches the int cast if it first survives interval matching. `_process_task_epochs` (`common/common_task.py:172-203`) calls `get_epoch_interval_name(epoch, ...)` for each value; on no match the method logs a warning and returns `None` (`:384`) and the row is dropped via `continue` (`:201`) **before** any `insert`/int-cast — the same silent path as the `epochs.tags` case below. The value only reaches `TaskEpoch.insert(...)` (and can then raise on the int `epoch` PK) when it *coincidentally* matches an existing `IntervalList` interval name — exact membership (`:348`) or zero-padded substring (`:354`/`:373`). So the loud insert-raise is the exception, not the rule: for a truly arbitrary string the failure mode is a silent drop, not an exception. The loud-vs-silent contrast this section draws between the two failure modes therefore does not hold in general — both are silent drops unless the value happens to match an interval name.
-- **Nonnumeric or unconventional `nwbfile.epochs.tags` value.** This is the tag that gets matched against `IntervalList` interval names by `get_epoch_interval_name` (`common/common_task.py:315`). On no match or ambiguous match, the method **logs a warning and returns `None`** — the row for that epoch is then silently dropped. This is the "rows silently missing for some epochs" failure mode.
+- **Nonnumeric `task_epochs` value (e.g. `'custom_name'` in `nwbfile.processing['tasks'].task_table.task_epochs`).** This is the value destined for the int `epoch` PK, but it only reaches the int cast if it first survives interval matching. `_process_task_epochs` (`common/common_task.py:367-400`) calls `get_epoch_interval_name(epoch, ...)` for each value; on no match the method logs a warning and returns `None` (`:472-478`) and the row is dropped via `continue` (`:396-397`) **before** any `insert`/int-cast — the same silent path as the `epochs.tags` case below. The value only reaches `TaskEpoch.insert(...)` (and can then raise on the int `epoch` PK) when it *coincidentally* matches an existing `IntervalList` interval name — exact membership (`:442-443`) or zero-padded substring (`:445-470`). So the loud insert-raise is the exception, not the rule: for a truly arbitrary string the failure mode is a silent drop, not an exception. The loud-vs-silent contrast this section draws between the two failure modes therefore does not hold in general — both are silent drops unless the value happens to match an interval name.
+- **Nonnumeric or unconventional `nwbfile.epochs.tags` value.** This is the tag that gets matched against `IntervalList` interval names by `get_epoch_interval_name` (`common/common_task.py:408-478`). On no match or ambiguous match, the method **logs a warning and returns `None`** — the row for that epoch is then silently dropped. This is the "rows silently missing for some epochs" failure mode.
 - `KeyError: 0` on a multi-row task table is a separate quirk in upstream traversal — distinct from either of the above.
-- Tag `'2'` double-matching multiple intervals (e.g. `'02_r1'` AND `'12_s2'`) — current `get_epoch_interval_name` (`common/common_task.py:315-355`) uses **substring** checks for the zero-padded forms (`str(epoch).zfill(2) in interval`), not exact matching. The two-digit-only-match prioritization helps the `'1'` vs `'12'` case, but unique-match isn't guaranteed; the method emits a warning and returns `None` when ambiguous.
+- Tag `'2'` double-matching multiple intervals (e.g. `'02_r1'` AND `'12_s2'`) — current `get_epoch_interval_name` (`common/common_task.py:408-478`) uses **substring** checks for the zero-padded forms (`str(epoch).zfill(2) in interval`), not exact matching. The two-digit-only-match prioritization helps the `'1'` vs `'12'` case, but unique-match isn't guaranteed; the method emits a warning and returns `None` when ambiguous.
 
 **Required NWB shape.**
 
 - `nwbfile.epochs.tags` — numeric strings. `get_epoch_interval_name`
   tries exact match first, then two-digit zero-padded substring, then
-  three-digit zero-padded substring (`common/common_task.py:315-355`).
+  three-digit zero-padded substring (`common/common_task.py:408-478`).
   `'1'`, `'01'`, and `'001'` all match an interval named `'01'` (or
   `'001'`). Zero-padding is a *convention* in modern Spyglass, not a
   hard requirement; older versions did require strict zero-padding,
@@ -317,7 +317,7 @@ stages:
 - `nwbfile.processing['tasks'].task_table.task_epochs` — numeric
   values per row. **One task-table row can carry a list of multiple
   epoch numbers**: `_process_task_epochs` loops over each row's
-  `task_epochs` field (`common/common_task.py:172-194, 277-301`), so
+  `task_epochs` field (`common/common_task.py:282-319,367-400`), so
   one task row legitimately produces multiple `TaskEpoch` rows. Don't
   expect task-row count to equal epoch count.
 

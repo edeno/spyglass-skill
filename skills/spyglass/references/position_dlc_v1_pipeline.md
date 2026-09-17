@@ -94,7 +94,7 @@ if not result:
           "session is DLC-only or RawPosition not populated.")
 ```
 
-**DLC-only sessions** (no Trodes-derived position). The converter only accepts interval names that pass `PositionSource._is_valid_name()` (matches `pos N valid times`, `common/common_behav.py:155`); when none are present it inserts a *null* map row and the converter helper returns `[]` rather than `None` (`common/common_behav.py:991`) — diagnostic checks should test for an empty list, not `None`. Two paths exist:
+**DLC-only sessions** (no Trodes-derived position). The converter only accepts interval names that pass `PositionSource._is_valid_name()` (matches `pos N valid times`, `common/common_behav.py:178-180`); when none are present it inserts a *null* map row and the converter helper returns `[]` rather than `None` (`common/common_behav.py:1030-1048`) — diagnostic checks should test for an empty list, not `None`. Two paths exist:
 
 - **Raw position is available for the session.** Populate `PositionSource` / `RawPosition` first so the `pos N valid times` intervals exist, then the mapper can resolve them.
 - **Genuinely DLC-only.** `DLCPoseEstimation.make()` already falls back to the source video's timestamps when the mapper returns no position-interval name (`position/v1/position_dlc_pose_estimation.py:264`) — you don't need to invent a `RawPosition` row to make pose estimation run. `DLCCentroid` and `DLCOrientation` use `RawPosition` only if available and otherwise fall back to empty metadata (`position/v1/position_dlc_centroid.py:311`, `position/v1/position_dlc_orient.py:188`), so they don't strictly require a Trodes position interval either. If a downstream stage fails on a DLC-only session, verify whether the failure is actually missing bodypart / cohort data, parameter mismatch, or metadata lookup — not just absent Trodes position — before assuming you have to inject a fake `RawPosition` row.
@@ -103,7 +103,7 @@ if not result:
 
 IDEs / SSH sessions frequently don't source the login profile, so `os.environ['DLC_OUTPUT_DIR']` returns `None` in the Python kernel and paths like `None/<video>.mp4` or `Path(None)` cause `TypeError` / `ffprobe` errors deep in the populate.
 
-**Check.** The canonical names current Spyglass reads are `DLC_PROJECT_DIR`, `DLC_VIDEO_DIR`, `DLC_OUTPUT_DIR` — `settings.py` derives them as `f"{dir_type.upper()}_{dir.upper()}_DIR"` via `dir_to_var()` (see `settings.py:335`). `DLC_PROJECT_PATH` is only a legacy / base-dir fallback (`settings.py:207`); newer code paths expect `_DIR`.
+**Check.** The canonical names current Spyglass reads are `DLC_PROJECT_DIR`, `DLC_VIDEO_DIR`, `DLC_OUTPUT_DIR` — `settings.py` derives them as `f"{dir_type.upper()}_{dir.upper()}_DIR"` via `dir_to_var()` (see `settings.py:516-518`). `DLC_PROJECT_PATH` is only a legacy / base-dir fallback (`settings.py:321-330`); newer code paths expect `_DIR`.
 
 ```python
 import os
