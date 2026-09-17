@@ -81,7 +81,7 @@ Pattern:
 4. Fetch the concrete keys or merge IDs expected by the group part table.
 5. Pass only those keys to `create_group()`.
 
-Use `code_graph.py` to find the source-declared path before writing the join:
+If the membership path is unresolved, inspect the declarations or use `code_graph.py`:
 
 ```bash
 # Owner = table declaring the semantic label; member = table whose keys/merge_ids the group part stores.

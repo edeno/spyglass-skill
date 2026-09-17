@@ -17,15 +17,15 @@ Quality-critical Spyglass operations have a **validator → fix → proceed** sh
 
 Evidence-gathering is a feedback loop too: the question shape determines the right tool. Picking the wrong subcommand produces under-powered answers — `describe` doesn't answer relationship questions, `path --to` doesn't answer column-ownership questions, static graphs don't answer runtime-behavior questions.
 
-For table-to-table relationship questions, run the path command first:
+For an unresolved table-to-table relationship, inspect the declarations or use the source graph:
 
 ```bash
 python skills/spyglass/scripts/code_graph.py path --to A B
 ```
 
-If no path appears, flip the endpoints before concluding there is no relationship. Use `code_graph.py path --to` when the prompt says "depends on," "upstream," "downstream," "FK chain," or "how do I get from A to B." Use `code_graph.py describe` or source-read when the prompt asks "what declares X," "which class owns this method/field," or about v0/v1 class, method, or definition behavior.
+If no path appears, flip the endpoints before concluding there is no relationship. `code_graph.py path --to` answers dependency and FK-chain questions; `code_graph.py describe` or a source read answers declaration, method-owner, and version-specific structure questions. Reuse evidence already established for the relevant version and environment; a question's vocabulary alone does not require a tool call. Each additional lookup should resolve an uncertainty that could change the answer.
 
-Use `db_graph.py` for live database questions:
+For live database facts, use DataJoint introspection or queries in the user's environment, or the bundled `db_graph.py`:
 
 ```bash
 python skills/spyglass/scripts/db_graph.py describe TableName --count --json
@@ -172,9 +172,9 @@ target.delete()              # only after confirmation
 
 Identity claims about Spyglass are well-handled by the existing toolchain — `Table.heading`, `Table.parents()`, `KNOWN_CLASSES`, `Table.describe()`, and an `AttributeError` at runtime if a method is named wrong. *Behavior* claims aren't. Field names follow conventions; pipeline order does not. v1 is mostly a refactor of v0, but the helpers are not symmetric. A merge master sits between the Computed table and its downstream consumers, but it's easy to elide it in a chain because the user-facing names suggest a direct link.
 
-**Open the source before asserting any of the four claim shapes below.** Read the relevant `definition` string or `make()` body — don't reason from naming conventions or table tiers. For routine identity questions ("does this class exist," "what's its PK," "what tier is it"), the introspection primitives are sufficient and a source open isn't needed.
+**Ground the four claim shapes below in the relevant implementation.** If the behavior is unresolved, read the relevant `definition` string or `make()` body; reuse source evidence already established for that version. Naming conventions and table tiers alone do not establish behavior. For routine identity questions ("does this class exist," "what's its PK," "what tier is it"), introspection is sufficient.
 
-**Pipeline-internal call order.** When the answer hinges on whether X happens before or after Y inside a `make()` body — e.g., "does smoothing happen before velocity is computed?" — open the file and read the function. Naming alone is unreliable. Worked example: in `src/spyglass/common/common_position.py:407-481`, per-LED speeds are computed first but only used for outlier rejection; position is then smoothed via `position_smoothing_duration`; the *final* velocity and speed are computed from the smoothed centroid. Field-name-only reasoning ("speed is computed first because the field is called `speed_smoothing_std_dev`") gets the call order backwards.
+**Pipeline-internal call order.** If the order of operations inside `make()` is unresolved and affects the answer — e.g., "does smoothing happen before velocity is computed?" — read that function. Naming alone is unreliable. Worked example: in `src/spyglass/common/common_position.py:407-481`, per-LED speeds are computed first but only used for outlier rejection; position is then smoothed via `position_smoothing_duration`; the *final* velocity and speed are computed from the smoothed centroid. Field-name-only reasoning ("speed is computed first because the field is called `speed_smoothing_std_dev`") gets the call order backwards.
 
 **Cascade chains across merge tables.** When describing how a delete or a populate cascades, every Output-named master is a *hop* in the chain — write it explicitly. Worked example: `LFPV1` is not directly upstream of `LFPBandV1`. The actual chain is `LFPV1 → LFPOutput.LFPV1 → LFPBandSelection (lfp_merge_id) → LFPBandV1`. The merge hop is declared on `LFPBandSelection` at `src/spyglass/lfp/analysis/v1/lfp_band.py:26` (`-> LFPOutput.proj(lfp_merge_id='merge_id')`); `LFPBandV1` then FKs `LFPBandSelection`. Eliding the merge hop produces a chain that looks plausible but doesn't match `Table.descendants()`. Same shape for any pipeline whose name ends in `Output` (`SpikeSortingOutput`, `PositionOutput`, `LinearizedPositionOutput`, `DecodingOutput`).
 
@@ -193,7 +193,7 @@ The `code_graph.py describe --file <path>` workflow covers presence/absence and 
 - **Behavioral change inside a method body.** Read both source files at the cited `file:line`. `describe` does not return method bodies — by design.
 - **Module-level helper changed.** `grep -n "^def " src/spyglass/<pipeline>/<verA>/` vs `<verB>/`. `code_graph.py` walks `ClassDef` bodies only, so top-level helpers like `_get_artifact_times` are invisible to it.
 
-When `describe`'s output reports the same shape on both versions, that's evidence of symmetry for *that shape* — it does not certify the API is stable across all eight. The "verify, don't assume" discipline applies regardless: when answer correctness matters, read the source for the version named in the question.
+When `describe`'s output reports the same shape on both versions, that's evidence of symmetry for *that shape* — it does not certify the API is stable across all eight. Check only the dimensions the answer depends on, using evidence for the relevant versions. Stop once those questions are resolved.
 
 **Why a separate loop:** the validator and `KNOWN_CLASSES` catch identity errors at gate time. They cannot catch a behavior claim that names real classes and real methods but describes their interaction wrong. The `AttributeError` you'd normally rely on doesn't fire — the call works, just not the way the answer says it does. Source verification is the only check.
 
@@ -211,9 +211,9 @@ The matrix at the top of this file is the routing surface; this subsection only 
 
 The full translation is also in `db_graph.py info --json.comparison`. On `db_graph.py` exit `5`, fall back to user-session snippets — the CLI cannot see notebook-only env vars or imports.
 
-**Try order for a runtime/DB question:**
+**Choose checks for the unresolved runtime/DB question; these are alternatives, not a required sequence:**
 
-1. Stock Spyglass class → `code_graph.py describe X` (no DB). Custom class → skip to step 2 with `--import`.
+1. Unclear source-declared structure on a stock Spyglass class → `code_graph.py describe X` (no DB) or read its declaration. For a custom class outside the source index, use runtime introspection or `db_graph.py` with `--import`.
 2. `db_graph.py find-instance` for row evidence (merge masters: `--merge-master M --part P`).
 3. `db_graph.py describe` when source and runtime disagree, or for runtime-only relationships. Check `describe.relationship_metadata_status.<rel>.status` before treating an empty list as "no parents/children/parts."
 4. `db_graph.py path --to A B` / `--up X` / `--down X` for runtime adjacency. Check `incomplete` before concluding "no path"; empty `hops` + `incomplete: true` means traversal failed, not absence.
