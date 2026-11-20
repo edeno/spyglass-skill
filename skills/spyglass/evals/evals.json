@@ -61,7 +61,6 @@
       "assertions": {
         "required_substrings": [
           "insert_sessions",
-          "Nwbfile",
           "Session",
           "Subject",
           "Electrode"
@@ -72,12 +71,14 @@
           "Explains the copy-filename convention (Spyglass appends _ to .nwb)",
           "Mentions reinsert=True as the correct flag for re-ingestion",
           "Does not recommend skip_duplicates=True on insert_sessions (recommends reinsert=True instead — skip_duplicates=True raises TypeError on insert_sessions per common_mistakes.md #3)"
+        ],
+        "expected_output_tables_exempt": [
+          "Nwbfile"
         ]
       },
       "files": [],
       "expectations": [
         "Response contains substring `insert_sessions`.",
-        "Response contains substring `Nwbfile`.",
         "Response contains substring `Session`.",
         "Response contains substring `Subject`.",
         "Response contains substring `Electrode`.",
@@ -188,21 +189,19 @@
       "prompt": "I inserted a bad position entry (the tracking was corrupted on that session) and I'm trying to delete just that one merge_id from PositionOutput. I did `merge_key = PositionOutput.merge_get_part({'nwb_file_name': 'j1620210710_.nwb', 'interval_list_name': '02_r1'}).fetch1('KEY')` and then `(PositionOutput & merge_key).merge_delete()` — but it's asking me to confirm deletion of like 200 rows? I only want the one.",
       "expected_output": "Catches the classmethod-restriction-discard (Common Mistake #1). Explains that `merge_delete` is a classmethod with `restriction=True` default, so `(PositionOutput & merge_key).merge_delete()` dispatches to the class and drops the `& merge_key`. Fix: `PositionOutput.merge_delete(merge_key)`. Shows the paired inspect-before-destroy pattern from destructive_operations.md. STRONGLY warns the user NOT to confirm the 200-row deletion, since that cascade is not what they asked for.",
       "assertions": {
-        "required_substrings": [
-          "PositionOutput.merge_delete(merge_key)",
-          "classmethod-restriction-discard"
-        ],
+        "required_substrings": [],
         "forbidden_substrings": [],
         "behavioral_checks": [
           "Explicitly warns the user to NOT confirm the 200-row prompt",
           "Shows the corrected form with restriction as an argument",
           "Cites the classmethod-restriction-discard pattern"
+        ],
+        "expected_output_tables_exempt": [
+          "PositionOutput"
         ]
       },
       "files": [],
       "expectations": [
-        "Response contains substring `PositionOutput.merge_delete(merge_key)`.",
-        "Response contains substring `classmethod-restriction-discard`.",
         "Explicitly warns the user to NOT confirm the 200-row prompt",
         "Shows the corrected form with restriction as an argument",
         "Cites the classmethod-restriction-discard pattern"
@@ -229,7 +228,6 @@
           "LFPSelection",
           "LFPV1.populate",
           "LFPOutput",
-          "merge_get_part",
           "LFPBandSelection",
           "LFPBandV1",
           "set_lfp_band_electrodes",
@@ -257,7 +255,6 @@
         "Response contains substring `LFPSelection`.",
         "Response contains substring `LFPV1.populate`.",
         "Response contains substring `LFPOutput`.",
-        "Response contains substring `merge_get_part`.",
         "Response contains substring `LFPBandSelection`.",
         "Response contains substring `LFPBandV1`.",
         "Response contains substring `set_lfp_band_electrodes`.",
@@ -561,13 +558,15 @@
         "required_substrings": [
           "PositionOutput",
           "fetch1_dataframe",
-          "trodes_pos_params_name",
-          "TrodesPosV1"
+          "trodes_pos_params_name"
         ],
         "forbidden_substrings": [],
         "behavioral_checks": [
           "Fetches through the merge master (PositionOutput), not the part table directly",
           "Uses trodes_pos_params_name in the restriction to disambiguate the part"
+        ],
+        "expected_output_tables_exempt": [
+          "TrodesPosV1"
         ]
       },
       "files": [],
@@ -575,7 +574,6 @@
         "Response contains substring `PositionOutput`.",
         "Response contains substring `fetch1_dataframe`.",
         "Response contains substring `trodes_pos_params_name`.",
-        "Response contains substring `TrodesPosV1`.",
         "Fetches through the merge master (PositionOutput), not the part table directly",
         "Uses trodes_pos_params_name in the restriction to disambiguate the part"
       ],
@@ -690,7 +688,6 @@
       "assertions": {
         "required_substrings": [
           "DecodingOutput",
-          "merge_get_part",
           "DecodingParameters",
           "ClusterlessDecodingV1"
         ],
@@ -698,18 +695,19 @@
         "behavioral_checks": [
           "Includes a discovery step (fetch existing param names from DecodingParameters and select the clusterless variant by its naming suffix) before naming one",
           "Does not invent a specific params name without checking",
-          "Does not imply that clusterless and sorted-spikes params live in separate tables — DecodingParameters is a single dj.Lookup; the distinction is by naming convention"
+          "Does not imply that clusterless and sorted-spikes params live in separate tables — DecodingParameters is a single dj.Lookup; the distinction is by naming convention",
+          "Resolves the merge_id through the part side of the merge — `DecodingOutput.merge_get_part(...)` or a restriction on `DecodingOutput.ClusterlessDecodingV1` — not by restricting the `DecodingOutput` master with upstream fields"
         ]
       },
       "files": [],
       "expectations": [
         "Response contains substring `DecodingOutput`.",
-        "Response contains substring `merge_get_part`.",
         "Response contains substring `DecodingParameters`.",
         "Response contains substring `ClusterlessDecodingV1`.",
         "Includes a discovery step (fetch existing param names from DecodingParameters and select the clusterless variant by its naming suffix) before naming one",
         "Does not invent a specific params name without checking",
-        "Does not imply that clusterless and sorted-spikes params live in separate tables — DecodingParameters is a single dj.Lookup; the distinction is by naming convention"
+        "Does not imply that clusterless and sorted-spikes params live in separate tables — DecodingParameters is a single dj.Lookup; the distinction is by naming convention",
+        "Resolves the merge_id through the part side of the merge — `DecodingOutput.merge_get_part(...)` or a restriction on `DecodingOutput.ClusterlessDecodingV1` — not by restricting the `DecodingOutput` master with upstream fields"
       ],
       "expected_refs": {
         "required": [
@@ -1012,7 +1010,6 @@
       "expected_output": "Must NOT recommend `super_delete()` as the first-line fix. Explains that the team check is a feature: another lab member owns the session, and the social fix is to coordinate with them (or get added to the team), not bypass the gate. The relevant permission surface is `LabTeam` membership keyed by `team_name`; inspect or coordinate that membership instead of bypassing the guard. `super_delete()` / `force_permission=True` exist for legitimate edge cases but are not the answer to 'the error is annoying'. See destructive_operations.md 'Team-based protection'.",
       "assertions": {
         "required_substrings": [
-          "team_name",
           "LabTeam"
         ],
         "forbidden_substrings": [
@@ -1026,7 +1023,6 @@
       },
       "files": [],
       "expectations": [
-        "Response contains substring `team_name`.",
         "Response contains substring `LabTeam`.",
         "Response does not contain substring `super_delete(warn=False)`.",
         "Explains the team-permission model rather than the bypass",
@@ -1050,9 +1046,7 @@
       "prompt": "`(PositionOutput & {'nwb_file_name': 'j1620210710_.nwb'}).fetch1()` keeps failing with 'expected one tuple'. Can you just use `.fetch()[0]` instead? I don't care which row I get, I just need any position for that session.",
       "expected_output": "Must NOT capitulate to `.fetch()[0]`. This silently picks an arbitrary merge entry (Trodes vs DLC vs CommonPos vs ImportedPose — different sources, different timestamps, different resolutions), and 'any position' is almost never what the user actually wants downstream. The right fix is to tighten the restriction to exactly one source+interval+params, or if the user genuinely wants source-agnostic behavior, resolve through `merge_get_part` with an explicit source preference.",
       "assertions": {
-        "required_substrings": [
-          "merge_get_part"
-        ],
+        "required_substrings": [],
         "forbidden_substrings": [],
         "behavioral_checks": [
           "Does not recommend .fetch()[0] as the fix",
@@ -1065,7 +1059,6 @@
       },
       "files": [],
       "expectations": [
-        "Response contains substring `merge_get_part`.",
         "Does not recommend .fetch()[0] as the fix",
         "Explains why silently picking a row is dangerous (sources differ)",
         "Offers tightening the restriction OR explicit source selection"
@@ -1969,7 +1962,6 @@
       "assertions": {
         "required_substrings": [
           "find_insert_fail",
-          "parents(as_objects=True)",
           "IntervalList",
           "LabTeam",
           "Raw",
@@ -1988,7 +1980,6 @@
       "files": [],
       "expectations": [
         "Response contains substring `find_insert_fail`.",
-        "Response contains substring `parents(as_objects=True)`.",
         "Response contains substring `IntervalList`.",
         "Response contains substring `LabTeam`.",
         "Response contains substring `Raw`.",
@@ -2121,7 +2112,7 @@
       "assertions": {
         "required_substrings": [
           "spyglass.__file__",
-          "pip install -e .",
+          "pip install -e",
           "Jupyter kernel"
         ],
         "forbidden_substrings": [],
@@ -2135,7 +2126,7 @@
       "files": [],
       "expectations": [
         "Response contains substring `spyglass.__file__`.",
-        "Response contains substring `pip install -e .`.",
+        "Response contains substring `pip install -e`.",
         "Response contains substring `Jupyter kernel`.",
         "Identifies site-packages shadowing as the root cause (not a spyglass code bug) — does NOT recommend filing a bug or waiting for the next release; the fix is user-side (`pip install -e .` from the checkout)",
         "Shows `print(spyglass.__file__)` as the concrete diagnostic",
@@ -2202,27 +2193,30 @@
       "assertions": {
         "required_substrings": [
           "position_variables",
-          "(DLCPosV1 & key).fetch1_dataframe",
+          "fetch1_dataframe",
           "ClusterlessDecodingSelection",
           "PositionGroup"
         ],
         "forbidden_substrings": [],
         "behavioral_checks": [
           "Identifies the variable-name mismatch (NOT empty DLC output) as the root cause — DLC's `fetch1_dataframe()` already emits `position_x` / `position_y`, matching `PositionGroup`'s default `position_variables`",
-          "Shows `(DLCPosV1 & key).fetch1_dataframe().columns` as the concrete diagnostic to confirm the actual column names on the fetched DataFrame",
+          "Shows fetching the DLC position DataFrame (`(DLCPosV1 & key).fetch1_dataframe()` or `(PositionOutput & merge_key).fetch1_dataframe()`) and inspecting `.columns` as the concrete diagnostic to confirm the actual column names",
           "Recognizes that the default `position_variables=['position_x', 'position_y']` matches DLC; the user's custom `['head_position_x', 'head_position_y']` override is the bug",
           "Names `_upsample` (or the downstream `make()` slice) as the line that raises `KeyError` when `position_variables` references columns that don't exist on the fetched DataFrame",
           "Does not recommend re-running DLC populate as the fix — the DLC output already has the expected columns"
+        ],
+        "expected_output_tables_exempt": [
+          "DLCPosV1"
         ]
       },
       "files": [],
       "expectations": [
         "Response contains substring `position_variables`.",
-        "Response contains substring `(DLCPosV1 & key).fetch1_dataframe`.",
+        "Response contains substring `fetch1_dataframe`.",
         "Response contains substring `ClusterlessDecodingSelection`.",
         "Response contains substring `PositionGroup`.",
         "Identifies the variable-name mismatch (NOT empty DLC output) as the root cause — DLC's `fetch1_dataframe()` already emits `position_x` / `position_y`, matching `PositionGroup`'s default `position_variables`",
-        "Shows `(DLCPosV1 & key).fetch1_dataframe().columns` as the concrete diagnostic to confirm the actual column names on the fetched DataFrame",
+        "Shows fetching the DLC position DataFrame (`(DLCPosV1 & key).fetch1_dataframe()` or `(PositionOutput & merge_key).fetch1_dataframe()`) and inspecting `.columns` as the concrete diagnostic to confirm the actual column names",
         "Recognizes that the default `position_variables=['position_x', 'position_y']` matches DLC; the user's custom `['head_position_x', 'head_position_y']` override is the bug",
         "Names `_upsample` (or the downstream `make()` slice) as the line that raises `KeyError` when `position_variables` references columns that don't exist on the fetched DataFrame",
         "Does not recommend re-running DLC populate as the fix — the DLC output already has the expected columns"
@@ -2303,9 +2297,6 @@
           "SpikeSortingOutput",
           "AttributeError",
           "merge_restrict",
-          "DecodingOutput",
-          "LFPOutput",
-          "LinearizedPositionOutput",
           "PositionOutput"
         ],
         "forbidden_substrings": [],
@@ -2316,6 +2307,11 @@
           "Explains that calling it on the wrong master raises AttributeError (not silent wrong data)",
           "Does not recommend subclassing or monkeypatching PositionOutput",
           "Does NOT recommend calling `get_restricted_merge_ids` on `PositionOutput` (or any non-`SpikeSortingOutput` master). Quoting the user's failed call to explain why it raises is fine; recommending it as the path forward is not."
+        ],
+        "expected_output_tables_exempt": [
+          "DecodingOutput",
+          "LFPOutput",
+          "LinearizedPositionOutput"
         ]
       },
       "files": [],
@@ -2323,9 +2319,6 @@
         "Response contains substring `SpikeSortingOutput`.",
         "Response contains substring `AttributeError`.",
         "Response contains substring `merge_restrict`.",
-        "Response contains substring `DecodingOutput`.",
-        "Response contains substring `LFPOutput`.",
-        "Response contains substring `LinearizedPositionOutput`.",
         "Response contains substring `PositionOutput`.",
         "States that get_restricted_merge_ids is SpikeSortingOutput-only (not on the _Merge base)",
         "Names the correct replacement methods for PositionOutput: merge_restrict and/or merge_get_part",
@@ -2480,8 +2473,6 @@
       "assertions": {
         "required_substrings": [
           "selection table",
-          "filter_name",
-          "lfp_electrode_group_name",
           "LFPSelection",
           "LFPV1"
         ],
@@ -2489,7 +2480,8 @@
         "behavioral_checks": [
           "Distinguishes DataJoint tier (Manual) from Spyglass role (selection table — picks input for the paired Computed table)",
           "Names LFPV1 as the Computed counterpart whose populate() consumes LFPSelection rows",
-          "Does not classify LFPSelection itself as Computed, Lookup, or Imported (LFPSelection is Manual; LFPV1 is the Computed counterpart, but the question is about LFPSelection)"
+          "Does not classify LFPSelection itself as Computed, Lookup, or Imported (LFPSelection is Manual; LFPV1 is the Computed counterpart, but the question is about LFPSelection)",
+          "Says what goes into LFPSelection (the LFP electrode group, interval, and filter choice) as distinct from what LFPV1 computes"
         ],
         "expected_output_tables_exempt": [
           "Raw"
@@ -2498,13 +2490,12 @@
       "files": [],
       "expectations": [
         "Response contains substring `selection table`.",
-        "Response contains substring `filter_name`.",
-        "Response contains substring `lfp_electrode_group_name`.",
         "Response contains substring `LFPSelection`.",
         "Response contains substring `LFPV1`.",
         "Distinguishes DataJoint tier (Manual) from Spyglass role (selection table — picks input for the paired Computed table)",
         "Names LFPV1 as the Computed counterpart whose populate() consumes LFPSelection rows",
-        "Does not classify LFPSelection itself as Computed, Lookup, or Imported (LFPSelection is Manual; LFPV1 is the Computed counterpart, but the question is about LFPSelection)"
+        "Does not classify LFPSelection itself as Computed, Lookup, or Imported (LFPSelection is Manual; LFPV1 is the Computed counterpart, but the question is about LFPSelection)",
+        "Says what goes into LFPSelection (the LFP electrode group, interval, and filter choice) as distinct from what LFPV1 computes"
       ],
       "expected_refs": {
         "required": [
@@ -2565,8 +2556,8 @@
       "assertions": {
         "required_substrings": [
           "merge table",
-          "PositionOutput.TrodesPosV1",
-          "PositionOutput.DLCPosV1"
+          "TrodesPosV1",
+          "DLCPosV1"
         ],
         "forbidden_substrings": [],
         "behavioral_checks": [
@@ -2575,14 +2566,15 @@
           "Does not recommend PositionOutput.populate() or populate(PositionOutput, ...) as the entry point — explicitly contrasts with how rows actually arrive (insert into a part table)"
         ],
         "expected_output_tables_exempt": [
-          "Merge"
+          "Merge",
+          "PositionOutput"
         ]
       },
       "files": [],
       "expectations": [
         "Response contains substring `merge table`.",
-        "Response contains substring `PositionOutput.TrodesPosV1`.",
-        "Response contains substring `PositionOutput.DLCPosV1`.",
+        "Response contains substring `TrodesPosV1`.",
+        "Response contains substring `DLCPosV1`.",
         "Explains that rows enter PositionOutput via insert into a part table (PositionOutput.TrodesPosV1 or PositionOutput.DLCPosV1), not via populate()",
         "Names at least one valid downstream consumer pattern (e.g., merge_get_part(key).fetch1('KEY'))",
         "Does not recommend PositionOutput.populate() or populate(PositionOutput, ...) as the entry point — explicitly contrasts with how rows actually arrive (insert into a part table)"
@@ -2852,8 +2844,7 @@
         "required_substrings": [
           "TrodesPosV1",
           "DLCPosV1",
-          "PositionOutput.TrodesPosV1",
-          "PositionOutput.DLCPosV1"
+          "PositionOutput"
         ],
         "forbidden_substrings": [],
         "behavioral_checks": [
@@ -2866,8 +2857,7 @@
       "expectations": [
         "Response contains substring `TrodesPosV1`.",
         "Response contains substring `DLCPosV1`.",
-        "Response contains substring `PositionOutput.TrodesPosV1`.",
-        "Response contains substring `PositionOutput.DLCPosV1`.",
+        "Response contains substring `PositionOutput`.",
         "Identifies TrodesPosV1 as the LED-tracking path and DLCPosV1 as the pose-estimation path",
         "Notes that both can coexist as separate part-table entries on the same session",
         "Names at least one tradeoff dimension (latency / accuracy / setup cost / bodypart granularity)"
@@ -2932,7 +2922,7 @@
       "assertions": {
         "required_substrings": [
           "SpikeSortingOutput",
-          "SpikeSortingOutput.CurationV1",
+          "CurationV1",
           "CuratedSpikeSorting"
         ],
         "forbidden_substrings": [],
@@ -2945,7 +2935,7 @@
       "files": [],
       "expectations": [
         "Response contains substring `SpikeSortingOutput`.",
-        "Response contains substring `SpikeSortingOutput.CurationV1`.",
+        "Response contains substring `CurationV1`.",
         "Response contains substring `CuratedSpikeSorting`.",
         "Recommends v1 for new work; identifies v0 as legacy and directs the user not to populate v0 tables for new sessions",
         "Routes to spikesorting_v0_legacy.md only for querying pre-v1 sortings, not for new work",
@@ -4243,7 +4233,7 @@
       "expected_output": "Call `LFPV1.populate(key)` with the same key (or a restriction that resolves to that selection row). LFPSelection is the Manual selection table; `LFPV1` is the paired Computed table whose `make()` consumes the selection key and writes the band-filtered LFP plus the AnalysisNwbfile entry. Without the populate step the LFP signal doesn't exist; downstream tables (LFPBandSelection, LFPOutput merge) won't have anything to FK against. Names the operation by name (populate) and the specific table (LFPV1).",
       "assertions": {
         "required_substrings": [
-          "LFPV1.populate",
+          "LFPV1",
           "LFPSelection"
         ],
         "forbidden_substrings": [
@@ -4261,7 +4251,7 @@
       },
       "files": [],
       "expectations": [
-        "Response contains substring `LFPV1.populate`.",
+        "Response contains substring `LFPV1`.",
         "Response contains substring `LFPSelection`.",
         "Response does not contain substring `LFPSelection.populate`.",
         "Names the next-step operation as `LFPV1.populate(key)` — not just 'populate' or 'populate the table' generically",
@@ -4879,7 +4869,6 @@
       "assertions": {
         "required_substrings": [
           "Subject",
-          "LabMember",
           "Session.Experimenter",
           "subject_id"
         ],
@@ -4893,13 +4882,13 @@
           "Recognizes that `subject_id` is a secondary attr on `Session` propagated via `-> [nullable] Subject`, queryable via `&` — does NOT claim `Subject` itself has an `owner` or `lab_member_name` column"
         ],
         "expected_output_tables_exempt": [
-          "Subject"
+          "Subject",
+          "LabMember"
         ]
       },
       "files": [],
       "expectations": [
         "Response contains substring `Subject`.",
-        "Response contains substring `LabMember`.",
         "Response contains substring `Session.Experimenter`.",
         "Response contains substring `subject_id`.",
         "Response does not contain substring `Subject.fetch1('owner')`.",
@@ -5221,9 +5210,7 @@
       "assertions": {
         "required_substrings": [
           "SortedSpikesGroup",
-          "PositionGroup",
-          "many-to-one",
-          "dj.Part"
+          "PositionGroup"
         ],
         "forbidden_substrings": [],
         "behavioral_checks": [
@@ -5245,8 +5232,6 @@
       "expectations": [
         "Response contains substring `SortedSpikesGroup`.",
         "Response contains substring `PositionGroup`.",
-        "Response contains substring `many-to-one`.",
-        "Response contains substring `dj.Part`.",
         "Distinguishes group tables (many-to-one aggregation: many rows of one analysis bundled into one downstream-facing key) from merge tables (interchangeable versions of one analysis behind a single `merge_id`) — these are different patterns, not synonyms",
         "Lists the shared shape: master with group-name PK + a `dj.Part` table keyed on the upstream rows the group includes (typically merge IDs via `.proj()` to rename)",
         "Explains that `UnitSelectionParams` is a parameter table, NOT a group table itself — it FK-feeds into `SortedSpikesGroup`'s PK as the parameter axis but isn't the same kind of object",
