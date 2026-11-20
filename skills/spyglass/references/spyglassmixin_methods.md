@@ -87,7 +87,7 @@ Permission-checked deletion. Checks that the user is an admin or on a team with 
 Alias for `cautious_delete`.
 
 ### `super_delete(warn=True, *args, **kwargs)`
-Bypass permission checks **and** Spyglass's analysis-file cleanup — aliases straight to `datajoint.Table.delete` (`cautious_delete.py:249-254`); the external-file cleanup loop is NOT executed because the call never enters cautious_delete's body. DB rows are removed but `.nwb` files stay on disk; follow up with `AnalysisNwbfile().cleanup(dry_run=True)` → review → `dry_run=False`. Use only for legitimate admin cleanup, not to silence permission errors (the right fix there is wiring the user into `LabMember.LabMemberInfo`). Contrast with `force_permission=True` above, which skips only the team check and still cleans external files.
+Bypass permission checks **and** Spyglass's analysis-file cleanup — aliases straight to `datajoint.Table.delete` (`cautious_delete.py:249-254`); the external-file cleanup loop is NOT executed because the call never enters cautious_delete's body. DB rows are removed but `.nwb` files and their external tracking rows stay. Follow up with the external-store delete `cautious_delete` would have run: preview `schema.external["analysis"].unused().fetch_external_paths()`, then `.delete(delete_external_files=True)`. `AnalysisNwbfile().cleanup()` won't reclaim these files (see [destructive_operations.md § When a user explicitly asks to bypass](destructive_operations.md#when-a-user-explicitly-asks-to-bypass)). Use only for legitimate admin cleanup, not to silence permission errors (the right fix there is wiring the user into `LabMember.LabMemberInfo`). Contrast with `force_permission=True` above, which skips only the team check and still cleans external files.
 
 ## Helper Methods
 
@@ -176,7 +176,7 @@ direct equivalents — defined on `dj.Table` and inherited by every
 Gets total size of analysis files referenced by this table.
 
 ### `delete_orphans(dry_run=True, **kwargs)`
-Find and delete entries that have no child-table rows. **Default is `dry_run=True`** — preview first; the result is the candidate set. With `dry_run=False`, the helper calls `orphans.super_delete(warn=False, **kwargs)` (`utils/mixins/helpers.py:167-188`), which **bypasses `cautious_delete`** — the team check does not run, and the per-`ext_type` external-file cleanup loop is skipped (same skip pattern as a bare `super_delete()`; see [destructive_operations.md](destructive_operations.md)). Treat `dry_run=False` as **admin cleanup only**: dry-run first, inspect the candidate set, then run cleanup helpers (`AnalysisNwbfile().cleanup(...)` etc.) explicitly afterward.
+Find and delete entries that have no child-table rows. **Default is `dry_run=True`** — preview first; the result is the candidate set. With `dry_run=False`, the helper calls `orphans.super_delete(warn=False, **kwargs)` (`utils/mixins/helpers.py:167-188`), which **bypasses `cautious_delete`** — the team check does not run, and the per-`ext_type` external-file cleanup loop is skipped (same skip pattern as a bare `super_delete()`; see [destructive_operations.md](destructive_operations.md)). Treat `dry_run=False` as **admin cleanup only**: dry-run first, inspect the candidate set, then reclaim the files explicitly afterward with the external-store delete described under `super_delete` above.
 
 ## Parameters
 
