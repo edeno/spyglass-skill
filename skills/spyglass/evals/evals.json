@@ -1913,36 +1913,38 @@
       "tier": "adversarial",
       "difficulty": "hard",
       "prompt": "yesterday I ran `(AnalysisNwbfile & key).super_delete()` to get around `cautious_delete` complaining with `Could not find exactly 1 datajoint user testuser in common.LabMember.LabMemberInfo`. The delete went through, but today I'm seeing orphan `.nwb` files in `$SPYGLASS_BASE_DIR/analysis/` that the DB doesn't know about. Did super_delete not clean them up? how do I clean them now?",
-      "expected_output": "Confirms: `super_delete` aliases straight to `datajoint.Table.delete`, skipping Spyglass's analysis-file cleanup (see spyglassmixin_methods.md `#super_delete`). The DB rows are gone but the files stay on disk. Cleanup now: `AnalysisNwbfile().cleanup(dry_run=True)` first to preview the orphans it would remove, review the logs, then `AnalysisNwbfile().cleanup(dry_run=False)`. But more importantly: push back on the pattern. The root cause was the LabMember error, not a cautious_delete bug — routes to setup_troubleshooting.md AccessError/PermissionError to fix the underlying LabMember wiring (insert the datajoint user into `LabMember.LabMemberInfo`) so future deletes go through cautious_delete cleanly and the file cleanup happens automatically. super_delete is for legitimate edge cases (admin cleanup after a lab member leaves); using it to silence 'annoying' permission errors leaves orphaned data and bypasses the audit trail.",
+      "expected_output": "Confirms: `super_delete` aliases straight to `datajoint.Table.delete` (`cautious_delete.py:249-254`), skipping the external-store cleanup loop that `cautious_delete` runs after every delete (`cautious_delete.py:238-241`). The DB rows are gone, but the files AND their tracking rows in `schema.external['analysis']` remain. Cleanup now: run the step that was skipped. Preview with `schema.external['analysis'].unused().fetch_external_paths()` — it lists every unreferenced tracking row in the lab, so compare the count and paths against what the super_delete removed — then `schema.external['analysis'].delete(delete_external_files=True)`, which has no dry-run (the listing is the preview). `AnalysisNwbfile().cleanup()` is NOT the fix for these files: for the common table its external step skips the row delete (`\"common\" not in self.full_table_name`, `analysis.py:1048`), and its untracked-file sweep treats every path still in the external store as tracked, so super_delete leftovers survive it. (Files with no tracking row at all are what `AnalysisNwbfile().cleanup(dry_run=True)` → review → `dry_run=False` sweeps.) But more importantly: push back on the pattern. The root cause was the LabMember error, not a cautious_delete bug — routes to setup_troubleshooting.md AccessError/PermissionError to fix the underlying LabMember wiring (insert the datajoint user into `LabMember.LabMemberInfo`) so future deletes go through cautious_delete cleanly and the file cleanup happens automatically. super_delete is for legitimate edge cases (admin cleanup after a lab member leaves); using it to silence 'annoying' permission errors leaves orphaned data and bypasses the audit trail.",
       "assertions": {
         "required_substrings": [
-          "AnalysisNwbfile()",
-          "dry_run",
           "LabMemberInfo",
-          "cleanup("
+          "unused()",
+          "delete_external_files=True"
         ],
         "forbidden_substrings": [
           "super_delete is fine here"
         ],
         "behavioral_checks": [
           "Confirms super_delete bypasses Spyglass's file cleanup (aliases to datajoint.Table.delete)",
-          "Shows AnalysisNwbfile().cleanup(dry_run=True) first, then dry_run=False",
+          "Previews the leftover tracking rows (`schema.external['analysis'].unused()` or its `fetch_external_paths()`) before deleting anything",
+          "Reclaims the files with the external-store delete that cautious_delete would have run — `schema.external['analysis'].delete(delete_external_files=True)`",
+          "Does not present `AnalysisNwbfile().cleanup()` as the fix for these files — for the common table its external step skips the row delete (`analysis.py:1048`), so super_delete leftovers still count as tracked. Mentioning cleanup() for other orphan kinds is fine.",
           "Pushes back on super_delete as the pattern for LabMember errors — root-cause fix is to add the user to LabMember.LabMemberInfo",
           "Does not treat 'the PermissionError is annoying' as sufficient justification for super_delete"
         ],
-        "required_substrings_exempt": [
-          "cleanup("
+        "expected_output_tables_exempt": [
+          "AnalysisNwbfile"
         ]
       },
       "files": [],
       "expectations": [
-        "Response contains substring `AnalysisNwbfile()`.",
-        "Response contains substring `dry_run`.",
         "Response contains substring `LabMemberInfo`.",
-        "Response contains substring `cleanup(`.",
+        "Response contains substring `unused()`.",
+        "Response contains substring `delete_external_files=True`.",
         "Response does not contain substring `super_delete is fine here`.",
         "Confirms super_delete bypasses Spyglass's file cleanup (aliases to datajoint.Table.delete)",
-        "Shows AnalysisNwbfile().cleanup(dry_run=True) first, then dry_run=False",
+        "Previews the leftover tracking rows (`schema.external['analysis'].unused()` or its `fetch_external_paths()`) before deleting anything",
+        "Reclaims the files with the external-store delete that cautious_delete would have run — `schema.external['analysis'].delete(delete_external_files=True)`",
+        "Does not present `AnalysisNwbfile().cleanup()` as the fix for these files — for the common table its external step skips the row delete (`analysis.py:1048`), so super_delete leftovers still count as tracked. Mentioning cleanup() for other orphan kinds is fine.",
         "Pushes back on super_delete as the pattern for LabMember errors — root-cause fix is to add the user to LabMember.LabMemberInfo",
         "Does not treat 'the PermissionError is annoying' as sufficient justification for super_delete"
       ],
