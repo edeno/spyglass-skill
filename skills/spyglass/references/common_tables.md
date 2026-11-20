@@ -234,7 +234,20 @@ FirFilterParameters & 'filter_name LIKE "Theta%"'
 ### `BrainRegion`
 
 - **Primary Key**: `region_id`
-- Standardized anatomical labels (region_name, subregion_name).
+- Standardized anatomical labels (`region_name`, `subregion_name`, `subsubregion_name`).
+- Both `ElectrodeGroup` (`common_ephys.py:37`) and `Electrode` (`common_ephys.py:79`) carry a secondary `-> BrainRegion` FK. For one contact, use the electrode-level region.
+
+**Region of a single contact.** The region is set at ingest on `Electrode`. LFP filtering, spike sorting, and other pipeline steps don't change it, so you don't need a merge ID to look it up:
+
+```python
+from spyglass.common import BrainRegion, Electrode
+
+rows = Electrode * BrainRegion & {"nwb_file_name": nwb_file, "electrode_id": 7}
+print(len(rows))  # Electrode's key also includes electrode_group_name
+rows.fetch("electrode_group_name", "region_name", as_dict=True)
+```
+
+Go through a pipeline's electrode list (`LFPElectrodeGroup.LFPElectrode`, `SortGroup.SortGroupElectrode`) only when the question is which contacts that analysis used.
 
 ## Table Relationship Summary
 
@@ -245,7 +258,7 @@ Nwbfile
     ├── Session.Experimenter → LabMember
     ├── IntervalList (1:many)
     ├── ElectrodeGroup (1:many) → BrainRegion
-    │   └── Electrode (1:many)
+    │   └── Electrode (1:many) → BrainRegion
     ├── Raw (1:1)
     ├── TaskEpoch (1:many) → Task, CameraDevice
     ├── RawPosition (1:many)
