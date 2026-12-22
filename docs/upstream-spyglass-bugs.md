@@ -1,0 +1,75 @@
+# Upstream Spyglass bugs
+
+Bugs in [LorenFrankLab/spyglass](https://github.com/LorenFrankLab/spyglass) found while checking this skill against the source. **None of these has been reported upstream.**
+
+Checked against Spyglass `master` at 9e1b7360c (2026-12-17) with DataJoint 0.14.9. Nothing was run against a real database. "How we know" says what the evidence is:
+
+- **Run**: the Spyglass code was executed with the database mocked, or on throwaway files.
+- **Read**: found by reading the source, not executed.
+
+When one is fixed, delete its entry and the advice in the skill that works around it.
+
+## Deleting
+
+| # | Where | What happens | How we know | Skill advice that depends on it |
+| --- | --- | --- | --- | --- |
+| 1 | `utils/dj_merge_tables.py`, `Merge.delete` (also reached by `merge_delete`) | Passes `force_parts=True` to `Part.delete`, which doesn't accept it: `TypeError: ... unexpected keyword argument 'force_parts'`. Nothing is deleted | Run | `SKILL.md`, `destructive_operations.md`, `merge_methods.md` |
+| 2 | same file, `merge_delete_parent(dry_run=False)` | After deleting the merge rows, calls the Spyglass delete on a plain `FreeTable`: `AttributeError: 'FreeTable' object has no attribute 'cautious_delete'`. The source rows stay | Run | `destructive_operations.md` |
+| 3 | same file, `merge_delete_parent` → `_merge_restrict_parents` | Uses the default `add_invalid_restrict=True`, so a restriction on a field a part lacks selects every row of that source | Restriction run, rest read | `destructive_operations.md` |
+| 4 | same file, `_merge_restrict_parts` | Pops `source` from the caller's dict. `merge_delete_parent` then reuses that dict without it, so its second lookup can match every source | Removal run, effect read | none |
+| 5 | `utils/mixins/cautious_delete.py`, `cautious_delete` | After the delete returns, removes every unused tracked file in the raw and analysis stores, even if the user answered "no" | Read | `SKILL.md`, `destructive_operations.md` |
+| 6 | same file, `delete` | Drops the return value of `cautious_delete`, so `delete(dry_run=True)` returns `None`. `cautious_delete(dry_run=True)` returns unused files but never the rows | First part run, second read | `destructive_operations.md` |
+| 7 | `utils/dj_merge_tables.py`, `Merge.super_delete` | `super().delete` resolves to `CautiousDeleteMixin.delete`, so it doesn't bypass the check as its warning says | Run (method resolution order) | `destructive_operations.md` |
+| 8 | `decoding/decoding_merge.py`, `DecodingOutput.cleanup` | Deletes every `.nc` and `.pkl` under the analysis directory that decoding tables don't register, including files from other tools. `dry_run` defaults to `False`, and a dry run still logs "Removing ..." | Read | `destructive_operations.md`, `decoding_pipeline.md` |
+| 25 | `utils/dj_merge_tables.py`, `merge_delete` | With a key that matches nothing, `merge_restrict` returns `None` and the next call fails: `AttributeError: 'NoneType' object has no attribute 'fetch'`. Nothing is deleted | Read | none |
+
+Compact check for #1, no database needed:
+
+```python
+import inspect
+import datajoint as dj
+
+print(inspect.signature(dj.Part.delete))    # no force_parts
+```
+
+## Ingestion and configuration
+
+| # | Where | What happens | How we know |
+| --- | --- | --- | --- |
+| 9 | `common/populate_all_common.py`, `rollback_on_fail=True` | Rolls back with `super_delete`, which leaves the raw file's tracking row. Retrying with a corrected file of the same name should then fail with "A different version of ... has already been placed" | Read |
+| 10 | `config/dj_config.py` | Passes `filename=` to `save_dj_config`, whose parameter is `output_filename`. A custom name raises `ValueError`, or is ignored for the local and global cases. With no arguments the script sets `os.environ["SPYGLASS_BASE_DIR"] = None`, a `TypeError` | Read |
+
+## Fetching and populating
+
+| # | Where | What happens | How we know |
+| --- | --- | --- | --- |
+| 11 | `spikesorting/analysis/v1/group.py`, `SortedSpikesGroup.fetch_spike_data` | Looks up group members by session and group name only, ignoring `unit_filter_params_name`. Two groups with the same name and different filters are pooled | Read |
+| 12 | `spikesorting/spikesorting_merge.py`, `get_restricted_merge_ids` | For v0, renames `interval_list_name` to `sort_interval`, but the key field is `sort_interval_name`. The interval filter is silently dropped | Read |
+| 13 | `utils/dj_merge_tables.py`, `merge_populate` | With no `keys`, populates the source table's whole `key_source`, ignoring any restriction on the merge table, and inserts without naming the part | Read |
+| 14 | same file, `Merge.fetch_nwb` | Accepts `multi_source` and never uses it. With `return_merge_ids=True` it loops over the files of all sources so far, not just the current one | Read |
+| 15 | `position/position_merge.py`, `PositionOutput.fetch1_dataframe` | Fails for `ImportedPose` entries, which have `fetch_pose_dataframe` but no `fetch1_dataframe` | Read |
+
+## Export
+
+| # | Where | What happens | How we know |
+| --- | --- | --- | --- |
+| 16 | `common/common_usage.py`, `Export.make` | Clears stale `Export.Table` rows twice and `Export.File` rows never. The second call was probably meant for `self.File` | Read |
+| 17 | `utils/mixins/export.py`, `ExportMixin.is_restr` | `bool(restr) and not restr and ...` is always `False`, so during an export, chained restrictions are never combined and only the last one is logged | Run on six restriction types |
+| 18 | `utils/dandi_file_updates.py`, `format_experimenter_names` | Compares two arrays with `!=` in an `if`: `ValueError` with two or more experimenters. With one, the name is never reformatted | Run on temporary HDF5 files |
+
+## Pipelines
+
+| # | Where | What happens | How we know | Skill advice that depends on it |
+| --- | --- | --- | --- | --- |
+| 19 | `spikesorting/v1/curation.py`, `CurationV1.insert_curation` | The duplicate check looks for `curation_id == -1`, a value never assigned, instead of `parent_curation_id`. Every rerun with the default parent adds another curation | Read | `spikesorting_v1_pipeline.md` |
+| 20 | `lfp/analysis/v1/lfp_band.py`, `LFPBandSelection.set_lfp_band_electrodes` | The interval check restricts on `interval_name`, which `IntervalList` doesn't have. A misspelled interval passes and fails later on the foreign key | Read | `lfp_pipeline.md` |
+| 21 | same file, `LFPBandV1.compute_analytic_signal`, also phase and power | Columns are named in the caller's `electrode_list` order, but the data are in band order, so an unsorted list mislabels electrodes without an error. A numpy array with several elements raises `ValueError` | Read | `lfp_pipeline.md` |
+| 22 | same method | Compares `band_electrodes`, which are row numbers in the NWB electrode table, with electrode IDs. The two differ when IDs aren't 0 to N-1 | Read | none |
+| 23 | `position/v1/dlc_utils.py`, `infer_output_dir` | `all([file_name, dlc_model_name, epoch])` rejects epoch 0 as missing | Read | none |
+| 24 | `ripple/v1/ripple.py`, `RippleLFPSelection.set_lfp_electrodes` | The docstring says it removes existing electrodes first, but it only inserts with `replace=True`. A second call with a shorter list keeps the old electrodes | Read | `ripple_pipeline.md` |
+
+## Outdated documentation
+
+- `docs/src/ForDevelopers/Management.md` says each delete call removes orphaned `IntervalList` entries. It doesn't.
+- The `AnalysisRegistry` docstring in `common/common_nwbfile.py` lists `get_all_classes()`; the actual name is the `all_classes` property.
+- Notebooks `02_Insert_Data` and `04_Merge_Tables` mention `delete_downstream_parts`, which no longer exists.
