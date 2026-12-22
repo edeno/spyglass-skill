@@ -1,176 +1,114 @@
 # Export Pipeline
 
-The export pipeline produces a reproducible snapshot of tables and files used in a paper or analysis. It logs every fetch during an "export session," then bundles the touched tables and the raw + analysis NWB files it logged — plus files reached transitively through the restriction graph from logged tables and any linked files those resolve to (`common/common_usage.py:550`) — into an export package. Distinct from interactive sharing ([figurl.md](figurl.md)) and from the Kachery sync surface ([setup_config.md § Data Sharing Tables (Kachery)](setup_config.md#data-sharing-tables-kachery)).
+Export records which tables and files an analysis used, then packages them for a paper. For an interactive browser view, see [figurl.md](figurl.md). For sharing single files with collaborators, see [setup_config.md § Data Sharing Tables (Kachery)](setup_config.md#data-sharing-tables-kachery).
 
 ## Contents
 
-- [Overview](#overview)
+- [Before you start](#before-you-start)
 - [Workflow](#workflow)
 - [Key Tables and Methods](#key-tables-and-methods)
-- [Common Patterns](#common-patterns)
+- [Common errors](#common-errors)
+- [Preparing an export for DANDI](#preparing-an-export-for-dandi)
 
-## Overview
+## Before you start
 
-```python
-from spyglass.common.common_usage import ExportSelection, Export
-```
-
-Canonical notebook: `notebooks/05_Export.ipynb` (run this one; `notebooks/py_scripts/05_Export.py` is the jupytext mirror kept for PR review). Source: `src/spyglass/common/common_usage.py`.
+1. **Only what runs between start and stop is recorded.** Restart the kernel and run the whole analysis from the top, so that nothing comes from a variable loaded earlier.
+2. **Only tables with `SpyglassMixin` are recorded.** A direct fetch from a plain `dj.Manual` or `dj.Computed` table leaves no entry and no error. Such a table is exported only if it is upstream of a recorded one.
+3. **Chained restrictions are recorded as OR.** `Table & a & b` can export every row matching `a` or `b`. Combine them first: `Table & "a AND b"`, or `Table & dj.AndList([a, b])`.
+4. **One export at a time per Python process.** Starting a second one ends the first.
+5. **Use one Spyglass version for the whole paper**, including the final `populate_paper`. Mixed versions raise an error.
+6. **Re-running replaces results.** `start_export` with a `paper_id` and `analysis_id` that were already exported deletes that `Export` entry, and `populate_paper` replaces the paper's earlier package. Tell the user before doing either on a finished paper.
 
 ## Workflow
 
-Export has 3 phases: **log**, **populate**, **package**.
-
 ```python
-# 1. Log — start an export session, run your analysis, stop the session
-ExportSelection().start_export(paper_id="my_paper", analysis_id="analysis_v1")
+from spyglass.common.common_usage import Export, ExportSelection
+from spyglass.position import PositionOutput
 
-# ... run any queries/fetches you want included ...
-# Queries against tables that inherit SpyglassMixin / ExportMixin
-# participate. Custom dj.Manual / dj.Computed tables that don't inherit
-# the mixin are NOT logged on direct access — see "Pitfalls" below.
+paper_key = {"paper_id": "smith2024"}
 
+# 1. Record. One analysis_id per figure or analysis.
+ExportSelection().start_export(**paper_key, analysis_id="fig2")
+position = (PositionOutput & merge_key).fetch1_dataframe()
+# ... the rest of the analysis ...
 ExportSelection().stop_export()
 
-# 2. Populate — resolve the logged queries into a concrete export set
-Export().populate_paper(paper_id="my_paper")
+# 2. Review before packaging: are these the tables, rows, and files you expect?
+for table in ExportSelection().preview_tables(**paper_key):
+    print(table.full_table_name, len(table))
+print(ExportSelection().list_file_paths(paper_key, as_dict=False))
 
-# 3. Package — list the files and tables captured for the paper
-paths = ExportSelection().list_file_paths({"paper_id": "my_paper"})
-tables = ExportSelection().preview_tables(paper_id="my_paper")
+# 3. Package.
+Export().populate_paper(**paper_key)
 ```
+
+Too many rows in step 2 usually means an unrestricted fetch or a chained restriction. Pass `log_export=False` to a call that shouldn't be recorded, for example `Table().fetch(log_export=False)`.
+
+Step 3 adds everything upstream of the recorded rows. A file that links to other files is replaced in the list by the files it links to. It writes a dump script under the Spyglass export directory for that paper and lists the files in `Export.File`. The script runs `mysqldump`; it doesn't copy the NWB files.
+
+**Every analysis under a `paper_id` goes into one package.** There is no way to export one `analysis_id` alone; use a separate `paper_id` for that.
 
 ## Key Tables and Methods
 
-### `ExportSelection` (Manual)
-Tracks which queries/fetches were made during an export session.
+`ExportSelection` (what was recorded):
 
-- `start_export(paper_id, analysis_id)` — Begin logging
-- `stop_export()` — End logging
-- `list_file_paths(key, as_dict=True)` — File paths captured for a paper
-- `preview_tables(**kwargs)` — Tables captured for a paper
-- `show_all_tables(**kwargs)` — Full table set including ancestors
-- `paper_export_id(paper_id, return_all=False)` — Lookup export ID by paper
-- `get_restr_graph(...)` — Build the dependency graph of logged restrictions
+- `start_export(paper_id, analysis_id)`, `stop_export()`
+- `preview_tables(paper_id=...)`: recorded tables, restricted to the recorded rows
+- `show_all_tables(paper_id=...)`: the same, plus everything upstream
+- `list_file_paths(key, as_dict=True)`: recorded files. `Export.File` can list more, because it includes upstream and linked files.
+- `paper_export_id(paper_id, return_all=False)`
 
-### `Export` (Computed)
-Materializes the export from `ExportSelection`.
+`Export` (the package):
 
-- `populate_paper(paper_id, ...)` — Populate export for a specific paper
-- `prepare_files_for_export(key, n_processes=1)` — **admin-gated, in-place patcher** (NOT just staging). Iterates `Export.File.file_path` (raw and analysis NWB paths captured for the export, plus any unlinked files — `common/common_usage.py:640`) and calls `update_analysis_for_dandi_standard(filepath)` (`utils/dandi_file_updates.py:17`) on each, which opens the file in append mode (`h5py.File(filepath, "a")` at `:42`) and mutates targeted attrs/datasets inside the `with` block (sex / species / age / experimenter formatting; float16 → float32 conversion; missing DynamicTable id columns; source-script filename) — not a whole-file rewrite. After the edit it updates the DataJoint external table + checksum via `_resolve_external_table` (`:79-82`); the location resolves to `"raw"` for files ending in `_.nwb` and `"analysis"` otherwise (`:79`), so the helper updates raw external checksums too.
+- `populate_paper(paper_id, included_nwb_files=None, n_processes=1)`: `included_nwb_files` limits the export to those sessions.
+- `prepare_files_for_export(key)`: edits files for DANDI; see below.
 
-### `ExportErrorLog` (Manual)
-Logs errors encountered during export.
+`ExportErrorLog` lists files that failed during preparation.
 
-## Pitfalls (read before running an export)
+## Common errors
 
-1. **Only one export can be active per Python instance.** Calling `start_export` while another is running silently stops the first. If multiple people share a Python process (e.g., shared notebook kernel), coordinate export sessions or use separate processes.
-2. **Direct calls on tables without `SpyglassMixin` aren't logged.** Tables that inherit plain `dj.Manual`/`dj.Computed` (no `ExportMixin` via `SpyglassMixin`) won't write log entries when *they* are the entry point of a fetch — no error, the call is just invisible to `ExportSelection`. The export bundle isn't necessarily missing those tables' rows, though: ancestor tables can still be reached through the restriction graph from logged Spyglass tables and pulled into the export that way. The failure shape to watch for is "I called `MyCustomTable & key` directly and the rows didn't show up in `preview_tables`" — fix by adding `SpyglassMixin` so direct accesses also log.
-3. **Compound `&` restrictions inside an export are logged as OR, not AND.** A query built like `(Table & a) & b` during an active export produces an export bundle that includes every row matching `a` OR `b`, not just the intersection. For AND semantics, use `Table & dj.AndList([a, b])` or a single SQL string `Table & "a AND b"`. Verify with `preview_tables(paper_id=...)` after stopping the export.
-4. **`Export().populate_paper(paper_id="foo")` overwrites any previous export for the same `paper_id`.** No prompt, no confirmation — the prior bash script and `Export` rows are replaced. For a separately packaged export, use a **new `paper_id`**. Logging a new `analysis_id` under the same `paper_id` does *not* produce a separate package — it adds another log session that gets bundled into the same combined paper export on the next `populate_paper(paper_id=...)` call (see [Scoping an export to a single analysis](#scoping-an-export-to-a-single-analysis)).
-
-## Common Patterns
-
-### Logging a paper's queries
-
-```python
-sel = ExportSelection()
-sel.start_export(paper_id="smith2024", analysis_id="fig2")
-
-# fetch / fetch1 / restrict / join on SpyglassMixin tables during
-# this window are captured. fetch_nwb only writes a file-log entry
-# when the underlying NWB attribute is "analysis"
-# (`utils/mixins/fetch.py:306-310`); fetch_nwb on raw-only tables
-# still records the table/restriction but won't log a file row.
-from spyglass.position import PositionOutput
-merge_key = PositionOutput.merge_get_part(key).fetch1("KEY")
-position = (PositionOutput & merge_key).fetch1_dataframe()
-
-sel.stop_export()
-Export().populate_paper(paper_id="smith2024")
-```
-
-### Previewing what will be exported
-
-```python
-# See the tables captured for the paper
-ExportSelection().preview_tables(paper_id="smith2024")
-
-# List file paths that will be bundled — both the analysis NWB files
-# logged by `fetch_nwb()` calls AND raw NWB files explicitly logged
-# during the export (the helper composes `_list_analysis_files(...)`
-# + `_list_raw_files(...)`).
-ExportSelection().list_file_paths({"paper_id": "smith2024"})
-```
-
-### How export logging works
-
-Spyglass tables that inherit `SpyglassMixin` get `ExportMixin` by composition. When an export session is active, calls like `.fetch()`, `.fetch1()`, `.restrict()`, and `.join()` on those tables write log entries to `ExportSelection` via the `_log_fetch` and `_run_with_log` hooks. `.fetch_nwb()` writes a file-log entry only when the underlying NWB attribute is `"analysis"` (`utils/mixins/fetch.py:306-310`) — fetches against tables backed by raw-only NWB attrs still record the table/restriction but don't add a file row. Pass `log_export=False` to skip logging for a specific call.
-
-### Scoping an export to a single analysis
-
-`analysis_id` is a label for log sessions *within* a single `paper_id` — multiple analyses can be logged under one paper and then bundled together by `Export().populate_paper(paper_id=...)`, which keys the export row on the maximum `export_id` for that paper and assembles the restriction graph (via `get_restr_graph(paper_key)`) over every logged row in the paper. There is no `populate_paper` form that exports one `analysis_id` separately from its siblings — if you want a separately packaged export, use a *distinct* `paper_id`. Use `paper_export_id(paper_id, return_all=True)` to see all exports for a paper.
+- **`contains N restriction(s) matching the whole table`**: a shared table was fetched with no restriction. Inspect the entries with the query in the message. Then either remove them and record the fetch again with a restriction, or replace them with the exact keys. Confirm with the user before deleting entries.
+- **`Multiple versions in ExportSelection`** or **`Must use same Spyglass version`**: record every analysis for the paper again with the installed version.
 
 ## Preparing an export for DANDI
 
-`Export().populate_paper(...)` does *not* produce the analysis NWB files itself — those were written earlier by the upstream analysis pipelines. What `populate_paper` produces is the export *package*: the restriction graph, the SQL dump, and the `Export.File` row list (raw + analysis NWBs) that downstream tooling will consume. The DANDI step then uses `Export().prepare_files_for_export(...)` (`common/common_usage.py:630`) to mutate the files listed in `Export.File` — that's where the older-pynwb-conventions issue lands. Common validation failures from `pynwb.validate()` / DANDI's upload checks, grouped by what the patcher does and doesn't address:
+`populate_paper` lists files but doesn't fix older formatting that DANDI rejects. `prepare_files_for_export` does, by **editing the stored raw and analysis files in place**. It needs a Spyglass admin, and there's no undo.
 
-**Fixed by `update_analysis_for_dandi_standard`** (`utils/dandi_file_updates.py:41-63`):
+1. **List** exactly what will change:
 
-- `general/source_script` — missing `file_name` attribute (the patcher writes `grp.attrs["file_name"] = script_name`, `dandi_file_updates.py:98-103`)
-- `/general/subject/sex` — non-single-letter values (e.g. `"Female"` → `"F"`)
-- `/general/subject/species` — `"Rat"` → `"Rattus norvegicus"`
-- Missing `/general/subject/age` (default `"P4M/P8M"`)
-- Experimenter name format → `"Last, First"`
-- Float16 datasets → Float32
-- DynamicTable rows missing the `id` ElementIdentifiers column
+   ```python
+   export_key = (Export & paper_key & ExportSelection().paper_export_id("smith2024")).fetch1("KEY")
+   files = (Export.File & export_key).fetch("file_path")
+   print(len(files), *files, sep="\n")
+   ```
 
-**NOT covered by the patcher** (you may still see these from `pynwb.validate`):
+2. **Validate** first; if nothing fails, skip the edit:
 
-- `/specifications/...` — unused extension namespaces left on the file
-- Multi-dim `SpatialSeries` — legacy multi-LED layout
-- Other pynwb-version-specific failures the patcher doesn't enumerate
+   ```python
+   import pynwb
 
-For these, see the DANDI-prep tracking issue or hand-patch with `h5py` (admin / data-owner only — same caveats as the patcher).
+   for path in files:
+       errors = pynwb.validate(path=path)
+       print(path, errors or "ok")
+   ```
 
-**Run the patcher first.**
+3. **Confirm** the file list with the data owner, and copy the files somewhere safe. Other analyses use the same files.
+4. **Check the subject's age and weight.** If age is missing, the default writes `P4M/P8M`; if weight has no unit, it writes grams. Pass the true values: `age="P6M"` (or a dict of `subject_id` to age) and `weight_unit=...`.
+5. **Edit**, starting with a paper that has few files:
 
-```python
-from spyglass.common.common_usage import Export, ExportSelection
+   ```python
+   Export().prepare_files_for_export(export_key, age={"rat1": "P6M"}, weight_unit="g")
+   ```
 
-# `prepare_files_for_export` is the orchestrator — it iterates
-# `Export.File.file_path` for the export and calls
-# `update_analysis_for_dandi_standard` on each.
-# (`update_analysis_for_dandi_standard` is a standalone function in
-# `spyglass.utils.dandi_file_updates`, not a method on Export.) Note
-# the admin-gate caveat below.
-Export().prepare_files_for_export(paper_key)
+6. **Validate again** with the loop from step 2, and check that `fetch_nwb()` still loads one of the files.
 
-# Then re-validate. `list_file_paths` returns a list of dicts by
-# default (`{"file_path": "..."}`) — pass `as_dict=False` for plain
-# strings (`common/common_usage.py:228`). `pynwb.validate(path=...)`
-# validates a single file (`pynwb/validation.py:141`); the older
-# `paths=[...]` list form still works but is deprecated in PyNWB 4.0.
-import pynwb
-for path in ExportSelection().list_file_paths(paper_key, as_dict=False):
-    pynwb.validate(path=path)
-```
+The edit fixes sex and species codes, missing age, weight units, float16 data, missing table IDs, and the missing `source_script` file name, then updates the stored checksum. It does not fix unused cached extension specs, old multi-LED `SpatialSeries` layouts, or other errors from `pynwb.validate`.
 
-**Admin-permission gate note.** Both layers gate on admin:
-`Export.prepare_files_for_export` invokes `make_file_obj_id_unique`
-(in `spyglass.utils.dj_helper_fn`), which calls
-`LabMember.check_admin_privilege()`, AND
-`update_analysis_for_dandi_standard` itself runs
-`LabMember().check_admin_privilege(...)` at
-`utils/dandi_file_updates.py:36-38`. There is no non-admin code path
-through this helper. If you are a non-admin preparing your own
-export, work with a lab admin to run it. **Don't manually edit
-analysis files outside this admin-gated helper** — the helper
-opens the NWB in append mode AND updates the DataJoint external
-table / checksum via `_resolve_external_table`
-(`utils/dandi_file_updates.py:79-82`); a hand-edit that skips that
-re-checksum step will trip every subsequent `fetch_nwb()` on the
-file. The DANDI-prep tracking issue lists the individual h5py
-patch scripts that implement each sub-fix; if you need to run them
-out-of-band, route the result back through the external-table
-resolve afterwards.
+**If it stops with an error, the current file may be partly edited and its checksum out of date.** Restore that file from the copy before doing anything else. Two causes:
+
+- `Unexpected value for sex` or a species message: the stored value isn't one it can convert.
+- `The truth value of an array with more than one element is ambiguous`: the file has more than one experimenter, which the name formatting step can't handle. Stop and tell the user this is an upstream bug. Names in files with one experimenter are also left unchanged.
+
+With `n_processes` above 1, errors don't stop the run; check `ExportErrorLog`.
+
+**Don't edit these files by hand with `h5py`.** The checksum in the database won't match, and later fetches of the file fail.

@@ -1,71 +1,38 @@
 # Group Tables
 
-Group tables aggregate many upstream rows under one stable key, often user-named, so downstream pipelines can foreign-key the *group* instead of the underlying rows. Different shape from merge tables; different problem solved. This file is the landing target when a question references a `*Group` table or talks about "grouping units / electrodes / position streams together for one downstream analysis."
+A group table gives a name to a set of upstream rows so that one downstream analysis can reference the set with a single key. Read this when a question involves a `*Group` table, or combining several units, electrodes or position streams into one input.
 
 ## Contents
 
-- [What is a group table?](#what-is-a-group-table)
-- [Why they exist](#why-they-exist)
-- [Concrete examples in Spyglass](#concrete-examples-in-spyglass)
-- [Group vs. merge — quick comparison](#group-vs-merge--quick-comparison)
+- [How they work](#how-they-work)
+- [Group tables in Spyglass](#group-tables-in-spyglass)
+- [Group vs. merge](#group-vs-merge)
 - [Semantic subsets before create_group](#semantic-subsets-before-create_group)
 - [Worked example](#worked-example)
-- [Cross-references](#cross-references)
 
-## What is a group table?
+## How they work
 
-A group table is a `dj.Manual` (occasionally `dj.Lookup`) paired with a `dj.Part` table whose rows reference the upstream entities being grouped. The most common PK shape is a user-supplied name plus the session it belongs to, but exceptions exist: `PoseGroup` is **global** and keyed only on `pose_group_name` (`behavior/v1/core.py:19-23`), and `SortGroup` keys on `(nwb_file_name, sort_group_id)` — an integer ID, not a user name (`spikesorting/v1/recording.py:34-42`). Don't assume `<name> + nwb_file_name` for every group table; look at the heading. The general shape:
+A group is a `dj.Manual` master plus a part table with one row per member. Downstream tables reference the master only. **Members don't come along with the foreign key**: read them from the part (`SortedSpikesGroup.Units & group_key`) or with a helper such as `SortedSpikesGroup.fetch_spike_data(group_key)`.
 
-```
-class FooGroup(SpyglassMixin, dj.Manual):
-    definition = """
-    -> Session
-    foo_group_name: varchar(80)
-    """
+`create_group(...)` inserts the master row and the member rows. It never appends: if the group already exists, its members stay as they were, and most versions of the method don't raise. Check first, then use a new name for different members. To replace a group, delete it, which also deletes the results built on it; see [destructive_operations.md](destructive_operations.md).
 
-    class Member(SpyglassMixinPart):
-        definition = """
-        -> master
-        -> SomeUpstreamTable
-        """
-```
+## Group tables in Spyglass
 
-Downstream tables foreign-key `FooGroup` (the master). The part rows do **not** "come along automatically" — a downstream table that FKs the master sees the master's PK fields and gets the natural join with the part only when something explicitly references the part table. Most groups expose a helper method on the master that materializes the membership list when needed (`SortedSpikesGroup.fetch_spike_data` at `spikesorting/analysis/v1/group.py:288-296` queries `SortedSpikesGroup.Units` directly), or the consumer joins the part table inline (`*Group * Group.Member`) inside `make()`. The user picks the group name; the framework manages the cardinality of the master row, but accessing members is an explicit step.
+| Group (part) | Primary key | Members | If it already exists | Used by |
+| --- | --- | --- | --- | --- |
+| `SortedSpikesGroup` (`.Units`) | `nwb_file_name`, `unit_filter_params_name`, `sorted_spikes_group_name` | `SpikeSortingOutput` merge IDs, as `spikesorting_merge_id` | raises `ValueError` | `SortedSpikesDecodingSelection`, `MuaEventsV1` |
+| `UnitWaveformFeaturesGroup` (`.UnitFeatures`) | `nwb_file_name`, `waveform_features_group_name` | `UnitWaveformFeatures` rows | warns, unchanged | `ClusterlessDecodingSelection` |
+| `PositionGroup` (`.Position`) | `nwb_file_name`, `position_group_name` | `PositionOutput` merge IDs, as `pos_merge_id` | logs, unchanged | both decoding selections |
+| `PoseGroup` (`.Pose`) | `pose_group_name` only; not tied to a session | `PositionOutput` merge IDs for pose sources, as `pose_merge_id` | warns, unchanged | MoSeq selections |
 
-## Why they exist
+`unit_filter_params_name` is easy to leave out of a `SortedSpikesGroup` key. It names a row in `UnitSelectionParams`, which filters units by curation label when the group is read. Other tables also group rows, for example `SortGroup` and `LFPElectrodeGroup`; check the heading for their keys.
 
-Many analyses operate on a *set* of upstream rows that are conceptually one input but live in many DataJoint rows. Concrete cases:
+Full flows: [decoding_pipeline.md](decoding_pipeline.md), [mua_pipeline.md](mua_pipeline.md), [behavior_pipeline.md](behavior_pipeline.md).
 
-- A decoding run consumes spike times from a chosen subset of sorted units across multiple sort groups. Without grouping, the decoding selection table would need a multi-row primary key with one row per unit — every fetch would have to re-aggregate.
-- The same decoding run uses one or more position streams (head, body, nose). Each is a separate row in `PositionOutput`; the analysis treats them as one position vector.
+## Group vs. merge
 
-A group table assigns the user's chosen subset a single name. Downstream selection rows then carry one foreign key (the group name) instead of N (one per upstream row), which keeps the dependency graph readable and the `populate()` call cardinality sane.
-
-## Concrete examples in Spyglass
-
-| Group table | Part table | Upstream entities grouped | Downstream consumers |
-|-------------|------------|---------------------------|----------------------|
-| `SortedSpikesGroup` (`spyglass/spikesorting/analysis/v1/group.py`) | `SortedSpikesGroup.Units` | merge keys from `SpikeSortingOutput` (one row per sorted unit set) | `SortedSpikesDecodingSelection`, `MuaEventsV1` (FKs `SortedSpikesGroup` directly at `mua/v1/mua.py:66`; no `MuaEventsV1.Selection` part exists) |
-| `UnitWaveformFeaturesGroup` (`spyglass/decoding/v1/clusterless.py:45-55`) | `UnitWaveformFeaturesGroup.UnitFeatures` | merge keys from `UnitWaveformFeatures` (one row per per-unit waveform-feature set) | `ClusterlessDecodingSelection` (full clusterless flow → [decoding_pipeline.md](decoding_pipeline.md)) |
-| `PositionGroup` (`spyglass/decoding/v1/core.py`) | `PositionGroup.Position` | merge keys from `PositionOutput` (one row per position stream) | `SortedSpikesDecodingSelection`, `ClusterlessDecodingSelection` |
-| `PoseGroup` (`spyglass/behavior/v1/core.py:16-29`) | `PoseGroup.Pose` | merge keys from `PositionOutput` for pose-bearing parts (DLCPosV1 etc.) — global, *not* session-scoped (PK is just `pose_group_name`) | `MoseqModelSelection`, `MoseqSyllableSelection` (full MoSeq flow → [behavior_pipeline.md](behavior_pipeline.md)) |
-| `UnitSelectionParams` (`spyglass/spikesorting/analysis/v1/group.py`) | — | label-filter parameters (e.g. `all_units`, `exclude_noise`) referenced from `SortedSpikesGroup`'s primary key | `SortedSpikesGroup` |
-
-`UnitSelectionParams` is a parameter table referenced *from* `SortedSpikesGroup`'s PK rather than a group itself; it's listed here because it's part of the same end-to-end "group some units for decoding" flow — picking a label filter is one of the inputs the group is built from.
-
-## Group vs. merge — quick comparison
-
-Same suffix conventions live nearby (`*Group` vs. `*Output`), and both involve a master + part shape, but the problem they solve is different.
-
-| | Merge table | Group table |
-|---|---|---|
-| Rows aggregated | Different *versions* of one analysis (v0 vs v1, sorter A vs sorter B). One row per version per upstream input. | Multiple upstream entities grouped into one named set. One row per member. |
-| PK shape on master | `merge_id` only | Per-table; user-supplied. `SortedSpikesGroup` keys on `(nwb_file_name, unit_filter_params_name, sorted_spikes_group_name)` (`spikesorting/analysis/v1/group.py:95-97` — note the `-> UnitSelectionParams` FK in the PK). `PositionGroup` keys on `(nwb_file_name, position_group_name)` only (`decoding/v1/core.py:130`). Downstream-FK or `create_group(...)` callers must supply the right tuple — `unit_filter_params_name` is required for SortedSpikesGroup and is a common omission. |
-| Downstream FK target | The master's `merge_id` (opaque UUID) | The group name (semantic, user-readable) |
-| Helper methods | `merge_get_part`, `merge_restrict`, `merge_get_parent`, `merge_delete` | `create_group()` instance method on the master |
-| Common landmines | Classmethod-discard on restricted relations, silent-no-op on `& {nwb_file_name: ...}` (see [merge_methods.md](merge_methods.md)) | Re-creating an existing group has different per-table behavior — must delete first or pick a new name; downstream-name reuse not enforced. Source-verified split: `SortedSpikesGroup.create_group` raises; `PositionGroup.create_group` logs and returns; `UnitWaveformFeaturesGroup.create_group` warns and returns; `PoseGroup.create_group` warns and returns. None of these are append-like (see SortedSpikesGroup section below for the full pattern). |
-
-Use a merge when you have *interchangeable* implementations of one analysis. Use a group when you have *several distinct entities* that one downstream analysis needs as a unit.
+- **Merge table**: interchangeable *versions* of one result. Its key is an opaque `merge_id`. See [merge_methods.md](merge_methods.md).
+- **Group table**: *different* rows that one analysis needs together. Its key includes a name the user chose.
 
 ## Semantic subsets before create_group
 
@@ -103,8 +70,7 @@ from spyglass.spikesorting.analysis.v1.group import (
 )
 
 # 1. Resolve through the v1 selection tables: the CurationV1 merge part
-#    has sorting_id + curation_id, but no nwb_file_name. A bare
-#    merge_restrict session filter therefore cannot find these rows.
+#    has sorting_id + curation_id, but no nwb_file_name.
 nwb_file = "j1620210710_.nwb"
 curation_id = 0  # Initial curation; choose the intended curation for your analysis.
 merge_ids = SpikeSortingOutput().get_restricted_merge_ids(
@@ -128,25 +94,14 @@ group_name = "session_units_exclude_noise"
 existing = SortedSpikesGroup & {
     "nwb_file_name": nwb_file,
     "sorted_spikes_group_name": group_name,
-    "unit_filter_params_name": filter_name,
 }
-print(len(existing), "existing rows for this group key")
+if len(existing):
+    raise ValueError("Group exists; reuse it or choose another name")
 
-# 4. Create the group. create_group() inserts the master row and all
-#    part rows in one call; it raises if a row with the same
-#    (nwb_file_name, unit_filter_params_name, sorted_spikes_group_name)
-#    triple already exists (`spikesorting/analysis/v1/group.py:119-125`).
-#    The same group_name CAN coexist under a different
-#    unit_filter_params_name — they're distinct rows by PK
-#    (`spikesorting/analysis/v1/group.py:95-97`). HOWEVER:
-#    `SortedSpikesGroup.fetch_spike_data` only restricts the Units
-#    part by (`nwb_file_name`, `sorted_spikes_group_name`)
-#    (`spikesorting/analysis/v1/group.py:318-322`) — it does NOT filter
-#    by `unit_filter_params_name`. If two rows share a group_name
-#    under different filter params, fetch_spike_data merges their
-#    units silently. Keep `sorted_spikes_group_name` unique per
-#    session unless you've verified the helper behavior matches
-#    your intent.
+# 4. Create the group. Keep the group name unique within the session, even
+#    across filters: fetch_spike_data finds members by session and group name
+#    and ignores unit_filter_params_name, so two groups that share a name
+#    have their units combined without a warning.
 SortedSpikesGroup().create_group(
     nwb_file_name=nwb_file,
     group_name=group_name,
@@ -161,15 +116,7 @@ group_key = {
     "unit_filter_params_name": filter_name,
 }
 print((SortedSpikesGroup & group_key).fetch1())
-print(len(SortedSpikesGroup.Units & group_key), "units in the group")
+print(len(SortedSpikesGroup.Units & group_key), "unit sets in the group")
 ```
 
-The decoding-selection insert then takes `group_key` as one foreign-key block; `SortedSpikesDecodingSelection` declares `-> SortedSpikesGroup`. The part rows are *not* implicitly carried by the master FK — the decoding `make()` materializes them by calling `SortedSpikesGroup.fetch_spike_data(key, return_unit_ids=True)` (the second positional is `time_slice`, an optional interval defaulting to `None`, not a time vector — for a time-vector API use `get_spike_indicator(key, time)` / `get_firing_rate(key, time)`), which queries `SortedSpikesGroup.Units` explicitly (`spikesorting/analysis/v1/group.py:318`).
-
-## Cross-references
-
-- [merge_methods.md](merge_methods.md) — sister concept. Classmethod-discard is the merge-table footgun where a restricted relation is silently dropped because the method is a `@classmethod` that ignores `self`. Group-master methods need to be checked individually: `SortedSpikesGroup.fetch_spike_data(key, ...)` is a `@classmethod`, but it takes `key` as an explicit argument and routes through `get_fully_defined_key(key)` (`spikesorting/analysis/v1/group.py:288, 313`), so the merge-style classmethod-discard footgun doesn't apply there. The general rule still holds: don't rely on relation restrictions reaching the method body unless the method is documented as instance- or restriction-aware.
-- [common_tables.md](common_tables.md) — `Session`, the common upstream FK for most session-scoped group masters; check the per-table heading for exceptions (e.g. `PoseGroup` is global and does not FK `Session`; `UnitSelectionParams` is a parameter table referenced from `SortedSpikesGroup`'s PK, not a group master).
-- [spyglassmixin_methods.md](spyglassmixin_methods.md) — `cautious_delete` semantics apply to groups; deleting a group cascades to its part rows.
-- [decoding_pipeline.md](decoding_pipeline.md) — `SortedSpikesDecodingSelection` and `ClusterlessDecodingSelection` are the canonical downstream consumers.
-- [mua_pipeline.md](mua_pipeline.md) — `MuaEventsV1` consumes `SortedSpikesGroup` directly (no `Selection` part).
+Pass `group_key` to the decoding selection insert. Its `make()` loads the members with `SortedSpikesGroup.fetch_spike_data(key, return_unit_ids=True)`. For spikes binned to a time vector, use `get_spike_indicator(key, time)` or `get_firing_rate(key, time)`; the second argument of `fetch_spike_data` is a time *slice*.

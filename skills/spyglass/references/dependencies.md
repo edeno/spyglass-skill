@@ -1,177 +1,101 @@
 # External Dependencies Reference
 
-How Spyglass uses its key external packages — DataJoint, PyNWB / HDMF, SpikeInterface, `non_local_detector`, `track_linearization`, `position_tools`, `ripple_detection`, DLC / DeepLabCut, MoSeq / `keypoint_moseq`, Kachery. Only Spyglass-specific integration patterns are documented here; generic package usage (NumPy, pandas, matplotlib) is omitted.
+How Spyglass uses its main external packages, and what to check when a version mismatch breaks something. For installing or creating an environment, see [setup_install.md](setup_install.md).
 
 ## Contents
 
-- [Core Dependencies](#core-dependencies)
-- [Analysis Dependencies](#analysis-dependencies)
-- [Optional Dependencies](#optional-dependencies)
-- [Dependency Tiers](#dependency-tiers)
+- [Which packages come with Spyglass](#which-packages-come-with-spyglass)
+- [NWB files](#nwb-files)
+- [SpikeInterface](#spikeinterface)
+- [Decoding and analysis packages](#decoding-and-analysis-packages)
 
-## Core Dependencies
+## Which packages come with Spyglass
 
-### DataJoint
+The installed version's own requirements are the source of truth. Read them rather than guessing:
 
-All Spyglass tables inherit from DataJoint table types (`dj.Manual`, `dj.Computed`, `dj.Lookup`, `dj.Imported`). See [datajoint_api.md](datajoint_api.md) for query syntax.
-
-### PyNWB + HDMF
-
-Most raw and analysis data is stored in NWB files (HDF5-based) — tables reference NWB objects by `object_id`. The `fetch_nwb()` method is inherited via `SpyglassMixin` (from `FetchMixin`) but only resolves on **NWB-backed tables** — those that FK to `Nwbfile` / `AnalysisNwbfile` or set `_nwb_table = ...`. Calling it elsewhere raises `NotImplementedError` from `FetchMixin._nwb_table_tuple` (see `src/spyglass/utils/mixins/fetch.py`). Selection / parameter / interval / config tables that don't carry an NWB FK do not support it.
-
-**Exception — decoding output is not NWB.** `ClusterlessDecodingV1` and the SortedSpikes decoding equivalents store results as `xarray` netCDF (`.nc`) at a `filepath@analysis` external store, with the classifier pickled alongside (`.pkl`). They expose dedicated fetchers: `fetch_results()` (`xr.Dataset`) at `decoding/v1/clusterless.py:453`, `fetch_model()` at `:470`, `fetch_environments()` at `:475` — not `fetch_nwb()`. The storage declaration is at `decoding/v1/clusterless.py:99` (`results_path: filepath@analysis`).
-
-```python
-# Fetch NWB objects from an NWB-backed table (e.g. LFPV1, TrodesPosV1, Raw).
-# `fetch_nwb()` returns a list and does not enforce one-row cardinality.
-rel = Table & key
-n_rows = len(rel)
-if n_rows != 1:
-    raise ValueError(f"key matched {n_rows} rows; tighten before fetch_nwb")
-nwb_data = rel.fetch_nwb()
-
-# Access data from NWB object
-lfp_series = nwb_data[0]['lfp']
-data = lfp_series.data[:]
-timestamps = lfp_series.timestamps[:]
+```bash
+python - <<'PY'
+from importlib.metadata import requires, version
+print(version("spyglass-neuro"))
+print(*requires("spyglass-neuro"), sep="\n")
+PY
 ```
 
-NWB extensions used (current `pyproject.toml:56-59`): `ndx-franklab-novela>=0.2.4` (Franklab metadata), `ndx-optogenetics==0.3.0`, `ndx-ophys-devices`, `ndx-pose` (pose estimation data).
+| Installed by | Packages |
+| --- | --- |
+| Core | `datajoint`, `pynwb`, `hdmf`, `spikeinterface`, `probeinterface`, `sortingview`, `non-local-detector`, `track-linearization`, `position-tools`, `ripple-detection`, and the NWB extensions `ndx-franklab-novela`, `ndx-optogenetics`, `ndx-ophys-devices`, `ndx-pose` |
+| `[dlc]` | `deeplabcut`, `ffmpeg` |
+| `[moseq-cpu]` or `[moseq-gpu]` | `keypoint-moseq`, `jax-moseq`, `jax` |
+| `[kachery-legacy]` (deprecated), or `[kachery-cloud]` on versions without it | `kachery-cloud` and related packages, needed for Kachery sharing and [FigURL](figurl.md) |
+| Not installed by Spyglass | `pynapple`, needed for `fetch_pynapple()` |
 
-### SpikeInterface
+Several pins are deliberate: SpikeInterface 0.99 needs `numpy<2` and `scipy<1.13`, and optogenetics ingestion reads the `ndx-ophys-devices` 0.3 layout. If installing something else upgrades one of these, reinstall Spyglass's requirements or use a separate environment instead of patching Spyglass.
 
-The spike sorting pipeline uses SpikeInterface for recording preprocessing, running sorters, extracting waveforms, computing quality metrics, and curation.
+## NWB files
+
+Most raw and computed data live in NWB files, and tables store the object IDs. `fetch_nwb()` works only on tables that reference `Nwbfile` or `AnalysisNwbfile` (or set `_nwb_table`); others raise `NotImplementedError`. It returns a list with one dict per row.
 
 ```python
-import spikeinterface as si
+rel = LFPV1 & key
+assert len(rel) == 1
+lfp = rel.fetch_nwb()[0]["lfp"]        # an NWB ElectricalSeries
+data, timestamps = lfp.data[:1000], lfp.timestamps[:1000]
+```
 
-# Objects returned by Spyglass:
-recording = SpikeSortingOutput().get_recording({"merge_id": mid})  # BaseRecording
-sorting = SpikeSortingOutput().get_sorting({"merge_id": mid})      # BaseSorting
+Slice large series before loading them. Parameter, selection and interval tables have no NWB file to fetch.
 
-# Access data
+**Decoding results are not NWB.** They are `xarray` netCDF files with a pickled classifier; use `DecodingOutput.fetch_results(key)` and `DecodingOutput.fetch_model(key)`.
+
+## SpikeInterface
+
+Used for preprocessing, sorting, waveforms, metrics and curation. Spyglass returns SpikeInterface objects:
+
+```python
+recording = SpikeSortingOutput().get_recording({"merge_id": merge_id})
+sorting = SpikeSortingOutput().get_sorting({"merge_id": merge_id})
+
 traces = recording.get_traces(start_frame=0, end_frame=1000)
 unit_ids = sorting.get_unit_ids()
-spike_train = sorting.get_unit_spike_train(unit_id=0)
+spike_train = sorting.get_unit_spike_train(unit_id=unit_ids[0])
 ```
 
-Sorters in `SpikeSorterParameters.contents`: Spyglass hard-codes two — `mountainsort4` (with two preset rows for tetrode vs probe) and `clusterless_thresholder` (`spikesorting/v1/sorting.py:158-184`). The list then `extend()`s with `[sorter, "default", sis.get_default_sorter_params(sorter)]` for every sorter that **SpikeInterface wraps** (`sis.available_sorters()` at `spikesorting/v1/sorting.py:185-190`). Important: `available_sorters()` returns the wrapper list — every sorter SpikeInterface knows how to drive — *not* the locally usable list. So the default-parameter row exists for `kilosort2_5`, `kilosort3`, `ironclust`, `mountainsort5`, etc. on every install, but **runtime execution** is where a missing Kilosort / IronClust / etc. binary or env actually fails (typically a `SpikeSortingException` / `FileNotFoundError` at sort time, not at row-insert time). Use `sis.installed_sorters()` (not `available_sorters()`) to enumerate what your environment can actually run; cross-check before inserting a `SpikeSortingSelection` row that points at a non-installed sorter. Note `kilosort2_5` (with the underscore-5), not `kilosort2`. Other sorters require their own per-sorter wrappers / params rows.
+**A parameter row doesn't mean the sorter is installed.** `SpikeSorterParameters` gets a `default` row for every sorter SpikeInterface has a wrapper for. List what this environment can run:
 
-### SpikeInterface / Spyglass version coupling
+```python
+import spikeinterface.sorters as sis
 
-Spyglass's spike sorting pipeline pins a specific SpikeInterface range.
-Installing a different upstream version breaks every stage (recording,
-sorter, waveforms, metrics, curation) because SpikeInterface changes its
-public API across minor releases.
+print(sis.installed_sorters())     # available_sorters() lists wrappers only
+```
 
-**Check pinning before debugging sorter/metric errors.**
+**Check the version before debugging sorter or metric errors.** SpikeInterface changes its API between minor releases, and Spyglass supports a narrow range. These usually mean the installed version is outside it:
+
+- `module 'spikeinterface' has no attribute 'WaveformExtractor'`
+- `NumpySorting` has no attribute `from_unit_dict`
+- `got an unexpected keyword argument` or `got multiple values for keyword argument` from a SpikeInterface function
 
 ```bash
 python -c 'import spikeinterface; print(spikeinterface.__version__)'
-grep -E 'spikeinterface' pyproject.toml environments/environment*.yml
 ```
 
-Common symptom → upstream version that changed it:
+Compare it with the requirement printed by the command in the first section, and reinstall within that range. If the version is in range, check the parameter row being passed instead.
 
-| Error fragment | SpikeInterface version that introduced/removed it |
-|---|---|
-| `module 'spikeinterface' has no attribute 'WaveformExtractor'` | removed after 0.99.x (replaced by `SortingAnalyzer`) |
-| `NumpySorting' has no attribute 'from_unit_dict'` | renamed post-0.99 |
-| `For recording with dtype=int you must set dtype=float32 OR set a int_scale` | required from 0.97+ |
-| `compute_snrs() got an unexpected keyword argument 'num_chunks_per_segment'` | moved under `random_chunk_kwargs_dict` |
-| `extract_waveforms() got multiple values for keyword argument 'sparse'` | 0.99+ signature |
-| `check_params() got an unexpected keyword argument 'outputs'` | dropped from `detect_peaks` |
-| `AttributeError: module 'spikeinterface.core' has no attribute 'BinaryRecordingExtractor'` | renamed to `BinaryFolderRecording` in 0.96; v0 spike-sorting code paths only — v1 does not hit this |
+## Decoding and analysis packages
 
-**Fix.** Reinstall SpikeInterface at the pinned version (e.g.
-`pip install 'spikeinterface==0.99.1'`) rather than patching the Spyglass
-parameter dict. For `MetricParameters`, wrap `num_chunks_per_segment` /
-`chunk_size` / `seed` under `random_chunk_kwargs_dict`. For whitening,
-use `spikeinterface.preprocessing.whiten(rec, dtype='float32')` or pass
-`int_scale=256` — never `float16`. v0 pipeline code paths are not kept
-in sync with modern SpikeInterface; migrate to v1.
+Prefer the Spyglass table methods. Import these packages directly only for work outside the pipeline.
 
-## Analysis Dependencies
+| Package | Used for | Reach it through |
+| --- | --- | --- |
+| `non_local_detector` | State-space decoding | [decoding_pipeline.md](decoding_pipeline.md) |
+| `track_linearization` | 2D to 1D position (`make_track_graph`, `plot_track_graph`) | [linearization_pipeline.md](linearization_pipeline.md) |
+| `position_tools` | Speed, distance, smoothing, interpolation | [position_pipeline.md](position_pipeline.md) |
+| `ripple_detection` | Ripples and multiunit events | [ripple_pipeline.md](ripple_pipeline.md), [mua_pipeline.md](mua_pipeline.md) |
+| `deeplabcut` | Pose estimation | [position_dlc_v1_pipeline.md](position_dlc_v1_pipeline.md) |
+| `keypoint_moseq` | Behavioral syllables | [behavior_pipeline.md](behavior_pipeline.md) |
 
-### non_local_detector (State Space Decoding)
-
-The decoding pipeline uses non_local_detector classifiers to decode position from clusterless waveform features or sorted spike trains.
-
-```python
-from non_local_detector import (
-    NonLocalClusterlessDetector,    # Clusterless decoder
-    NonLocalSortedSpikesDetector,   # Sorted spikes decoder
-    ContFragClusterlessClassifier,  # Continuous fragment (clusterless)
-    ContFragSortedSpikesClassifier, # Continuous fragment (sorted)
-)
-
-# Spyglass integration (decoding-only convenience; not available on other *Output tables):
-model = DecodingOutput.fetch_model(key)      # Returns one of the above classes
-results = DecodingOutput.fetch_results(key)  # Returns xarray Dataset
-```
-
-### track_linearization
-
-Converts 2D position to 1D linearized position. Used by linearization and decoding pipelines.
-
-```python
-from track_linearization import (
-    make_track_graph,           # Create networkx graph from coordinates
-    get_linearized_position,    # Main linearization function
-    plot_track_graph,           # Visualization
-)
-```
-
-### position_tools
-
-Position pipelines (Trodes and DLC) use these for smoothing, velocity, and distance calculations.
-
-```python
-from position_tools import (
-    get_distance, get_velocity, get_speed, get_angle,
-    get_centroid, interpolate_nan,
-)
-from position_tools.core import gaussian_smooth
-```
-
-### ripple_detection
-
-Ripple pipeline detects sharp-wave ripples; MUA pipeline detects population bursts.
-
-```python
-from ripple_detection import (
-    Kay_ripple_detector, Karlsson_ripple_detector,
-    multiunit_HSE_detector,
-)
-```
-
-### xarray
-
-Decoding results are stored as xarray Datasets with labeled dimensions.
+Decoding results are `xarray` datasets. Posteriors have a stacked `state_bins` dimension:
 
 ```python
 results = DecodingOutput.fetch_results(key)
-posterior = results.acausal_posterior  # DataArray with dims (time, state_bins)
 interval_0 = results.where(results.interval_labels == 0, drop=True)
+position_posterior = results.acausal_posterior.unstack("state_bins").sum("state")
 ```
-
-## Optional Dependencies
-
-| Package | Install extra | Spyglass integration |
-| --------- | -------------- | --------------------- |
-| DeepLabCut | `[dlc]` | DLC position pipeline wraps it for pose estimation. Interact via Spyglass tables, not DLC directly |
-| keypoint_moseq | `[moseq-cpu]` or `[moseq-gpu]` | Behavior pipeline's MoSeq module for behavioral syllable discovery |
-| pynapple | NOT in `pyproject.toml` | `fetch_pynapple()` is wired through `FetchMixin` on NWB-backed tables (same gate as `fetch_nwb()`), but the `pynapple` package itself is not listed as a Spyglass install requirement. Install it explicitly (`pip install pynapple`) if you need this method. |
-| kachery-cloud | `[kachery-cloud]` (`pip install 'spyglass-neuro[kachery-cloud]'`, `pyproject.toml:95-99`) | Kachery for NWB-file / sorting sharing; backs the FigURL curation UI. `sortingview` (`pyproject.toml:72`) is core, but `kachery-cloud` is an optional extra — install it before any FigURL / Kachery upload. |
-
-## Dependency Tiers
-
-The boundary between "installed by Spyglass core" and "optional / extra-required" comes from `pyproject.toml`. Verify on your install with `pip show <package>` or by reading `pyproject.toml` directly — that file is the source of truth, this table is a routing aid.
-
-| Tier | Packages | Source |
-| ------ | ---------- | ----------- |
-| **Core** (always installed) — PyPI distribution name → Python import name where they differ | `datajoint`, `pynwb`, `hdmf`, `spikeinterface`, `probeinterface`, `sortingview`, `non-local-detector` (`import non_local_detector`), `track-linearization` (`import track_linearization`), `position-tools` (`import position_tools`), `ripple-detection` (`import ripple_detection`), `ndx-franklab-novela`, `ndx-optogenetics`, `ndx-ophys-devices`, `ndx-pose` (`xarray` is *not* declared here — it is pulled in transitively via `non-local-detector`) | `pyproject.toml` `dependencies = [...]` (lines 43–75 in current source) |
-| **Pose Estimation** | `deeplabcut` (extras include `ffmpeg`) | Optional install extra `[dlc]` |
-| **Behavior** | `keypoint-moseq` (`import keypoint_moseq`), `jax-moseq`, `jax` | Optional install extras `[moseq-cpu]` / `[moseq-gpu]` |
-| **Test/dev only — NOT core** | `kachery`, `kachery-client`, `kachery-cloud`, `pytest`, `docker`, `netcdf4` | Optional install extra `[test]` (`pyproject.toml:110-122`). **None** of the `kachery` packages are in the core `dependencies` array — `kachery` / `kachery-client` / `kachery-cloud` ship only via the `[test]` and `[kachery-cloud]` extras. Do not assume any of them on a fresh core install. |
-| **Not installed by Spyglass** | `pynapple` | Required separately (`pip install pynapple`) when calling `fetch_pynapple()` |
