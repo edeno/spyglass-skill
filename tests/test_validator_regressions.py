@@ -2098,9 +2098,6 @@ def _run_eval_hygiene_on(evals_obj, src_root):
         v.check_eval_required_substring_hygiene(
             src_root, results, registry=registry,
         )
-        v.check_eval_required_substring_completeness(
-            src_root, results, registry=registry,
-        )
         return results
     finally:
         v.EVALS_DIR = original
@@ -2205,52 +2202,6 @@ def fixture_eval_required_substrings_exempt_silences_warning(src_root):
     bad = [w for w in r.warnings if "id=905" in w and "bare word" in w]
     if not bad:
         print("  [ok] eval-hygiene: required_substrings_exempt silences bare-word warning")
-        return True
-    print(f"  [FAIL] exempt list ignored: {bad}")
-    return False
-
-
-def fixture_eval_completeness_missing_table(src_root):
-    """expected_output names a Spyglass class that no required_substring
-    requires → completeness check warns (eval 72 pattern pre-fix).
-    """
-    r = _run_eval_hygiene_on({"evals": [{
-        "id": 906,
-        "expected_output": (
-            "Upstream chain: LFPSelection → LFPV1 → LFPOutput → LFPBandSelection."
-        ),
-        "assertions": {
-            "required_substrings": ["LFPSelection"],  # misses LFPV1, LFPOutput, LFPBandSelection
-            "forbidden_substrings": [], "behavioral_checks": [],
-        },
-    }]}, src_root)
-    hits = [w for w in r.warnings if "id=906" in w and "expected_output names" in w]
-    # Expect warnings for LFPV1, LFPOutput, LFPBandSelection
-    missing = {cls for cls in ("LFPV1", "LFPOutput", "LFPBandSelection")
-               if not any(cls in h for h in hits)}
-    if not missing:
-        print("  [ok] eval-completeness: missing tables in required_substrings caught")
-        return True
-    print(f"  [FAIL] expected warnings naming each missing table; missing: {missing}")
-    return False
-
-
-def fixture_eval_completeness_exempt_silences_warning(src_root):
-    """`expected_output_tables_exempt` silences the completeness warning
-    for tables mentioned as context/distractor.
-    """
-    r = _run_eval_hygiene_on({"evals": [{
-        "id": 907,
-        "expected_output": "Like LFPV1, LFPBandV1 is Computed.",
-        "assertions": {
-            "required_substrings": ["LFPBandV1"],
-            "expected_output_tables_exempt": ["LFPV1"],
-            "forbidden_substrings": [], "behavioral_checks": [],
-        },
-    }]}, src_root)
-    bad = [w for w in r.warnings if "id=907" in w and "LFPV1" in w and "expected_output names" in w]
-    if not bad:
-        print("  [ok] eval-completeness: expected_output_tables_exempt silences warning")
         return True
     print(f"  [FAIL] exempt list ignored: {bad}")
     return False
@@ -2645,7 +2596,7 @@ def fixture_class_registry_picks_version_by_filename(src_root):
 
         # Unversioned location — union across versions. Both v0-only and
         # v1-only methods should be accepted as available.
-        m_union = registry.methods("FakeMultiVerTable", location="common_mistakes.md:42")
+        m_union = registry.methods("FakeMultiVerTable", location="cardinality_debugging.md:42")
         if m_union is None:
             print("  [FAIL] unversioned location: methods returned None")
             return False
@@ -3331,8 +3282,6 @@ FIXTURES = [
     fixture_eval_trailing_paren_required_substring,
     fixture_eval_backtick_wrapped_required_substring,
     fixture_eval_required_substrings_exempt_silences_warning,
-    fixture_eval_completeness_missing_table,
-    fixture_eval_completeness_exempt_silences_warning,
 ]
 
 

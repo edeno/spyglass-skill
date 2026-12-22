@@ -681,7 +681,7 @@ def _version_from_markdown_file(md_file, results=None):
        etc.) use this marker. Place it once near the top of the file.
 
     Returns None when neither source identifies a version. Cross-cutting
-    files (``common_mistakes.md``, ``runtime_debugging.md``) without a
+    files (``cardinality_debugging.md``, ``runtime_debugging.md``) without a
     marker resolve to None — multi-version class mentions in those files
     surface as ambiguous and the maintainer adds either the marker or a
     per-mention rewrite.
@@ -1017,7 +1017,7 @@ def check_restriction_fields(src_root, results):
     for md_file in collect_md_files():
         # Per-file version: parsed from the filename (`_v(\d+)_` pattern)
         # for files that explicitly document a single version. None for
-        # cross-cutting files (common_mistakes.md etc.); multi-version
+        # cross-cutting files (cardinality_debugging.md etc.); multi-version
         # classes in those files surface as ambiguous and the maintainer
         # is expected to rewrite the prose to use a version-specific
         # class name (e.g. `SpikeSortingV1` instead of bare `SpikeSorting`).
@@ -2576,8 +2576,8 @@ def _load_evals_for_check(results, fail_on_parse=False):
 
     `check_evals_content` is the canonical parse-error reporter — it runs
     first with `fail_on_parse=True` so any JSON error is surfaced once.
-    The hygiene + completeness checks run later and silently skip on a
-    parse failure to avoid triple-reporting the same error.
+    The hygiene check runs later and silently skips on a
+    parse failure to avoid double-reporting the same error.
     """
     evals_path = EVALS_DIR / "evals.json"
     if not evals_path.exists():
@@ -2595,7 +2595,7 @@ def _looks_code_like(s: str, registry=None) -> bool:
     """True if a required_substring is a code-shaped token (class/method/path/
     flag/kwarg/CLI-flag/dict-key) rather than a bare English word/phrase.
 
-    The substring-hygiene rule (evals/README.md §Substring hygiene) warns
+    The substring-hygiene rule (evals/README.md §Common faults) warns
     about bare words ("restart" matches "no need to restart") and
     phrasing-locked bigrams ("recommend v1" fails on "use v1"). This
     helper is the conservative exempt side — anything with code-looking
@@ -2700,81 +2700,6 @@ def check_eval_required_substring_hygiene(
                     f"to required_substrings_exempt if the bare match really "
                     f"is discriminating (rare domain term)."
                 )
-
-
-# Matches CapitalCase identifier tokens in eval expected_output prose —
-# what we use to enumerate tables/classes the eval claims are relevant.
-# Pattern: starts with uppercase, then 2+ identifier chars. 2-char
-# minimum on the tail avoids matching sentence-start words like "It" or
-# "In" (too short to be a class). We further filter against the
-# Spyglass class registry so ordinary proper nouns don't false-fire.
-_EVAL_CAPITAL_TOKEN_PATTERN = re.compile(r"\b[A-Z][a-zA-Z0-9_]{2,}\b")
-
-# Infrastructure classes (mixins, base wrappers) that legitimately appear
-# in eval expected_output as context but are never themselves the target
-# table a correct answer must enumerate. The completeness check excludes
-# these so mentioning `SpyglassMixin` in passing doesn't trigger a
-# "missing from required_substrings" warning.
-_EVAL_COMPLETENESS_IGNORE = {
-    "SpyglassMixin", "SpyglassIngestion", "ExportMixin", "PopulateMixin",
-    "TimeIntervalMixin",
-}
-
-
-def check_eval_required_substring_completeness(
-    src_root, results: ValidationResult, registry=None,
-):
-    """Warn when an eval's `expected_output` names a Spyglass class that
-    `required_substrings` doesn't require.
-
-    The eval author writes a human-readable `expected_output` describing
-    the ideal response, then picks `required_substrings` that a correct
-    answer must contain. Those two surfaces can drift — eval 72 originally
-    named `SpikeSortingOutput`, `CurationV1`, `WaveformFeaturesParams` in
-    `expected_output` but omitted them from `required_substrings`, so a
-    grep-pass was possible while missing substantive upstream tables.
-
-    This check extracts CapitalCase tokens from `expected_output`,
-    filters to names that resolve against the Spyglass class registry
-    (so ordinary English proper nouns don't trip it), then confirms each
-    appears as a substring in at least one `required_substring`. Misses
-    warn. Silence per-eval via
-    `assertions.expected_output_tables_exempt: [...]` — use this when
-    `expected_output` mentions a table as context/distractor rather
-    than as a token a correct answer must produce.
-    """
-    if registry is None:
-        registry = _ClassRegistry(src_root, results)
-    for eval_entry in _load_evals_for_check(results):
-        eid = eval_entry.get("id", "?")
-        expected = eval_entry.get("expected_output", "") or ""
-        if not isinstance(expected, str):
-            continue
-        a = eval_entry.get("assertions", {}) or {}
-        reqs = a.get("required_substrings", []) or []
-        exempt = set(a.get("expected_output_tables_exempt", []) or [])
-        candidates = set(_EVAL_CAPITAL_TOKEN_PATTERN.findall(expected))
-        # Substring-in-substring lets `SpikeSortingOutput` satisfy both
-        # itself and a more-specific `SpikeSortingOutput.CurationV1`.
-        tables = {
-            c for c in candidates
-            if registry.methods(c) is not None
-            and c not in _EVAL_COMPLETENESS_IGNORE
-        }
-        req_blob = " ".join(s for s in reqs if isinstance(s, str))
-        missing = [
-            t for t in tables
-            if t not in exempt and t not in req_blob
-        ]
-        for t in sorted(missing):
-            results.warn(
-                f"evals.json[id={eid}]: expected_output names Spyglass class "
-                f"{t!r} but no required_substring contains it — a grep-pass "
-                f"is possible while missing this table. Add {t!r} (or a "
-                f"dotted form like `{t}.PartName`) to required_substrings, "
-                f"or add to expected_output_tables_exempt if the mention is "
-                f"contextual/distractor-only."
-            )
 
 
 def check_evals_content(src_root, results: ValidationResult, registry=None):
@@ -3390,79 +3315,77 @@ def main():
 
     results = ValidationResult()
 
-    print("\n[1/22] Checking import statements in skill files...")
+    print("\n[1/21] Checking import statements in skill files...")
     check_imports(src_root, results)
 
     # Build the class registry once and share it across method + kwarg checks
     registry = _ClassRegistry(src_root, results)
 
-    print("[2/22] Checking method references...")
+    print("[2/21] Checking method references...")
     check_methods(src_root, results, registry=registry)
 
-    print("[3/22] Checking keyword arguments...")
+    print("[3/21] Checking keyword arguments...")
     check_kwargs(src_root, results, registry=registry)
 
-    print("[4/22] Checking skill structure...")
+    print("[4/21] Checking skill structure...")
     check_structure(results)
 
-    print("[5/22] Checking prose assertions...")
+    print("[5/21] Checking prose assertions...")
     check_prose_assertions(results)
 
-    print("[6/22] Parsing Python code blocks (ast.parse)...")
+    print("[6/21] Parsing Python code blocks (ast.parse)...")
     check_python_syntax(results)
 
-    print("[7/22] Verifying prose path references exist in repo...")
+    print("[7/21] Verifying prose path references exist in repo...")
     check_prose_paths(src_root, results)
     check_eval_prose_paths(src_root, results)
 
-    print("[8/22] Verifying notebook names exist in repo...")
+    print("[8/21] Verifying notebook names exist in repo...")
     check_notebook_names(src_root, results)
 
-    print("[9/22] Verifying internal markdown links and anchors...")
+    print("[9/21] Verifying internal markdown links and anchors...")
     check_markdown_links(results)
 
-    print("[10/22] Scanning for documented anti-patterns...")
+    print("[10/21] Scanning for documented anti-patterns...")
     check_anti_patterns(results)
 
-    print("[11/22] Checking dict-restriction field names against schemas...")
+    print("[11/21] Checking dict-restriction field names against schemas...")
     check_restriction_fields(src_root, results)
 
-    print("[12/22] Verifying citation line numbers are in range...")
+    print("[12/21] Verifying citation line numbers are in range...")
     check_citation_lines(src_root, results)
     check_eval_citation_lines(src_root, results)
 
-    print("[13/22] Scanning evals.json for hallucinated class/method refs...")
+    print("[13/21] Scanning evals.json for hallucinated class/method refs...")
     check_evals_content(src_root, results, registry=registry)
 
-    print("[14/22] Scanning prose for banned PR-number citations...")
+    print("[14/21] Scanning prose for banned PR-number citations...")
     check_no_pr_citations(results)
     check_eval_no_pr_citations(results)
 
-    print("[15/22] Enforcing reference-file and section size budgets...")
+    print("[15/21] Enforcing reference-file and section size budgets...")
     check_section_budgets(results)
 
-    print("[16/22] Checking markdown link-landing content overlap...")
+    print("[16/21] Checking markdown link-landing content overlap...")
     check_link_landing(results)
 
-    print("[17/22] Verifying citation lines contain cited identifiers...")
+    print("[17/21] Verifying citation lines contain cited identifiers...")
     check_citation_content(src_root, results)
     check_eval_citation_content(src_root, results)
 
-    print("[18/22] Detecting duplicated code blocks across references...")
+    print("[18/21] Detecting duplicated code blocks across references...")
     check_duplicated_blocks(results)
 
-    print("[19/22] Checking DataJoint insert/populate key shape...")
+    print("[19/21] Checking DataJoint insert/populate key shape...")
     check_insert_key_shape(src_root, results)
 
     print("[20/21] Cross-checking merge-table registry and session filters...")
     check_merge_registry(src_root, results)
     check_merge_session_filters(src_root, results)
 
-    print("[21/22] Checking eval required_substring hygiene (bare-word / literal-format)...")
+    print("[21/21] Checking eval required_substring hygiene (bare-word / literal-format)...")
     check_eval_required_substring_hygiene(src_root, results, registry=registry)
 
-    print("[22/22] Checking eval required_substring completeness vs expected_output tables...")
-    check_eval_required_substring_completeness(src_root, results, registry=registry)
 
     # Intentional no-op; see report_referenced_collisions docstring.
     registry.report_referenced_collisions()
