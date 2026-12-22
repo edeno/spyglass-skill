@@ -16,12 +16,19 @@ description: Use when the task involves Spyglass — the LorenFrankLab neurophys
   without Spyglass imports, unrelated NWB tooling (pynwb, ndx-*) outside
   Spyglass, or generic Python/NumPy/pandas debugging with no Spyglass
   table in the call chain.
-allowed-tools: Read, Grep, Glob, Bash
+allowed-tools:
+  - Read
+  - Grep
+  - Glob
+  - Bash(python "${CLAUDE_SKILL_DIR}/scripts/code_graph.py" *)
+  - Bash(python "${CLAUDE_SKILL_DIR}/scripts/scrub_dj_config.py" *)
 ---
 
 # Spyglass Data Analysis Skill
 
-Use the relevant reference below. For helper commands, set `SPYGLASS_SKILL_DIR` to this `SKILL.md` file's absolute parent directory; run from the user's working directory.
+Use the relevant reference below.
+
+This skill's directory is `${CLAUDE_SKILL_DIR}` (if that isn't a path, use the folder holding this file). Commands here and in the references write it as `$SPYGLASS_SKILL_DIR`. Put the real path in each command, because shell variables don't last between calls. Run from the user's working directory.
 
 ## Core Directives
 
