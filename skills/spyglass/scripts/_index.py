@@ -17,9 +17,9 @@ Once Spyglass ships an equivalent, retire this module locally and have
 ``parse_definition`` and ``scan`` functions overlap with what the
 validator's hand-curated ``KNOWN_CLASSES`` does, so an upstream merge
 would naturally fold ``KNOWN_CLASSES`` auto-derivation in at the same
-time (see ``docs/plans/code-graph-impl-plan.md`` § Out-of-scope).
+time.
 
-Contract guarantees (per docs/plans/code-graph-impl-plan.md):
+Contract guarantees:
 
 * Pure: no ``import spyglass`` or ``import datajoint`` — runs against a
   checked-out source tree on a machine with neither installed.
@@ -34,6 +34,8 @@ Schema is at ``schema_version == 1``. The fields below are part of the
 contract; renaming/removing fields is a breaking change and requires a
 version bump.
 """
+
+from __future__ import annotations
 
 import ast
 import os
@@ -78,7 +80,7 @@ def _version_from_path(path: str | None) -> str | None:
     return f"v{m.group(1)}" if m else None
 
 
-def is_placeholder(rec: "ClassRecord") -> bool:
+def is_placeholder(rec: ClassRecord) -> bool:
     """True when ``rec.definition`` is a sentinel placeholder rather
     than a real DataJoint schema. Public because ``code_graph.py``
     consumes it cross-module — the previous underscore prefix lied
@@ -313,15 +315,16 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
     # ---------- Schema resolution (validator-facing) ----------------
 
     def schema_records(self, class_name: str) -> tuple[ClassRecord, ...]:
-        """Return top-level non-placeholder records for ``class_name``.
+        """Return the non-placeholder records whose qualname is ``class_name``.
 
-        Filters to top-level (`qualname == name`) — nested parts are
-        reachable via `by_qualname`. Filters out placeholder/shadow
-        records (e.g. `common/custom_nwbfile.py`'s `AnalysisNwbfile`
-        with a "managed by SpyglassAnalysis" sentinel definition).
+        A bare name matches top-level classes only; ``"Master.Part"``
+        matches nested parts. Placeholder/shadow records (e.g.
+        `common/custom_nwbfile.py`'s `AnalysisNwbfile` with a "managed
+        by SpyglassAnalysis" sentinel definition) are filtered out.
         """
+        short = class_name.rsplit(".", 1)[-1]
         return tuple(
-            r for r in self._by_name.get(class_name, ())
+            r for r in self._by_name.get(short, ())
             if r.qualname == class_name and not is_placeholder(r)
         )
 
@@ -347,143 +350,128 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
         that unions cleanly).
         """
         records = self.schema_records(class_name)
-        if not records:
-            return None
-        if len(records) == 1:
-            return records[0]
+        if len(records) <= 1:
+            return records[0] if records else None
         if version is None:
             return None
         matching = [r for r in records if _version_from_path(r.file) == version]
         return matching[0] if len(matching) == 1 else None
 
-    def fields_for(
-        self,
-        class_name: str,
-        version: str | None = None,
-        _seen: set[str] | None = None,
-    ) -> set[str] | None:
-        """Field names accepted in restrictions on ``class_name`` (PK +
-        non-PK + projected FK new-names, walking transitive parents).
+    def _parent_record(
+        self, child: ClassRecord, edge: FKEdge, version: str | None,
+    ) -> ClassRecord | None:
+        """Resolve the table ``edge`` points at, as seen from ``child``.
 
-        Returns None on any unresolvable parent (matching
-        ``insert_fields_for``) so callers can distinguish "unknown"
-        from "ambiguous." Without that propagation a single-version
-        child whose multi-version transitive parent is unmarked would
-        field-check against an incomplete set and warn on legitimately-
-        inherited keys.
+        When several classes share the parent's name, one declared in the
+        child's own file wins, then one in the child's own pipeline
+        version. ``version`` is the fallback for unversioned children.
         """
-        if _seen is None:
-            _seen = set()
-        if class_name in _seen:
+        name = _edge_parent_name(child, edge)
+        local = [r for r in self.schema_records(name) if r.file == child.file]
+        if len(local) == 1:
+            return local[0]
+        return self.resolve_record(name, _version_from_path(child.file) or version)
+
+    def _primary_key(
+        self,
+        rec: ClassRecord,
+        version: str | None,
+        seen: frozenset[ClassRecord] = frozenset(),
+    ) -> set[str] | None:
+        """Primary-key field names of ``rec``, or None if a parent is unresolved."""
+        if rec in seen:
             return set()  # cycle guard
-        _seen.add(class_name)
+        seen = seen | {rec}
+        fields = {f.name for f in rec.pk_fields}
+        for edge in rec.fk_edges:
+            if edge.in_pk:
+                inherited = self._inherited_fields(rec, edge, version, seen)
+                if inherited is None:
+                    return None
+                fields |= inherited
+        return fields
+
+    def _inherited_fields(
+        self,
+        child: ClassRecord,
+        edge: FKEdge,
+        version: str | None,
+        seen: frozenset[ClassRecord] = frozenset(),
+    ) -> set[str] | None:
+        """Fields ``edge`` adds to ``child``: the parent's primary key, renamed.
+
+        ``renames`` is {new: old} per the FKEdge contract, so ``old`` is
+        dropped and ``new`` added.
+        """
+        parent = self._parent_record(child, edge, version)
+        if parent is None:
+            return None
+        parent_pk = self._primary_key(parent, version, seen)
+        if parent_pk is None:
+            return None
+        renames = edge.renames_dict()
+        return (parent_pk - set(renames.values())) | set(renames)
+
+    def fields_for(
+        self, class_name: str, version: str | None = None,
+    ) -> set[str] | None:
+        """All field names in the heading of ``class_name``.
+
+        These are the table's own fields plus, for every foreign key, the
+        parent's PRIMARY KEY fields with projection renames applied. A
+        parent's secondary fields never reach the child, whichever side of
+        the ``---`` the foreign key is on.
+
+        ``class_name`` may be a nested part (``"SpikeSortingOutput.CurationV1"``);
+        its ``-> master`` contributes the master's primary key.
+
+        Returns None if the class or any parent it needs is unresolvable,
+        so callers can tell "unknown" from "has no such field" instead of
+        checking against an incomplete set.
+        """
         rec = self.resolve_record(class_name, version)
         if rec is None:
             return None
-        fields = {f.name for f in rec.pk_fields} | {f.name for f in rec.non_pk_fields}
+        fields = {f.name for f in (*rec.pk_fields, *rec.non_pk_fields)}
         for edge in rec.fk_edges:
-            for new_name, _src in edge.renames:
-                fields.add(new_name)
-            parent_fields = self.fields_for(edge.parent, version, set(_seen))
-            if parent_fields is None:
+            inherited = self._inherited_fields(rec, edge, version)
+            if inherited is None:
                 return None
-            fields |= parent_fields
+            fields |= inherited
         return fields
 
     def insert_fields_for(
-        self,
-        class_name: str,
-        version: str | None = None,
-        _seen: set[str] | None = None,
+        self, class_name: str, version: str | None = None,
     ) -> set[str] | None:
-        """Field names valid for inserting into ``class_name``. Like
-        ``fields_for`` but applies projection renames properly:
-        ``-> Parent.proj(new='src')`` excludes ``src`` from the
-        accepted set and includes ``new``.
+        """Field names valid for inserting into ``class_name``.
 
-        Critical for the Apr 2026 linearization bug where
-        ``LinearizationSelection.insert1({"merge_id": ...})`` used the
-        un-projected parent field name (real name: ``pos_merge_id``).
-
-        Returns None on any unresolvable parent (vs. partial union) so
-        callers don't emit false positives when the chain is partially
-        ambiguous.
+        The same set as ``fields_for``: a row holds exactly the heading's
+        attributes, under their renamed names.
         """
-        if _seen is None:
-            _seen = set()
-        if class_name in _seen:
-            return set()
-        _seen.add(class_name)
-        rec = self.resolve_record(class_name, version)
-        if rec is None:
-            return None
-        fields = {f.name for f in rec.pk_fields} | {f.name for f in rec.non_pk_fields}
-        for edge in rec.fk_edges:
-            parent_fields = self.insert_fields_for(edge.parent, version, set(_seen))
-            if parent_fields is None:
-                return None
-            # `renames` is {new: old} per FKEdge contract: a parent field
-            # `old` is exposed on this child as `new`. Drop `old` from the
-            # acceptable set and add `new`.
-            renames = edge.renames_dict()
-            adjusted = set(parent_fields)
-            for old_name in renames.values():
-                adjusted.discard(old_name)
-            fields |= adjusted
-            fields |= set(renames.keys())
-        return fields
+        return self.fields_for(class_name, version)
 
     def pk_fields_for(
-        self,
-        class_name: str,
-        version: str | None = None,
-        _seen: set[str] | None = None,
+        self, class_name: str, version: str | None = None,
     ) -> set[str] | None:
         """Field names in ``class_name``'s primary key (transitively).
 
-        DataJoint propagates a parent's PK into a child's PK only for FK
-        edges declared above the ``---`` divider (``in_pk=True`` on the
-        FKEdge). Edges below ``---`` add non-PK FK columns. Walks only
-        the in_pk subset and applies projection renames the same way as
-        ``insert_fields_for``.
+        A parent's primary key joins the child's only for foreign keys
+        above the ``---`` divider (``in_pk=True`` on the FKEdge).
 
         Used by the partial-PK populate guard: a ``Table.populate({...})``
         whose dict is a strict subset of this set runs against every
         combination of the missing PK fields — usually wider scope than
         intended.
 
-        Returns None on any unresolvable parent (matching the rest of
-        the index API) so callers fail open rather than emit false
-        positives on partially-ambiguous chains.
+        Returns None on any unresolvable parent, like ``fields_for``.
         """
-        if _seen is None:
-            _seen = set()
-        if class_name in _seen:
-            return set()
-        _seen.add(class_name)
         rec = self.resolve_record(class_name, version)
-        if rec is None:
-            return None
-        fields = {f.name for f in rec.pk_fields}
-        for edge in rec.fk_edges:
-            if not edge.in_pk:
-                continue  # non-PK FK; doesn't propagate to PK
-            parent_pk = self.pk_fields_for(edge.parent, version, set(_seen))
-            if parent_pk is None:
-                return None
-            renames = edge.renames_dict()
-            adjusted = set(parent_pk)
-            for old_name in renames.values():
-                adjusted.discard(old_name)
-            fields |= adjusted
-            fields |= set(renames.keys())
-        return fields
+        return None if rec is None else self._primary_key(rec, version)
 
     def find_ambiguous_in_chain(
         self,
         class_name: str,
         version: str | None = None,
-        _seen: set[str] | None = None,
     ) -> tuple[str | None, AmbiguityReason | None]:
         """Walk ``class_name``'s FK chain and return ``(culprit, reason)``
         when the chain contains a class that caused ``resolve_record``
@@ -499,32 +487,45 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
           no record matches (typo, wrong marker, prose names a class
           only present at the other version).
         """
-        if _seen is None:
-            _seen = set()
-        if class_name in _seen:
-            return None, None
-        _seen.add(class_name)
-        records = self.schema_records(class_name)
-        if len(records) > 1:
-            if version is None:
-                return class_name, "ambiguous"
-            matching = [r for r in records if _version_from_path(r.file) == version]
-            if not matching:
-                return class_name, "version_mismatch"
-        elif len(records) == 1 and version is not None:
-            rec_version = _version_from_path(records[0].file)
-            if rec_version is not None and rec_version != version:
-                return class_name, "version_mismatch"
-        rec = self.resolve_record(class_name, version)
+        return self._ambiguity(
+            class_name, self.resolve_record(class_name, version), version, frozenset(),
+        )
+
+    def _ambiguity(
+        self,
+        name: str,
+        rec: ClassRecord | None,
+        version: str | None,
+        seen: frozenset[ClassRecord],
+    ) -> tuple[str | None, AmbiguityReason | None]:
+        """Recursive step of ``find_ambiguous_in_chain`` for one table."""
         if rec is None:
+            if not self.schema_records(name):
+                return None, None
+            return name, "ambiguous" if version is None else "version_mismatch"
+        if rec in seen:
             return None, None
+        if version is not None and len(self.schema_records(name)) == 1:
+            rec_version = _version_from_path(rec.file)
+            if rec_version is not None and rec_version != version:
+                return name, "version_mismatch"
         for edge in rec.fk_edges:
-            culprit, reason = self.find_ambiguous_in_chain(
-                edge.parent, version, set(_seen),
+            culprit, reason = self._ambiguity(
+                _edge_parent_name(rec, edge),
+                self._parent_record(rec, edge, version),
+                version,
+                seen | {rec},
             )
             if culprit is not None:
                 return culprit, reason
         return None, None
+
+
+def _edge_parent_name(child: ClassRecord, edge: FKEdge) -> str:
+    """Name of the table ``edge`` points at, with ``master`` expanded."""
+    if edge.parent == "master" and child.master is not None:
+        return child.master
+    return edge.parent
 
 
 def resolve_src_root(arg_src: str | None) -> Path:

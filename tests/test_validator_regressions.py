@@ -2445,7 +2445,7 @@ def fixture_resolve_table_fields_propagates_ambiguity_to_parents(src_root):
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = P(tmp_str)
         files = {
-            "fakepipe/v1/child.py": '''
+            "fakepipe/child.py": '''
                 class ChildOnlyV1:
                     definition = """
                     -> ParentMultiVer
@@ -2813,7 +2813,7 @@ def fixture_resolve_insert_fields_propagates_version(src_root):
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = P(tmp_str)
         files = {
-            "fakepipe/v1/child.py": '''
+            "fakepipe/child.py": '''
                 class ChildOnlyV1:
                     definition = """
                     -> ParentMultiVer
