@@ -443,6 +443,40 @@ def _search_name_in_file(src_root, filepath, name, depth=0):
         if _search_name_in_file(src_root, star_file, name, depth + 1):
             return True
 
+    return _is_lazy_export(filepath, source, name)
+
+
+def _is_lazy_export(filepath, source, name):
+    """True if ``name`` is served by a module-level ``__getattr__`` (PEP 562).
+
+    ``spyglass.sharing`` keeps a ``{"ClassName": "submodule"}`` dict and
+    resolves it on first access, so importing the package opens no database
+    connection. The name counts only if the submodule it maps to defines it.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    if not any(
+        isinstance(n, ast.FunctionDef) and n.name == "__getattr__"
+        for n in tree.body
+    ):
+        return False
+    for node in tree.body:
+        if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)):
+            continue
+        for key, value in zip(node.value.keys, node.value.values):
+            if (
+                isinstance(key, ast.Constant)
+                and key.value == name
+                and isinstance(value, ast.Constant)
+                and isinstance(value.value, str)
+            ):
+                target = filepath.parent / f"{value.value.rsplit('.', 1)[-1]}.py"
+                return target.exists() and re.search(
+                    rf"^(class|def)\s+{re.escape(name)}\b",
+                    target.read_text(), re.MULTILINE,
+                ) is not None
     return False
 
 
@@ -1105,6 +1139,130 @@ def _singular_plural_near_miss(key: str, fields: set) -> str | None:
     return None
 
 
+def _spread_keys(dict_node, tree, before_line, alias_map, idx, version):
+    """Field names carried by the ``**`` spreads in ``dict_node``.
+
+    Returns None when any spread can't be followed. Only the literal shapes
+    the skill's examples use are followed: ``x = {...}`` and
+    ``x = [wrapper(]Table.insert_selection({...})[)]``, whose result is the
+    inserted row, so it carries the row's keys plus the table's own PK.
+    """
+    keys = set()
+    for key, value in zip(dict_node.keys, dict_node.values):
+        if key is not None:
+            continue
+        if isinstance(value, ast.Dict):
+            source, returned_by = value, None
+        elif isinstance(value, ast.Name):
+            assigns = [
+                n for n in ast.walk(tree)
+                if isinstance(n, ast.Assign)
+                and n.lineno < before_line
+                and any(
+                    isinstance(t, ast.Name) and t.id == value.id
+                    for t in n.targets
+                )
+            ]
+            if not assigns:
+                return None
+            source, returned_by = max(assigns, key=lambda n: n.lineno).value, None
+            # Unwrap a one-argument helper such as `_one(...)`.
+            if (
+                isinstance(source, ast.Call)
+                and isinstance(source.func, ast.Name)
+                and len(source.args) == 1
+            ):
+                source = source.args[0]
+            if (
+                isinstance(source, ast.Call)
+                and isinstance(source.func, ast.Attribute)
+                and source.func.attr == "insert_selection"
+                and source.args
+            ):
+                resolved = resolve_receiver(source, alias_map)
+                if resolved is None:
+                    return None
+                returned_by, before = resolved[0], source.lineno
+                source = source.args[0]
+                if isinstance(source, ast.Name):
+                    source = ast.Dict(keys=[None], values=[source])
+            else:
+                before = before_line
+        else:
+            return None
+        if not isinstance(source, ast.Dict):
+            return None
+        for k in source.keys:
+            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                keys.add(k.value)
+        if any(k is None for k in source.keys):
+            nested = _spread_keys(
+                source, tree,
+                before if isinstance(value, ast.Name) else before_line,
+                alias_map, idx, version,
+            )
+            if nested is None:
+                return None
+            keys |= nested
+        if returned_by is not None:
+            pk = idx.pk_fields_for(returned_by, version)
+            if pk is None:
+                return None
+            keys |= pk
+    return keys
+
+
+# Fields that identify a session. A merge-table filter on one of these is
+# meant to cover every source, unlike a filter on a pipeline-specific field.
+_SESSION_FIELDS = frozenset({"nwb_file_name", "subject_id", "interval_list_name"})
+
+
+def check_merge_session_filters(src_root, results):
+    """Warn when a session filter silently skips some merge-table sources.
+
+    ``Master.merge_restrict({...})`` and ``merge_get_part({...})`` drop any
+    part whose heading lacks one of the keys, with no error. The v1 parts of
+    ``SpikeSortingOutput`` and ``LinearizedPositionOutput`` carry only their
+    source table's own primary key, so ``nwb_file_name`` never reaches them.
+    """
+    idx = _index.scan(src_root)
+    for md_file in collect_md_files():
+        for block_start, tree in iter_python_blocks(md_file):
+            alias_map = build_alias_map(tree)
+            for node in ast.walk(tree):
+                if not (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("merge_restrict", "merge_get_part")
+                ):
+                    continue
+                resolved = resolve_receiver(node, alias_map)
+                if resolved is None or resolved[0] not in MERGE_MASTERS:
+                    continue
+                args = node.args[:1] + [
+                    k.value for k in node.keywords if k.arg == "restriction"
+                ]
+                if not args or not isinstance(args[0], ast.Dict):
+                    continue
+                fields = {
+                    k.value for k in args[0].keys if isinstance(k, ast.Constant)
+                } & _SESSION_FIELDS
+                master = resolved[0]
+                skipped = []
+                for rec in idx.schema_records(master):
+                    for part in (p.rsplit(".", 1)[-1] for p in rec.parts):
+                        part_fields = idx.fields_for(f"{master}.{part}")
+                        if part_fields is not None and fields - part_fields:
+                            skipped.append(part)
+                if fields and skipped:
+                    results.warn(
+                        f"{md_file.name}:{block_start + resolved[2] - 1}: "
+                        f"{master}.{node.func.attr}({sorted(fields)}) silently "
+                        f"skips {sorted(skipped)}, which lack those fields — "
+                        f"resolve through the source pipeline instead"
+                    )
+
+
 def check_insert_key_shape(src_root, results):
     """Warn when `Class.insert1/insert/populate/insert_selection({...})`
     uses dict keys that don't exist in the table's schema (after projections).
@@ -1114,8 +1272,13 @@ def check_insert_key_shape(src_root, results):
     used the un-projected parent field `merge_id` (real name: `pos_merge_id`)
     and an extraneous `interval_list_name` field that isn't in the schema.
 
+    `**name` spreads, and a bare variable passed as the row, are followed
+    back to the dict or `insert_selection(...)` result assigned to that name
+    earlier in the block: plain inserts reject extra fields, so spreading one
+    selection's key into the next is a runtime `KeyError`.
+
     Fail-open: if the class isn't discoverable, any transitive parent can't
-    be resolved, or the dict uses `**spread`, the whole call is skipped
+    be resolved, or a spread can't be followed, the whole call is skipped
     rather than emit a false positive. Warning (not failure) because the
     parser is approximate — see resolve_insert_fields for the projection
     semantics we apply.
@@ -1134,6 +1297,8 @@ def check_insert_key_shape(src_root, results):
                 if method_name not in _INSERT_SHAPED_METHODS:
                     continue
                 if not node.args:
+                    continue
+                if any(k.arg == "ignore_extra_fields" for k in node.keywords):
                     continue
                 resolved = resolve_receiver(node, alias_map)
                 if resolved is None:
@@ -1164,16 +1329,37 @@ def check_insert_key_shape(src_root, results):
                         elt for elt in first_arg.elts
                         if isinstance(elt, ast.Dict)
                     ]
+                elif (
+                    isinstance(first_arg, ast.Name) and method_name != "populate"
+                ):
+                    # `populate(key)` is a restriction: extra fields are
+                    # ignored there, so only real inserts are followed.
+                    dicts = [
+                        ast.Dict(keys=[None], values=[first_arg])
+                    ]
                 else:
-                    continue  # variable / query / tuple — can't verify
+                    continue  # query / tuple — can't verify
 
                 for d in dicts:
-                    # `**spread` — ast records None as the key. Skip the
-                    # whole dict: we can't enumerate what those keys are.
-                    if any(k is None for k in d.keys):
-                        continue
                     line_num = block_start + call_line - 1
                     location = f"{md_file.name}:{line_num}"
+                    # `**spread` — ast records None as the key.
+                    if any(k is None for k in d.keys):
+                        spread_keys = _spread_keys(
+                            d, tree, node.lineno, alias_map, idx, file_version,
+                        )
+                        if spread_keys is None or method_name == "populate":
+                            continue
+                        extra = sorted(spread_keys - valid_fields)
+                        if extra:
+                            results.warn(
+                                f"{location}: {class_name}.{method_name}(...): "
+                                f"spread or variable carries {extra}, not in "
+                                f"schema (known: {sorted(valid_fields)[:12]}). "
+                                f"The insert raises KeyError; pass only this "
+                                f"table's fields."
+                            )
+                            continue
                     string_keys = {
                         k.value
                         for k in d.keys
@@ -3264,8 +3450,9 @@ def main():
     print("[19/22] Checking DataJoint insert/populate key shape...")
     check_insert_key_shape(src_root, results)
 
-    print("[20/22] Cross-checking merge-table registry against source...")
+    print("[20/21] Cross-checking merge-table registry and session filters...")
     check_merge_registry(src_root, results)
+    check_merge_session_filters(src_root, results)
 
     print("[21/22] Checking eval required_substring hygiene (bare-word / literal-format)...")
     check_eval_required_substring_hygiene(src_root, results, registry=registry)

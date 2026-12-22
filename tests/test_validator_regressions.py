@@ -1151,7 +1151,7 @@ def fixture_insert1_proj_renamed_ok(src_root):
 
 
 def fixture_insert1_spread_kwargs(src_root):
-    """`.insert1({**something, ...})` must be skipped (can't verify spread)."""
+    """`.insert1({**something, ...})` is skipped when the spread's origin is unknown."""
     md = _write_md(
         """
         <!-- pipeline-version: v1 -->
@@ -1160,7 +1160,7 @@ def fixture_insert1_spread_kwargs(src_root):
         ```python
         from spyglass.linearization.v1.main import LinearizationSelection
 
-        base = {"track_graph_name": "x"}
+        base = load_key()
         LinearizationSelection.insert1({
             **base,
             "merge_id": "would_normally_be_flagged",
@@ -3125,7 +3125,107 @@ def fixture_description_over_character_cap_fails(src_root):
     )
 
 
+def _warnings_for(body, check, src_root):
+    """Run ``check`` on one synthetic v1 reference and return its result."""
+    md = _write_md("<!-- pipeline-version: v1 -->\n# Test\n\n```python\n"
+                   + textwrap.dedent(body) + "```\n")
+    with _with_md_files(md):
+        results = v.ValidationResult()
+        check(src_root, results)
+    return results
+
+
+def _assert_quiet(results, label):
+    if not results.warnings and not results.failed:
+        print(f"  [ok] {label}")
+        return True
+    print(f"  [FAIL] {label}: {results.warnings + results.failed}")
+    return False
+
+
+_SELECTION_CHAIN = """
+    from spyglass.spikesorting.v1.artifact import ArtifactDetectionSelection
+    from spyglass.spikesorting.v1.recording import SpikeSortingRecordingSelection
+    rec_key = _one(SpikeSortingRecordingSelection.insert_selection({
+        "nwb_file_name": nwb_file, "sort_group_id": 0,
+        "interval_list_name": interval, "preproc_param_name": "default",
+        "team_name": "my_team",
+    }))
+"""
+
+
+def fixture_spread_carries_foreign_fields(src_root):
+    """Spreading one selection's key into the next insert is a KeyError."""
+    results = _warnings_for(_SELECTION_CHAIN + """
+    ArtifactDetectionSelection.insert_selection({
+        **rec_key, "artifact_param_name": "default",
+    })
+""", v.check_insert_key_shape, src_root)
+    return _assert_warn_contains(
+        results, "spread or variable carries ['interval_list_name', 'nwb_file_name'",
+        "key-shape: extra fields carried by a **spread are caught",
+    )
+
+
+def fixture_explicit_selection_key_ok(src_root):
+    """Naming only the table's own fields passes."""
+    results = _warnings_for(_SELECTION_CHAIN + """
+    ArtifactDetectionSelection.insert_selection({
+        "recording_id": rec_key["recording_id"],
+        "artifact_param_name": "default",
+    })
+""", v.check_insert_key_shape, src_root)
+    return _assert_quiet(results, "key-shape: explicit selection key passes")
+
+
+def fixture_merge_session_filter_skips_sources(src_root):
+    """`nwb_file_name` never reaches SpikeSortingOutput's v1 part."""
+    results = _warnings_for("""
+    from spyglass.spikesorting.spikesorting_merge import SpikeSortingOutput
+    SpikeSortingOutput.merge_restrict({"nwb_file_name": nwb_file})
+""", v.check_merge_session_filters, src_root)
+    return _assert_warn_contains(
+        results, "silently skips ['CurationV1']",
+        "merge filter: sources lacking the session field are caught",
+    )
+
+
+def fixture_merge_session_filter_ok_when_all_parts_have_field(src_root):
+    """Every PositionOutput part carries `nwb_file_name`."""
+    results = _warnings_for("""
+    from spyglass.position import PositionOutput
+    PositionOutput.merge_restrict({"nwb_file_name": nwb_file})
+""", v.check_merge_session_filters, src_root)
+    return _assert_quiet(results, "merge filter: complete coverage passes")
+
+
+def fixture_lazy_module_exports(src_root):
+    """PEP 562 lazy names resolve; names whose target lacks them do not."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        pkg = Path(tmp_str) / "spyglass" / "lazy"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text(textwrap.dedent("""
+            _LAZY = {"Real": "impl", "Gone": "impl"}
+            def __getattr__(name):
+                ...
+        """))
+        (pkg / "impl.py").write_text("class Real:\n    pass\n")
+        results = v.ValidationResult()
+        v.check_module_exports(
+            Path(tmp_str), "spyglass.lazy", ["Real", "Gone"], results, "x.md:1",
+        )
+    ok = len(results.passed) == 1 and len(results.failed) == 1
+    print(f"  [{'ok' if ok else 'FAIL'}] lazy exports: real name found, stale name flagged"
+          + ("" if ok else f" {results.passed} {results.failed}"))
+    return ok
+
+
 FIXTURES = [
+    fixture_spread_carries_foreign_fields,
+    fixture_explicit_selection_key_ok,
+    fixture_merge_session_filter_skips_sources,
+    fixture_merge_session_filter_ok_when_all_parts_have_field,
+    fixture_lazy_module_exports,
     fixture_folded_description_measured_in_full,
     fixture_single_line_description_still_measured,
     fixture_multibyte_description_under_character_cap_passes,
