@@ -2,336 +2,220 @@
 
 # Destructive Operations — Inspect Before Destroy
 
-This reference owns the canonical paired shapes for every destructive helper in Spyglass and DataJoint. The hard rule (also in SKILL.md Core Directives): **never produce a destroy step without the matching inspect step above it**. Inspect first, get user confirmation, THEN the destroy call. The Spyglass database contains irreplaceable neuroscience research data — the cost of an unwanted cascade is very high; the cost of an extra confirmation round is negligible.
+Follow [Required workflow](#required-workflow) for anything that removes rows or files. The data is often irreplaceable and shared, and one restriction typo can cascade across sessions, so an extra confirmation round is always worth it.
 
 ## Contents
 
 - [Required workflow](#required-workflow)
-- [Helpers this file covers](#helpers-this-file-covers)
+- [Merge-table deletes](#merge-table-deletes)
+- [Session-wide deletes](#session-wide-deletes)
+- [When a delete is refused](#when-a-delete-is-refused)
 - [When a user explicitly asks to bypass](#when-a-user-explicitly-asks-to-bypass)
-- [Paired shapes](#paired-shapes)
-  - [Row deletion](#row-deletion)
-  - [Merge-table delete helpers](#merge-table-delete-helpers)
-  - [File cleanup](#file-cleanup)
-  - [Session-wide cleanup](#session-wide-cleanup)
+- [File and orphan cleanup](#file-and-orphan-cleanup)
 - [Counterfactual / recovery / parameter-swap cascade template](#counterfactual--recovery--parameter-swap-cascade-template)
 - [`update1` on params with downstream rows](#update1-on-params-with-downstream-rows)
-- [Cross-references](#cross-references)
 
 ## Required workflow
 
-Every call to `delete()`, `cleanup()`, `merge_delete()`, `merge_delete_parent()`, or `super_delete()` proceeds through these phases. Do not skip any, and do not collapse Phase 2 and Phase 3 into a single message — give the user time to actually read the inspect output before expecting confirmation. **`drop()` and `delete_quick()` are not in the routine destructive surface** — `drop()` removes a whole table from the schema (admin / schema-maintenance only; never use as a row-delete workaround), and `delete_quick()` deletes without cascading and without prompts (per the DataJoint docstring: it fails if any dependent table holds matching rows — so it doesn't leave dangling FKs at the MySQL layer, but it does bypass DataJoint's cascade planning, the user prompt, and Spyglass's permission/audit/file-cleanup behavior; admin-debug only). If the user reaches for either, surface the alternative (`.delete()` for rows; coordinate with the schema owner for table drops) before proceeding.
+Inspect, show, confirm, act, verify, in that order. Show and act belong in different messages, so the user has time to read.
 
-### Phase 1 — Inspect
-
-Build the restricted relation; do not call the destructive helper yet.
-
-- `print(len(rel_to_delete))` — row count.
-- If the count is `0`, stop. The restriction didn't match what the user thinks it did; almost always a bug in the PK fields.
-- If the count is *unexpectedly large*, stop and ask whether the restriction is right before proceeding.
-- For merge tables, preview the affected part rows. **`(MergeTable & key).parts()` is NOT restriction-aware** — `parts()` returns every declared part regardless of the restriction (DataJoint structural metadata; see `utils/dj_merge_tables.py:95`). Use `MergeTable.merge_restrict(key)` (returns the union of restricted parts) or `MergeTable.merge_get_part(key)` (returns the specific part relation for a single source). Both return `None` on zero matches; treat that as a count of zero before calling `len` or `fetch`.
-
-### Phase 2 — Report
-
-Output to the user in one message, before asking for confirmation:
-
-- Target table and the restriction used
-- Row count
-- Sample rows (`.fetch(as_dict=True, limit=5)` or similar)
-- What will cascade: child tables that will also lose rows
-- For file-cleanup helpers, list filenames that will be deleted
-- For large deletes, also report total disk that will be reclaimed: `rel.get_table_storage_usage(human_readable=True)` (sums sizes of referenced **analysis** files — useful for "is this worth doing" decisions before the user confirms). **Caveat:** the helper only works on tables that carry `analysis_file_name` in their heading (`utils/mixins/helpers.py:321`); on tables without it (`Session`, `Nwbfile`, raw merge masters, parameter/selection rows that don't reference an analysis file), it logs a warning and returns 0. Don't report a literal "0 MiB will be reclaimed" on those — the disk impact lives in the *raw* external store, not the analysis-file store, and needs a different measurement (see `Nwbfile.cleanup` notes below).
-
-### Phase 3 — Wait for explicit confirmation
-
-Do not proceed on silence, hedging, or implicit approval. Clear go-signals: "yes, delete", "go ahead", "ok delete it". Weak signals that need to be paired with evidence the user saw Phase 2's output: "sure", "ok", "looks fine". Anything ambiguous means ask again, naming the specific destructive call you're about to make.
-
-### Phase 4 — Execute
-
-Make the call. If the user explicitly asked for a bypass call (`super_delete`, `force_permission=True`, `merge_delete_parent`), the bypass subsection below has the additional preconditions.
-
-### Phase 5 — Verify (partial deletes)
-
-When the user intended to delete a subset, confirm the remainder matches expectations:
-
-- `print(len(Table & unaffected_restriction))` — count after
-- Spot-check that what should still be there still is
-
-## Helpers this file covers
-
-- **DataJoint**: `delete()`, `drop()`, `cautious_delete()`, `super_delete()`, `delete_quick()`
-- **Merge-table helpers**: `merge_delete()`, `merge_delete_parent()`
-- **Row-orphan cleanup**: `Table().delete_orphans(dry_run=True)` finds rows with no children and, when `dry_run=False`, calls `orphans.super_delete(...)` (`HelperMixin.delete_orphans` in `utils/mixins/helpers.py`). It removes **rows**, not files.
-- **File cleanup**: `AnalysisNwbfile().cleanup(...)`, `DecodingOutput().cleanup(...)`, `Nwbfile.cleanup(...)` — these remove files from disk; behavior and `dry_run` support varies per helper (see [File cleanup](#file-cleanup) below).
-
-Any helper that removes rows or files goes through this file's patterns.
-
-## Team-based protection: `.delete()` is `cautious_delete()`
-
-**Spyglass enforces team-based permissions on deletes.** On ordinary `SpyglassMixin` tables, `.delete()` is aliased to `cautious_delete()` — calling `.delete()` automatically invokes the permission check. You do not need to (and should not) reach for `cautious_delete()` by name; just call `.delete()`. **Carve-out for merge masters:** `_Merge.delete()` overrides the alias (`utils/dj_merge_tables.py:860`) — it dispatches through the merge part tables, then calls `super_delete()` on the master rows it just orphaned. So a delete on `PositionOutput` / `LFPOutput` / `SpikeSortingOutput` / `DecodingOutput` etc. follows the merge-cascade path, not the bare cautious_delete path. The team check still fires (via the underlying part tables), but the master's row removal is intentionally a `super_delete`, not a cautious_delete — that is the merge-table contract, not a bypass.
-
-**How the check works** (`_check_delete_permission` at `src/spyglass/utils/mixins/cautious_delete.py:90-150`):
-
-1. Reads the DataJoint user from `dj.config["database.user"]`.
-2. If that user is flagged `admin=1` in `LabMember.LabMemberInfo`, the check is skipped.
-3. Otherwise, walks to `Session.Experimenter` through the table's dependencies and collects the experimenter(s) of every session that would be affected.
-4. For each experimenter, checks whether the current user shares a team via `LabTeam.get_team_members(experimenter)`. By convention every experimenter has a personal team auto-created at ingest, so the user must either be on that personal team or on a broader team that includes the experimenter.
-5. If any session has no experimenter or the user shares no team with an experimenter, raises `PermissionError` naming the user, the experimenter, and the blocking sessions.
-
-**What the PermissionError means.** It is not a bug in your query or restriction. It means another lab member owns the session(s) you're about to delete. Read the error message — it names who owns the data. The fix is social, not technical: coordinate with the data owner, not bypass the check.
+**1. Inspect.** Nothing here writes.
 
 ```python
-# You ran:
-(Session & {"nwb_file_name": "j1620210710_.nwb"}).delete()
-# It raised:
-# PermissionError: User 'testuser' is not on a team with 'otheruser', an experimenter for session(s):
-#   nwb_file_name: j1620210710_.nwb
-# -> Talk to otheruser, not to super_delete().
+from spyglass.common.common_nwbfile import schema as nwb_schema
+
+target = Table() & key
+print("ignored key fields:", set(key) - set(target.heading.names))  # must be empty
+print(len(target), "rows")
+print(target.fetch(as_dict=True, limit=5))
+
+# Downstream rows. load_shared_schemas() matters: descendants() only sees loaded schemas.
+target.load_shared_schemas()
+keys = target.fetch("KEY")
+for child in target.descendants(as_objects=True):
+    if child.full_table_name == target.full_table_name:
+        continue
+    if set(target.primary_key) <= set(child.heading.names):
+        print(child.full_table_name, len(child & keys))
+    else:  # key renamed, or behind a merge table: count it by its own key
+        print(child.full_table_name, "not countable from this key")
+
+# Files that the delete will also remove from disk
+for store in ("raw", "analysis"):
+    unused = nwb_schema.external[store].unused()
+    print(store, len(unused), [str(p) for _, p in unused.fetch_external_paths(limit=20)])
 ```
 
-**Default response to a `PermissionError`: coordinate, don't bypass.** The error names the experimenter who owns the blocking session(s) — talk to them. If the experimenter is no longer reachable (left the lab, on extended leave), contact a lab admin. The bypass mechanisms exist but are not the first response — they live in [When a user explicitly asks to bypass](#when-a-user-explicitly-asks-to-bypass) below.
+- **An ignored key field** means the restriction is wider than it looks: DataJoint drops dict fields the table doesn't have. Fix the key first.
+- **Zero rows** means the key is wrong. Stop. **More rows than expected** also means stop and ask.
+- **The file preview is not optional.** After the row delete, `.delete()` on a `SpyglassMixin` table physically removes *every* unused tracked file in the common raw and analysis stores, lab-wide (`cautious_delete.py`, `CautiousDeleteMixin.cautious_delete`). Files released by this delete go too. If the list holds files the user doesn't recognize, stop and ask whoever runs the database.
+- `delete(dry_run=True)` is not a preview: it returns `None`. `cautious_delete(dry_run=True)` returns only the unused-file lists, never the rows.
 
-If the error message is `Could not find exactly 1 datajoint user <name> in common.LabMember.LabMemberInfo` (a `ValueError` from `get_djuser_name`, `common/common_lab.py:134`), the user just needs to be added to `LabMember` (see `setup_troubleshooting.md` "AccessError / PermissionError"). That is a setup gap, not a permission denial — fix the gap, no bypass needed. (The same error also fires when *more than one* `LabMemberInfo` row maps to that datajoint user — there the remedy is to delete the duplicate, not add a row.)
+**2. Show.** In one message: the table and restriction, row count, sample rows, downstream tables with counts (and which could not be counted), files, and the exact call you propose. `target.get_table_storage_usage(human_readable=True)` adds disk size if the table has `analysis_file_name`; on other tables it reports 0 regardless.
 
-**Coverage gaps where the team check does NOT fire (know these — they let data through):**
+**3. Confirm.** Wait for a clear yes to that specific call ("yes, delete", "go ahead"). Silence, hedging, or a bare "ok" with no sign the user read the preview is not confirmation; ask again and name the call.
 
-- **Tables with no Session dependency path** (`cautious_delete.py:110-119`). `.delete()` logs a warning and proceeds without the team check. Lookup tables like `ProbeType`, `FirFilterParameters`, `Lab`, `Institution` fall in this category, and so do any tables whose dependency graph doesn't reach `Session`. Use extra caution with shared lookup rows — someone else's pipeline may depend on them.
-- **Tables where the session summary can't be resolved** (`cautious_delete.py:121-126`). A second escape path: if the dependency path to `Session` exists nominally but `_get_exp_summary()` returns empty, the check logs "Could not find a connection from {table} to Session" and returns without raising. This is rarer than the no-Session case but equally silent.
-- **Sessions with no `Session.Experimenter` row** raise `PermissionError` with a different message. Fix by populating `Session.Experimenter`, not by bypassing.
-- **`merge_delete()`** (the merge-master classmethod) dispatches to `(cls() & uuids).delete(**kwargs)` at `dj_merge_tables.py:444-465`, which routes through the merge master's `delete()` → each part table's `.delete()` → `cautious_delete`. Team check DOES apply.
-- **`merge_delete_parent()` BYPASSES the team check** (`dj_merge_tables.py:499, 505`). Both the master delete and the part-parent deletes call `super().delete(...)` directly — jumping to `datajoint.Table.delete` without routing through `cautious_delete`. A user who can't `.delete()` a Session due to team-permissions CAN still `merge_delete_parent()` the same Session's pipeline outputs. Treat `merge_delete_parent()` as the merge-table equivalent of `super_delete()`: use only when you're the data owner or have explicit permission, and always preview with `dry_run=True` first.
-
-### When a user explicitly asks to bypass
-
-Only enter this subsection when the user has explicitly named one of `super_delete`, `force_permission=True`, or `merge_delete_parent` and asked to use it. A `PermissionError` from `cautious_delete` is not by itself a request to bypass — the default response is in the section above (coordinate, don't bypass).
-
-Appropriate scenarios are narrow: admin cleanup after a lab member leaves, fixing a misconfigured experimenter row, or the data owner deleting their own data when the team check is misfiring for a known reason. In every case, run the bypass with `dry_run=True` first when the helper supports it, and report the preview before the actual call.
-
-- **`(Table & key).super_delete(warn=True)`** (`cautious_delete.py:249-254`) — aliases directly to `datajoint.Table.delete`, skipping the permission check entirely. Logs the bypass to `common_usage.CautiousDelete` by default; `warn=False` suppresses both the warning and the log, so the audit trail depends on the default. **`super_delete` does NOT run Spyglass's file cleanup** — by jumping straight to `datajoint.Table.delete`, it skips `CautiousDeleteMixin.cautious_delete()` and the per-`ext_type` external-file cleanup loop at `cautious_delete.py:238-241`, so neither analysis-file nor raw-NWB external rows get the cleanup pass that a normal `.delete()` would do. After a `super_delete`, run the appropriate cleanup helper explicitly (see [File cleanup](#file-cleanup) below — match the helper to the kind of orphan).
-- **`(Table & key).delete(force_permission=True)`** — skips the team check (`cautious_delete.py:226`) but **stays on the cautious_delete path** for the rest, so the per-`ext_type` external-file cleanup loop at `cautious_delete.py:238-241` still runs. Disk cleanup is NOT skipped here, in contrast with `super_delete`.
-- **`MergeMaster.merge_delete_parent(key, dry_run=True)`** — bypasses the team check structurally (see Coverage gaps above). The classmethod form is required; the restricted form `(MergeMaster & key).merge_delete_parent()` silently drops the restriction and would delete every parent.
-
-After a bypass call, treat the next message as a verification step: fetch the post-state, confirm only the intended rows are gone, and reclaim the disk space `cautious_delete` would have handled. Match the cleanup helper to the kind of orphan, since the bypass paths above almost always leave **analysis-file** orphans, not raw-NWB orphans:
-
-- **Analysis-file orphans (the common case):** the bypass leaves both the files and their tracking rows in the analysis external store, so run the step `cautious_delete` would have run (`cautious_delete.py:238-241`). Preview with `ext = schema.external["analysis"]` (`from spyglass.common.common_nwbfile import schema`) and `ext.unused().fetch_external_paths()`. That lists every unreferenced tracking row in the lab, not just yours, so compare the count and paths with what the bypass removed. Then call `ext.delete(delete_external_files=True)`. It has no dry-run, so the `unused()` listing is the preview. **`AnalysisNwbfile().cleanup()` does not reclaim these files.** For the common table its external step skips the row delete (`analysis.py:1048`, `"common" not in self.full_table_name`), and its untracked-file sweep counts every path still in the external store as tracked. `cleanup()` is still the tool for orphan `AnalysisNwbfile` rows (no downstream reference) and for files with no tracking row at all. Pipeline-scoped helpers (`DecodingOutput().cleanup(dry_run=True/False)`, etc.) cover their own file types.
-- **Raw-NWB orphans (rare — only when the bypass deleted a `Nwbfile` row whose external file is no longer referenced):** `Nwbfile.cleanup(delete_files=...)` has **no `dry_run` mode** — both `delete_files=True` and `delete_files=False` are destructive (the `False` form removes the DataJoint external-tracking row but leaves the file; the `True` form removes both). Inspect orphans first with `schema.external["raw"].unused()` (DataJoint's external-tracking enumerate), confirm the listed files are not still referenced upstream, and only then call `Nwbfile.cleanup(delete_files=True)`. Do not reach for it casually after a bypass — the analysis-file cleanup is almost always what you want.
-
-## Paired shapes
-
-### Row deletion
+**4. Act.**
 
 ```python
-# Restrict, fetch to preview, confirm, THEN delete.
-target = (Session & key)
-print(len(target), "rows will be deleted; cascades to downstream tables")
-target.fetch(as_dict=True)          # inspect what is there
-# After user confirms:  target.delete()
+target.delete()
 ```
 
-#### When `.delete()` raises `IntegrityError (1217)` or `'NoneType' object has no attribute 'groupdict'`
+DataJoint logs the rows deleted per table, then asks `Commit deletes?`. Have the user compare those counts with the preview. Leave `safemode` on, because that prompt is the last check. It needs an interactive session; if yours isn't, give the user the call to run. Answering **"no" restores the rows, but the unused-file removal still runs**, so settle the file question before calling, not at the prompt. Files behind the restored rows are still referenced, so they stay; what goes is files that were already unused, possibly someone else's.
 
-MySQL 8 reports only the top blocking FK row during a cascade. The
-blocking row is often in **another user's schema** that your DataJoint
-account has no `DELETE` grant on, so the cascade halts and leaves you
-with either the raw 1217 error or — if DataJoint's regex-based error
-parser fails on the MySQL 8 message text — a downstream `NoneType has
-no groupdict` in `datajoint/table.py`.
-
-**Disambiguate.** Run:
+**5. Verify.**
 
 ```python
-dj.conn().query('SHOW GRANTS FOR CURRENT_USER()').fetchall()
+print(len(Table() & key))              # 0
+print(len(Table() & neighbor_key))     # unchanged: something that should survive
 ```
 
-Look for `DELETE` on the schema named in the FK error. If missing, the
-cascade is blocked by a permissions gap, not a bug in your query.
+`drop()` (removes a whole table) and `delete_quick()` (no cascade, prompt, permission check, or file cleanup) are schema-maintenance tools, not ways to delete rows. Offer `.delete()` instead, or send the user to the schema owner.
 
-**Fix.** Either (a) ask a DB admin to grant `DELETE` on the blocking
-schema, (b) ask the owner of the blocking downstream entry to delete
-their row first, or (c) use the per-row workaround when only some rows
-are blocked:
+## Merge-table deletes
+
+`merge_delete` is a classmethod whose restriction defaults to `True`. `(PositionOutput & merge_key).merge_delete()` therefore ignores the `&` and targets **every** entry. Pass the restriction as the argument:
 
 ```python
-for row in (Table & restriction).fetch('KEY', as_dict=True):
-    try:
-        (Table & row).delete()
-    except dj.errors.IntegrityError:
-        continue   # keep going; admin will clean up the blocked rows
-```
-
-Do not reach for `super_delete()` — it bypasses Spyglass's file cleanup
-and the team-permission audit trail.
-
-### Merge-table delete helpers
-
-`merge_delete` is a **classmethod** with `restriction=True` as the default. Calling it on a restricted relation — `(PositionOutput & merge_key).merge_delete()` — silently drops the restriction because Python routes classmethod calls to the class, not the restricted instance. That pattern deletes **every** merge entry. Always pass the restriction as an argument:
-
-```python
-# Inspect first
-merge_key = PositionOutput.merge_get_part(key).fetch1("KEY")
-print((PositionOutput & merge_key).fetch(as_dict=True))
-# After confirmation:
+part = PositionOutput.merge_get_part(key)      # None means no match: stop
+print(part.fetch(as_dict=True))
+merge_key = part.fetch1("KEY")                 # raises unless exactly one row
+# Show, confirm, then:
 # PositionOutput.merge_delete(merge_key)
 ```
 
-The same classmethod-dispatch shape applies to `merge_delete_parent`, `merge_restrict`, `merge_get_part`, `merge_get_parent`, `merge_view`, and `merge_html`. The complete list of affected methods with correct call forms is in [merge_methods.md](merge_methods.md). Canonical worked example: `notebooks/04_Merge_Tables.ipynb` (jupytext mirror at `py_scripts/04_Merge_Tables.py:198`).
+This removes the merge entry and leaves the source row (e.g. `TrodesPosV1`). Resolve `SpikeSortingOutput` IDs as described in [merge_methods.md](merge_methods.md); a session filter misses v1 sorts.
 
-### File cleanup
+- **`TypeError: ... unexpected keyword argument 'force_parts'`**: nothing was deleted. It is a bug in Spyglass, still on `master` in December 2026, so upgrading may not help. Tell the user, and suggest they report it with the traceback and their Spyglass and DataJoint versions. Don't switch to `super_delete`, `force_permission`, or `delete_quick`. If only the merge entry should go, it has to wait for a fix; until then, make sure nobody populates with its `merge_id`.
+- **The source result should go too**: delete the source row, e.g. `(TrodesPosV1 & source_key).delete()`, through the full workflow. The cascade takes the merge entry and everything downstream of it.
+- **Avoid `merge_delete_parent(..., dry_run=False)`.** It can stop with `AttributeError: 'FreeTable' object has no attribute 'cautious_delete'` after the merge rows are gone, leaving the source rows. Its dry run can also list a whole source table when the restriction names a field the part lacks. Delete the source row instead.
 
-Two cleanup surfaces with **different signatures** — they do not share a safe-call pattern.
+## Session-wide deletes
 
-**`AnalysisNwbfile().cleanup(dry_run=False)`** (instance method, `common_nwbfile.py:754`) removes orphaned analysis NWB files across common and custom analysis tables. It does not reclaim files left by a `super_delete` (their tracking rows survive; see [When a user explicitly asks to bypass](#when-a-user-explicitly-asks-to-bypass)). The same shape applies to pipeline-scoped helpers like `DecodingOutput().cleanup(dry_run=True)`, which removes orphaned `.nc`/`.pkl` files only from the decoding pipeline. Both return `None` in both modes and **log** paths they would remove when `dry_run=True`, then delete when `dry_run=False`. Read the logs before the destroy call.
+`target = Nwbfile() & {"nwb_file_name": f}` is the root of everything for a session. One `.delete()` cascades through every pipeline, including merge entries. Import the merge masters first ([merge_methods.md](merge_methods.md#import-merge-masters-before-cascade-deleting-upstream-keys)) and run the workflow above. In addition to step 5, check that no merge master was left without a part:
 
 ```python
-DecodingOutput().cleanup(dry_run=True)   # LOGS what would be removed
-# After confirming the logs look right:
-# DecodingOutput().cleanup(dry_run=False)
+for Master in (LFPOutput, PositionOutput, SpikeSortingOutput,
+               LinearizedPositionOutput, DecodingOutput):
+    print(Master.__name__, len(Master() - Master().parts(as_objects=True)))  # 0
 ```
 
-**`Nwbfile.cleanup(delete_files=False)`** (staticmethod, `common_nwbfile.py:140-146`) is **destructive in both modes**. It calls `schema.external["raw"].delete(delete_external_files=delete_files)` unconditionally, which removes external-table entries (the DB-level filepath rows) regardless of `delete_files`. `delete_files=False` only stops the on-disk file removal — it does NOT stop the DB mutation. There is **no** `dry_run` argument; passing `dry_run=True` raises `TypeError`. **Do not present this as a preview step.** If you want to see what would be removed, query the external table directly first (`schema.external["raw"].unused()` returns the entries the cleanup would touch). Do not conflate with `AnalysisNwbfile.cleanup` above, which DOES have a `dry_run` argument.
+`insert_sessions(..., reinsert=True)` performs this same delete with the prompt turned off. Inspect and confirm before running it.
+
+## When a delete is refused
+
+**`PermissionError: User '...' is not on a team with '...'`** means another lab member owns the session. The query is fine; the fix is to talk to the person named in the error, or to a lab admin if they have left. Don't bypass the check.
+
+`.delete()` finds the sessions behind the rows, collects their experimenters, and requires the user to share a `LabTeam` with each one. Admins skip the check. Two setup gaps look similar and need a fix, not a bypass:
+
+- `Please ensure all Sessions have an experimenter`: add the missing `Session.Experimenter` row.
+- `Could not find exactly 1 datajoint user <name> in common.LabMember.LabMemberInfo` (`ValueError`): add the user's row, or remove the duplicate. See [setup_troubleshooting.md](setup_troubleshooting.md).
+
+**The check does not protect everything.** It only warns, then proceeds, for tables with no path to `Session` (shared lookups such as `FirFilterParameters`) and for tables that carry the lab-member key themselves. `delete_orphans(dry_run=False)` skips it entirely. In those cases your inspection is the only safeguard.
+
+### Cascade stops on a foreign key or missing grant
+
+Symptoms: `Cascading deletes failed because the error message is missing foreign key information`, an `IntegrityError`, `Insufficient privileges`, or on older DataJoint `'NoneType' object has no attribute 'groupdict'`. Usually a dependent row sits in a schema this account cannot read or delete from. The transaction is rolled back. Confirm with:
 
 ```python
-Nwbfile.cleanup()                    # entries only; files stay on disk
-# After confirming entries-removed is what you intended:
+dj.conn().query("SHOW GRANTS FOR CURRENT_USER()").fetchall()
+```
+
+Ask the owner of the dependent rows to delete them, or ask an admin for the missing grant. Don't loop over rows swallowing exceptions: that leaves a partial delete nobody reviewed.
+
+## When a user explicitly asks to bypass
+
+Enter this section only when the user names `super_delete` or `force_permission=True`. A `PermissionError` alone is not such a request. Legitimate cases are narrow: an admin cleaning up after someone who left, or the data owner when the check misfires for a known reason. The full workflow still applies, including confirmation.
+
+- **`(Table & key).delete(force_permission=True)`** skips only the team check. The prompt and file cleanup still run. Prefer this one.
+- **`(Table & key).super_delete()`** also skips file cleanup. It records the bypass in `common_usage.CautiousDelete`; `warn=False` suppresses that record, so leave it on. On a merge master it bypasses nothing, despite its warning: the team check and file cleanup still run.
+
+**Reclaiming files after `super_delete`.** The files and their tracking rows remain. Run the step that was skipped:
+
+```python
+ext = nwb_schema.external["analysis"]      # "raw" if Nwbfile rows were deleted
+unused = ext.unused().fetch_external_paths()
+print(len(unused), [str(p) for _, p in unused[:20]])
+# The list covers the whole lab. Compare it with what was deleted and confirm, then:
+# ext.delete(delete_external_files=True)
+```
+
+`AnalysisNwbfile().cleanup()` does not reclaim these: it still counts them as tracked files.
+
+## File and orphan cleanup
+
+These act on the whole lab, not on one user's data, so treat them as admin operations. Pass `dry_run` explicitly every time; the defaults differ.
+
+| Call | Removes | Preview |
+| --- | --- | --- |
+| `AnalysisNwbfile().cleanup(dry_run=False)` (the default) | `AnalysisNwbfile` rows nothing references, and `.nwb` files with no tracking row. Blocks analysis inserts database-wide while it runs. | `dry_run=True` logs the plan and returns `None` |
+| `DecodingOutput().cleanup(dry_run=False)` (the default) | **Every** `.nc` and `.pkl` under the analysis directory that decoding tables don't register, including other tools' files | `dry_run=True` logs each path; review all of them |
+| `Nwbfile.cleanup(delete_files=...)` | Unused raw tracking rows, plus the files if `True` | None. See below |
+| `Table().delete_orphans(dry_run=False)` | Rows with no children; no team check, no record | `dry_run=True` (the default) returns them |
+
+Deleting a computed row leaves its `AnalysisNwbfile` row and file behind; those are the orphans the first call is for. It drops the row, and the now-unused file goes with the next external-store delete.
+
+`Nwbfile.cleanup` is destructive with either argument. Preview the store, then make **one** call:
+
+```python
+print(nwb_schema.external["raw"].unused().fetch_external_paths())
+# Show, confirm, then:
 # Nwbfile.cleanup(delete_files=True)
 ```
 
-### Session-wide cleanup
-
-Current Spyglass has no single "delete everything downstream of this session" helper. Compose two steps:
-
-- `(Nwbfile & {"nwb_file_name": f}).delete()` — DataJoint's cascade removes rows from tables with a foreign-key path to `Nwbfile`, routed through `cautious_delete` for the team check. Preview with `.fetch(as_dict=True)` on the restricted relation first.
-- For each merge table whose part entries reference the session, call `SomeMergeOutput.merge_delete_parent({"nwb_file_name": f}, dry_run=True)` explicitly. Run `dry_run=True` first, inspect, then `dry_run=False`. `merge_delete_parent` bypasses the team check (see [When a user explicitly asks to bypass](#when-a-user-explicitly-asks-to-bypass)), so treat every call as if the data owner were watching.
+Calling it first with `delete_files=False` drops the tracking rows, after which no later call can find those files to remove them.
 
 ## Counterfactual / recovery / parameter-swap cascade template
 
-When the user asks "what changes if I re-run with new params?", "what cascades if I delete X?", or "how do I recover from an in-place edit?", the answer must enumerate four slots — incomplete answers (especially missing the unaffected-branches slot) leave the user without enough information to know what they can re-use vs. what they have to recompute.
+For "what changes if I re-run with new params?", "what cascades if I delete X?", or "how do I recover from an in-place edit?", answer five things. The third is the one most often missed.
 
-**Slot 1 — The new row / new merge_id.** Whether a clean re-run produces a *new* row alongside the old one, or mutates the old row. For Spyglass's pattern, parameter tables (`*Params`) and selection tables (`*Selection`) are typically PK'd on a name; changing values means inserting a *new* parameter row under a *new* name and populating fresh downstream rows from the new selection — the old name still resolves to the old downstream rows. New merge_ids are minted on every fresh populate of a Computed feeding a `*Output` merge.
+1. **The changed row.** Swapping a parameter set means a *new* row under a *new* name; old results stay under the old name. If the branch ends in a merge table, re-populating adds an entry with a new `merge_id`. For a delete: which rows go. For an in-place edit: the key is unchanged, so existing downstream rows now have wrong provenance.
+2. **What must be redone.** For each affected branch, name the selection table to insert into, the computed table to populate, and the merge table that gains an entry, if there is one (ripple and MUA have none). Name tables, not "downstream pipelines".
+3. **What is unaffected.** List sibling and upstream results the user can keep. For a `RippleParameters` swap: `LFPV1`, `LFPBandV1`, position, and spike sorting.
+4. **How to verify the scope.** `Table.descendants()` in a session, or:
 
-**Slot 2 — Downstream branches that must be re-selected and re-populated.** Specific table names, walked from the changed table downward. For each branch, name (a) the selection table the user must insert into for the new run, (b) the Computed table whose `populate(key)` must be called, and (c) the merge layer (if any) that gets a new entry. Don't say "downstream pipelines" — name them.
+   ```bash
+   python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" path --down <Class>              # live database
+   python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" path --down <Class> --summary  # source only
+   ```
 
-**Slot 3 — Unaffected sibling and upstream branches.** Explicitly enumerated. Symmetric pipelines often re-use the same upstream (LFP, position, sorting, etc.); the unaffected list tells the user what they can keep without recomputing. *Failure mode:* answers that walk only the downstream cascade and leave the user guessing whether LFP / position / sorting are affected. They usually aren't, but say so.
-
-**Slot 4 — Verification step.** Concrete command for confirming the cascade scope. Name the actual command, not "walk the graph."
-
-```python
-Table.descendants()  # downstream in a Python/DataJoint session
-Table.ancestors()    # upstream in a Python/DataJoint session
-```
-
-```bash
-python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" path --down <Class>  # live DB topology
-python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" path --up <Class>
-python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" path --down <Class>  # source-only fallback
-python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" path --up <Class>
-```
-
-**Slot 5 - Qualitative direction of the change.** After enumerating the structural cascade in slots 1-4, name the *qualitative impact* the user should expect: faster vs. slower, finer vs. coarser, more vs. fewer rows, different vs. same numerical output. This is what tells the user whether to commit. Examples: raising `place_bin_size` from 2 cm to 5 cm produces ~2.5x fewer state bins in 1D (~6.25x in 2D), so fits run faster and posteriors are coarser; raising `zscore_threshold` from 2.0 to 3.0 in ripple detection produces fewer-or-equal detected ripple events (usually fewer; equal only if no events fell in the 2.0-3.0 z-score band) — a stricter cut keeps the highest-amplitude events only; upsampling position from 30 Hz to 250 Hz produces ~8x more rows in `TrodesPosV1` and larger analysis NWB files but finer-grained downstream fits. The cascade structure is necessary but not sufficient - without slot 5 the user has the mechanics but not the intuition for whether the swap is worth running.
-
-### Worked-example pattern
-
-For a parameter swap on a `*Params` table:
-
-```text
-1. New row:        insert under a new param_name; old rows survive at the old name.
-2. Re-populate:    *Selection insert with new param_name → *Computed.populate(key)
-                   → new entry in *Output (if merge); each leaf below the merge
-                   that the user wants under the new params needs its own
-                   selection insert + populate.
-3. Unaffected:     for a RippleParameters swap, `LFPV1`, `LFPBandV1`,
-                   `TrodesPosV1`/`DLCPosV1`, and v1 `SpikeSorting` are all
-                   upstream of or parallel to `RippleTimesV1` and are *not*
-                   invalidated — keep their existing rows. Enumerate the
-                   actual sibling/upstream tables for the user's case.
-4. Verify scope:   `Table.descendants(as_objects=True)` from <ChangedTable>;
-                   confirm the union of slot-2 entries matches.
-```
-
-The four-slot template applies equally to deletion-cascade questions (slot 1 reads "rows removed from <Table>"), in-place-edit recovery (slot 1 reads "the row stays at the same key with the new values; existing downstream rows now have stale provenance"), and counterfactual "what if I had run with X" questions.
+5. **What the change does to the results.** Direction and rough size, so the user can judge whether it is worth running. Raising `place_bin_size` from 2 to 5 cm gives about 2.5x fewer bins in 1D (6.25x in 2D): faster, coarser. Raising ripple `zscore_threshold` from 2 to 3 can only keep or reduce the number of events.
 
 ## `update1` on params with downstream rows
 
-`update1()` silently mutates a row in place. On a parameter table (`RippleParameters`, `DecodingParameters`, `MetricParameters`, …) this is almost always wrong if anything downstream has already been populated against that key.
-
-Concrete shape:
+`update1()` rewrites a stored row in place. On a parameter table with populated results, those results keep the name but no longer match the values, and nothing records it. Insert a new named row instead:
 
 ```python
-# WRONG — mutates the parameter row in place. Existing RippleTimesV1 rows
-# computed with the old threshold still reference this key by name, but
-# `ripple_param_name="default"` now points to a *different* parameter blob
-# than when those downstream rows were populated. Provenance is silently
-# corrupted. (Shape note: `speed_threshold` lives nested under
-# `ripple_detection_params`, NOT at the top level of `ripple_param_dict` —
-# see `ripple_pipeline.md` and `feedback_loops.md` for the full blob shape.)
-RippleParameters().update1({
-    "ripple_param_name": "default",
-    "ripple_param_dict": {
-        "speed_name": "head_speed",
-        "ripple_detection_algorithm": "Kay_ripple_detector",
-        "ripple_detection_params": {"speed_threshold": 0.1},  # changed value
-    },
-})
+old, new = "default_trodes", "trodes_z3"
+new_params = (RippleParameters & {"ripple_param_name": old}).fetch1("ripple_param_dict")
+new_params["ripple_detection_params"]["zscore_threshold"] = 3.0
+RippleParameters().insert1({"ripple_param_name": new, "ripple_param_dict": new_params})
+
+# Recompute what existed under the old name. Add a session to the restriction to do less.
+old_keys = (RippleTimesV1 & {"ripple_param_name": old}).fetch("KEY")
+new_keys = [{**k, "ripple_param_name": new} for k in old_keys]
+print(len(new_keys), "to compute")
+if new_keys:
+    RippleTimesV1.populate(new_keys)   # {"ripple_param_name": new} alone runs every combination
 ```
 
-Correct shape: insert a **new** parameter row with a different name, then populate downstream against the new name. Old rows stay intact and interpretable.
+`update1()` is acceptable only when nothing downstream uses the row. Check first; any nonzero count means insert a new row:
 
 ```python
-RippleParameters().insert1({
-    "ripple_param_name": "tighter_thresh",
-    "ripple_param_dict": {
-        "speed_name": "head_speed",
-        "ripple_detection_algorithm": "Kay_ripple_detector",
-        "ripple_detection_params": {"speed_threshold": 0.1},
-    },
-})
-# RippleLFPSelection rows already exist for the LFP band + group; no
-# new selection row needed. Build a fully-scoped populate key —
-# RippleTimesV1's PK includes RippleLFPSelection, RippleParameters,
-# AND PositionOutput.proj(pos_merge_id='merge_id') (`ripple/v1/ripple.py:182`).
-# Restricting populate to `{"ripple_param_name": ...}` alone leaves
-# the upstream selection / position open and re-runs against every
-# eligible (RippleLFPSelection, pos_merge_id) combo under the new
-# params name — usually NOT what you want for a re-run scoped to one
-# downstream analysis.
-populate_key = {
-    **rip_sel_key,                  # the RippleLFPSelection PK fields
-    "ripple_param_name": "tighter_thresh",
-    "pos_merge_id": pos_merge_id,   # specific PositionOutput merge_id
-}
-RippleTimesV1.populate(populate_key)
-```
-
-When `update1()` *is* fine: only when nothing downstream consumes the row yet. Verify explicitly before mutating — don't assume:
-
-```python
-# For each child of the param table, check no rows reference this key.
-# `descendants()` returns table NAMES by default (datajoint table.py:220);
-# pass `as_objects=True` to get FreeTable objects you can restrict.
-# The result includes the starting table; its own row is not downstream use.
 params = RippleParameters()
+params.load_shared_schemas()
 for child in params.descendants(as_objects=True):
     if child.full_table_name == params.full_table_name:
         continue
-    if "ripple_param_name" not in child.heading.names:
-        continue  # skip descendants that don't carry this PK field
-    n = len(child & {"ripple_param_name": "default"})
-    assert n == 0, f"{child.table_name} has {n} rows under this params name"
-
-# Or, for the database-graph topology view, run:
-#   python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" path --down RippleParameters
-# (db_graph.py reads from the connected DataJoint database, NOT
-# from source — see scripts/README.md for the source-vs-runtime split.)
+    if "ripple_param_name" in child.heading.names:
+        print(child.full_table_name, len(child & {"ripple_param_name": "default_trodes"}))
 ```
 
-If any descendant has rows, do not `update1()` — insert a new params row instead.
+**If a row was already edited in place**, first establish the old values, from a notebook, a colleague, or the source defaults if the row was never customized.
 
-**Analysis settings belong in database records.** Changing a table's `insert_default()` source does not update a stored parameter row: default insertion ordinarily uses `skip_duplicates=True`, so an existing row remains unchanged for new sessions too. For analysis work, use the DataJoint parameter workflow above; do not edit installed source or change file permissions to force that edit. A package change affects other projects using the environment, and an editable reinstall (`pip install -e .`) keeps using the edited checkout. Source changes belong to an explicitly requested development task, with any database migration handled separately; they are not a substitute for selecting analysis parameters.
+- **Old values known:** put them back with `update1`, then insert the new values under a new name. Results computed between the edit and the restore used the *new* values, so they are now mislabelled: find them by the modification times of their analysis files, then delete and recompute them through the full workflow.
+- **Old values unknown:** no result under that name can be trusted to match its parameters. Say so, and recompute what matters under a new name.
 
-**Verify writes before reporting them done.** After any insert / update / delete, read the affected key back (`fetch1` / `len`) and confirm it changed as intended before telling the user it worked. A `PermissionError`, a silent `skip_duplicates=True` no-op, or a rolled-back transaction can leave the table unchanged — never narrate an unverified or failed edit as success.
+**Changing source defaults does not change stored rows.** `insert_default()` usually uses `skip_duplicates=True`, so an existing row stays as it is, for new sessions too. Don't edit installed Spyglass source to change an analysis setting; it affects every project in that environment.
 
-## Cross-references
-
-- [merge_methods.md](merge_methods.md) — full classmethod-discard gotcha list and corrected call forms
-- [runtime_debugging.md](runtime_debugging.md) — diagnosing whether a destructive call removed unexpected rows
-- [datajoint_api.md](datajoint_api.md) — restriction semantics the inspect step depends on
+**Verify any write before reporting it done.** Read the key back with `fetch1` or `len`. A skipped duplicate, a `PermissionError`, or a rolled-back transaction can all leave the table unchanged.
