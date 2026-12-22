@@ -1,52 +1,45 @@
 #!/usr/bin/env python3
 """Verify a Spyglass environment is ready to populate.
 
-Runs seven one-shot checks an agent or user can invoke at session
-start (or when something mysteriously breaks):
+Runs seven checks (all by default, or those named with --check):
 
-1. dj_config_loaded         — `datajoint` imports; `dj.config` has
-                              database.host and database.user.
-2. spyglass_importable      — `import spyglass` succeeds.
-3. base_dir_resolved        — SPYGLASS_BASE_DIR is discoverable via
-                              dj.config["custom"]["spyglass_dirs"]["base"]
-                              or the $SPYGLASS_BASE_DIR env var.
-4. base_dir_exists_writable — the resolved path exists and accepts a
-                              touch-then-unlink (not `os.access`, which
-                              lies on some filesystems).
-5. subdirs_exist_writable   — raw / analysis / recording / sorting /
-                              waveforms / temp all exist under base
-                              and are writable.
-6. dj_connection            — `dj.conn().ping()` with a hard timeout
-                              (default 10s). Traceback is NOT printed
-                              on failure — connection strings can
-                              leak through it.
-7. version_pins             — installed versions of datajoint, pynwb,
-                              spikeinterface, hdmf, ndx-franklab-novela,
-                              and trodes-to-nwb are within the pins
-                              Spyglass's pyproject.toml declares. Drift
-                              is warn-only; missing packages warn too.
+1. dj_config_loaded         `datajoint` imports and `dj.config` has
+                            database.host and database.user.
+2. spyglass_importable      `import spyglass` succeeds.
+3. base_dir_resolved        a base directory is set, in the DataJoint config
+                            or $SPYGLASS_BASE_DIR.
+4. base_dir_exists_writable it exists and accepts a touch-then-unlink
+                            (`os.access` is wrong on some filesystems).
+5. subdirs_exist_writable   so do the raw, analysis, recording, sorting,
+                            waveforms and temp directories Spyglass would
+                            use, including ones configured outside the base.
+6. dj_connection            the database answers within --timeout seconds.
+                            Only the exception class and MySQL error number
+                            are reported; the message can contain credentials.
+7. version_pins             installed versions of the key dependencies are
+                            within the pins Spyglass declares.
 
-Output: status glyph + message per check (or JSON via --json).
-Exit codes: 0 on no fails (and no warns under --strict); 1 otherwise.
-Skips do NOT cause non-zero exit — they indicate the check couldn't
-run, not that something's wrong.
+`import spyglass` creates the configured directories, so check 2 runs it in a
+subprocess pointed at a temporary base directory and no other check imports
+it. Nothing is created in the real base directory except the write probe,
+which is removed.
 
-Spyglass already ships scripts/validate.py covering checks 1, 2, and
-a timeout-less variant of 6. This script duplicates minimal check
-logic so it runs against any pip-install (no source checkout
-required), and adds checks 3-5, 7, plus the DB timeout and JSON
-output upstream doesn't have yet. Lifecycle: prototype; upstream
-candidate is a fleshed-out `spyglass.utils.diagnostics` module that
-supersedes both `scripts/validate.py` and this wrapper.
+A check that does not apply (its package is not installed) is `skip`, which
+does not affect the exit code. Exit codes are listed by --help.
+
+Requires Python 3.9+. `datajoint` and `packaging` are used when installed.
 """
 
 from __future__ import annotations
 
 import argparse
 import importlib.metadata
+import importlib.util
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -67,17 +60,30 @@ _PIN_PACKAGES = (
     "trodes-to-nwb",
 )
 
-# Fallback list used when SpyglassConfig isn't importable. Names match
-# the keys in dj.config["custom"]["spyglass_dirs"] and the attribute
-# shape of spyglass.settings.SpyglassConfig.
-_FALLBACK_SUBDIRS = (
-    "raw",
-    "analysis",
-    "recording",
-    "sorting",
-    "waveforms",
-    "temp",
-)
+# Directory name under the base for each `spyglass_dirs` key, used when the
+# installed Spyglass has no directory_schema.json to read them from.
+_DEFAULT_SUBDIRS = {
+    "raw": "raw",
+    "analysis": "analysis",
+    "recording": "recording",
+    "sorting": "spikesorting",
+    "waveforms": "waveforms",
+    "temp": "tmp",
+}
+
+# A reachable server answers in about a second, including over a VPN; an
+# unreachable one can take minutes to fail on its own.
+_CONNECT_TIMEOUT_S = 10
+
+# Cold imports take tens of seconds on network filesystems. Kept under the
+# 120 s after which an agent's shell usually kills a command.
+_IMPORT_TIMEOUT_S = 90
+
+EXIT_CODES = {
+    0: "no check failed (warnings and skips are allowed)",
+    1: "a check failed, or --strict and a check warned",
+    2: "usage error, including an unknown --check name",
+}
 
 
 @dataclass
@@ -122,23 +128,67 @@ def check_dj_config_loaded() -> CheckResult:
     )
 
 
+# Run by a child interpreter; argv[1] is a temporary base directory.
+_IMPORT_PROBE = """
+import json, sys
+import datajoint as dj
+custom = dict(dj.config.get("custom") or {})
+for key in ("dlc_dirs", "moseq_dirs", "kachery_dirs"):
+    custom.pop(key, None)
+custom["spyglass_dirs"] = {"base": sys.argv[1]}
+dj.config["custom"] = custom
+import spyglass
+print(json.dumps([str(getattr(spyglass, "__version__", "unknown")), spyglass.__file__]))
+"""
+
+
 def check_spyglass_importable() -> CheckResult:
-    try:
-        import spyglass
-    except ImportError:
+    if _find_spyglass() is None:
         return CheckResult(
             name="spyglass_importable",
             status="skip",
-            message="spyglass not installed (pip install spyglass-neuro)",
+            message=f"spyglass not installed for {sys.executable}",
         )
-    version = getattr(spyglass, "__version__", "unknown")
-    file_attr = getattr(spyglass, "__file__", None)
-    path = Path(file_attr).parent if file_attr else Path("<unknown>")
+    # Directory variables win over the temporary base, so drop them.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("SPYGLASS_", "DLC_", "MOSEQ_", "KACHERY_"))
+    }
+    with tempfile.TemporaryDirectory() as base:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", _IMPORT_PROBE, base],
+                capture_output=True,
+                text=True,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                timeout=_IMPORT_TIMEOUT_S,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return CheckResult(
+                name="spyglass_importable",
+                status="fail",
+                message=f"import still running after {_IMPORT_TIMEOUT_S}s",
+                evidence={"timeout_s": _IMPORT_TIMEOUT_S},
+            )
+    if proc.returncode != 0:
+        stderr = proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"]
+        error = stderr[-1][:300]
+        return CheckResult(
+            name="spyglass_importable",
+            status="fail",
+            message=f"import spyglass failed: {error}",
+            evidence={"error": error},
+        )
+    version, file = json.loads(proc.stdout.splitlines()[-1])
+    path = str(Path(file).parent)
     return CheckResult(
         name="spyglass_importable",
         status="ok",
         message=f"spyglass {version} at {path}",
-        evidence={"version": version, "path": str(path)},
+        evidence={"version": version, "path": path},
     )
 
 
@@ -203,51 +253,58 @@ def check_subdirs_exist_writable() -> CheckResult:
             message="base dir not resolved (see base_dir_resolved)",
         )
 
-    subdirs = _expected_subdirs()
+    paths = _subdir_paths(base)
     per_subdir: dict[str, str] = {}
-    missing: list[str] = []
-    not_writable: list[str] = []
-
-    for name in subdirs:
-        p = Path(base) / name
-        if not p.exists():
-            missing.append(name)
+    for name, path in paths.items():
+        if not path.exists():
             per_subdir[name] = "missing"
-            continue
-        ok, _ = _test_writable(p)
-        if not ok:
-            not_writable.append(name)
+        elif not _test_writable(path)[0]:
             per_subdir[name] = "not_writable"
         else:
             per_subdir[name] = "ok"
 
-    total = len(subdirs)
-    writable_count = total - len(missing) - len(not_writable)
-
-    if missing or not_writable:
+    missing = [n for n, s in per_subdir.items() if s == "missing"]
+    not_writable = [n for n, s in per_subdir.items() if s == "not_writable"]
+    evidence = {
+        "subdirs": per_subdir,
+        "paths": {name: str(path) for name, path in paths.items()},
+        "missing": missing,
+        "not_writable": not_writable,
+    }
+    total = len(paths)
+    if not missing and not not_writable:
         return CheckResult(
             name="subdirs_exist_writable",
-            status="fail",
-            message=(
-                f"{writable_count}/{total} writable "
-                f"(missing: {missing or '-'}  "
-                f"not_writable: {not_writable or '-'})"
-            ),
-            evidence={
-                "subdirs": per_subdir,
-                "missing": missing,
-                "not_writable": not_writable,
-            },
+            status="ok",
+            message=f"{total}/{total} writable",
+            evidence=evidence,
         )
+
+    message = (
+        f"{total - len(missing) - len(not_writable)}/{total} writable "
+        f"(missing: {[str(paths[n]) for n in missing] or '-'}  "
+        f"not_writable: {[str(paths[n]) for n in not_writable] or '-'})"
+    )
+    # A fresh base has no subdirectories until the first `import spyglass`
+    # creates them. One missing outside the base is more likely a typo or an
+    # unmounted disk.
+    base_path = Path(base)
+    created_on_import = (
+        not not_writable
+        and all(base_path in paths[n].parents for n in missing)
+        and _test_writable(base_path)[0]
+    )
+    if created_on_import:
+        message += "; `import spyglass` creates them"
     return CheckResult(
         name="subdirs_exist_writable",
-        status="ok",
-        message=f"{total}/{total} writable",
-        evidence={"subdirs": per_subdir},
+        status="warn" if created_on_import else "fail",
+        message=message,
+        evidence=evidence,
     )
 
 
-def check_dj_connection(timeout: int = 10) -> CheckResult:
+def check_dj_connection(timeout: int = _CONNECT_TIMEOUT_S) -> CheckResult:
     """Connect with a hard wall-clock timeout.
 
     Uses a daemon thread instead of ``signal.alarm`` for portability
@@ -265,6 +322,20 @@ def check_dj_connection(timeout: int = 10) -> CheckResult:
             message="datajoint not installed",
         )
 
+    # DataJoint would ask for a missing user or password on the terminal.
+    unset = [
+        key
+        for key in ("database.host", "database.user", "database.password")
+        if dj.config.get(key) is None
+    ]
+    if unset:
+        return CheckResult(
+            name="dj_connection",
+            status="fail",
+            message=f"not attempted: dj.config has no {', '.join(unset)}",
+            evidence={"unset": unset},
+        )
+
     result: dict = {}
 
     def _attempt() -> None:
@@ -276,8 +347,11 @@ def check_dj_connection(timeout: int = 10) -> CheckResult:
             result["ok"] = True
         except Exception as exc:  # noqa: BLE001 — class-only reporting
             # Never include str(exc) — DataJoint exception messages can
-            # include the full connection string with credentials.
+            # include the full connection string with credentials. The MySQL
+            # error number is safe, and tells a bad password from a dead host.
             result["error"] = type(exc).__name__
+            code = exc.args[0] if exc.args else None
+            result["code"] = code if isinstance(code, int) else None
 
     worker = threading.Thread(target=_attempt, daemon=True)
     worker.start()
@@ -291,11 +365,13 @@ def check_dj_connection(timeout: int = 10) -> CheckResult:
             evidence={"timeout_s": timeout},
         )
     if "error" in result:
+        code = result["code"]
+        suffix = f" (MySQL error {code})" if code is not None else ""
         return CheckResult(
             name="dj_connection",
             status="fail",
-            message=f"connection failed: {result['error']}",
-            evidence={"error_class": result["error"]},
+            message=f"connection failed: {result['error']}{suffix}",
+            evidence={"error_class": result["error"], "error_code": code},
         )
     duration = result.get("duration_s", 0.0)
     return CheckResult(
@@ -308,21 +384,12 @@ def check_dj_connection(timeout: int = 10) -> CheckResult:
 
 def check_version_pins() -> CheckResult:
     try:
-        import spyglass  # noqa: F401
-    except ImportError:
-        return CheckResult(
-            name="version_pins",
-            status="skip",
-            message="spyglass not installed",
-        )
-
-    try:
         requires = importlib.metadata.requires("spyglass-neuro") or []
     except importlib.metadata.PackageNotFoundError:
         return CheckResult(
             name="version_pins",
             status="skip",
-            message="could not read spyglass-neuro package metadata",
+            message="spyglass-neuro is not installed (no package metadata)",
         )
 
     try:
@@ -429,8 +496,9 @@ def check_version_pins() -> CheckResult:
 
 
 def _resolve_base_dir() -> tuple[str | None, str | None]:
-    """Walk the same priority order as SpyglassConfig: dj.config →
-    environment. Returns ``(path, source_label)`` or ``(None, None)``.
+    """Resolve the base directory as Spyglass does: dj.config, then env.
+
+    Returns ``(path, source_label)`` or ``(None, None)``.
     """
     try:
         import datajoint as dj
@@ -439,12 +507,12 @@ def _resolve_base_dir() -> tuple[str | None, str | None]:
         spyglass_dirs = custom.get("spyglass_dirs") or {}
         from_config = spyglass_dirs.get("base")
         if from_config:
-            return from_config, "dj.config"
+            return _expand(from_config), "dj.config"
     except ImportError:
         pass
     from_env = os.environ.get("SPYGLASS_BASE_DIR")
     if from_env:
-        return from_env, "env var SPYGLASS_BASE_DIR"
+        return _expand(from_env), "env var SPYGLASS_BASE_DIR"
     return None, None
 
 
@@ -461,31 +529,44 @@ def _test_writable(path: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def _expected_subdirs() -> tuple[str, ...]:
-    """Try to get subdir names from SpyglassConfig so we track upstream
-    if they rename anything; fall back to the hardcoded list.
-    """
-    try:
-        from spyglass.settings import SpyglassConfig
+def _expand(path: str) -> str:
+    return str(Path(path).expanduser().resolve())
 
-        config = SpyglassConfig()
-        names: list[str] = []
-        for attr in (
-            "raw_dir",
-            "analysis_dir",
-            "recording_dir",
-            "sorting_dir",
-            "waveforms_dir",
-            "temp_dir",
-        ):
-            value = getattr(config, attr, None)
-            if value:
-                names.append(Path(str(value)).name)
-        if names:
-            return tuple(names)
-    except Exception:  # noqa: BLE001 — any import / init failure falls back
-        pass
-    return _FALLBACK_SUBDIRS
+
+def _find_spyglass() -> Path | None:
+    """Locate the installed package directory without importing it."""
+    spec = importlib.util.find_spec("spyglass")
+    if spec is None or spec.origin is None:
+        return None
+    return Path(spec.origin).parent
+
+
+def _subdir_paths(base: str) -> dict[str, Path]:
+    """Directory Spyglass would use for each key of ``_DEFAULT_SUBDIRS``.
+
+    Same precedence as ``SpyglassConfig.load_config``: the DataJoint config,
+    then ``$SPYGLASS_<KEY>_DIR``, then a directory under ``base``.
+    """
+    names = dict(_DEFAULT_SUBDIRS)
+    package = _find_spyglass()
+    schema_file = package / "directory_schema.json" if package else None
+    if schema_file is not None and schema_file.is_file():
+        schema = json.loads(schema_file.read_text())["directory_schema"]["spyglass"]
+        names.update({k: v for k, v in schema.items() if k in names})
+    try:
+        import datajoint as dj
+
+        configured = (dj.config.get("custom") or {}).get("spyglass_dirs") or {}
+    except ImportError:
+        configured = {}
+    return {
+        key: Path(
+            configured.get(key)
+            or os.environ.get(f"SPYGLASS_{key.upper()}_DIR")
+            or Path(base) / name
+        )
+        for key, name in names.items()
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -506,22 +587,29 @@ CHECKS: dict[str, Callable[..., CheckResult]] = {
 
 def run(
     selected: list[str] | None = None,
-    timeout: int = 10,
+    timeout: int = _CONNECT_TIMEOUT_S,
 ) -> list[CheckResult]:
-    """Run the selected checks in registry order.
+    """Run the selected checks (default: all) in registry order.
 
-    ``selected`` is an allowlist of check names. ``None`` runs every
-    check. Unknown names raise ``KeyError`` — CLI surfaces that as a
-    clean error.
+    A check that raises is a ``fail`` naming the exception class, so the
+    results of the others are kept.
     """
-    names = selected if selected else list(CHECKS)
     results = []
-    for name in names:
-        fn = CHECKS[name]
-        if name == "dj_connection":
-            results.append(fn(timeout=timeout))
-        else:
-            results.append(fn())
+    for name, check in CHECKS.items():
+        if selected and name not in selected:
+            continue
+        kwargs = {"timeout": timeout} if name == "dj_connection" else {}
+        try:
+            results.append(check(**kwargs))
+        except Exception as exc:  # noqa: BLE001 — class-only reporting
+            results.append(
+                CheckResult(
+                    name=name,
+                    status="fail",
+                    message=f"check raised {type(exc).__name__}",
+                    evidence={"error_class": type(exc).__name__},
+                )
+            )
     return results
 
 
@@ -573,6 +661,9 @@ def main(argv: list[str] | None = None) -> int:
             "Runs seven checks covering DataJoint config, base dirs, "
             "DB connection, and version pins."
         ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="exit codes:\n"
+        + "\n".join(f"  {code}  {text}" for code, text in EXIT_CODES.items()),
     )
     parser.add_argument(
         "--check",
@@ -596,9 +687,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--timeout",
         type=int,
-        default=10,
+        default=_CONNECT_TIMEOUT_S,
         metavar="SECONDS",
-        help="Timeout for the DB-connection check (default: 10).",
+        help=f"Timeout for the DB-connection check (default: {_CONNECT_TIMEOUT_S}).",
     )
     args = parser.parse_args(argv)
 
@@ -612,16 +703,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-    try:
-        results = run(selected=args.check, timeout=args.timeout)
-    except Exception as exc:  # noqa: BLE001 — top-level safety net
-        print(
-            f"verify_spyglass_env: unexpected failure: "
-            f"{type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        return 3
-
+    results = run(selected=args.check, timeout=args.timeout)
     exit_code = _decide_exit_code(results, strict=args.strict)
     if args.json:
         print(_render_json(results, exit_code))

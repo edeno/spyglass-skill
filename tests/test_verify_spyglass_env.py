@@ -1,10 +1,7 @@
 """Tests for scripts/verify_spyglass_env.py.
 
-Most checks depend on external state (dj.config, spyglass install,
-filesystem, DB connectivity). Tests mock those inputs rather than
-hitting a real environment. The one exception is ``_test_writable``
-which uses ``tmp_path`` because the touch-then-unlink pattern is
-cheaper to exercise for real than to mock.
+Checks are driven through a fake ``datajoint`` module and small ``spyglass``
+packages written to ``tmp_path``, so no real environment or database is used.
 
 Coverage priorities:
 - Each check returns a well-formed ``CheckResult`` with the right
@@ -13,6 +10,8 @@ Coverage priorities:
   configured window (the leak-equivalent here is a hang).
 - CLI contract: exit codes, ``--check`` filter, ``--strict``,
   ``--json`` payload shape, unknown-check error.
+- A broken Spyglass or a crashing check does not hide the other results,
+  and no check creates directories in the user's base.
 - ``version_pins`` flags drift as warn, not fail (drift is noisy).
 """
 
@@ -20,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import time
@@ -50,6 +50,47 @@ def verify_module():
     sys.modules["verify_spyglass_env"] = module
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def dj_custom(monkeypatch):
+    """Fake datajoint whose ``config["custom"]`` is the returned dict.
+
+    Also clears directory variables inherited from the developer's shell.
+    """
+    custom: dict = {"spyglass_dirs": {}}
+    fake_dj = mock.MagicMock()
+    fake_dj.config = {"custom": custom}
+    monkeypatch.setitem(sys.modules, "datajoint", fake_dj)
+    for name in list(os.environ):
+        if name.startswith("SPYGLASS_"):
+            monkeypatch.delenv(name)
+    return custom
+
+
+@pytest.fixture
+def install_spyglass(tmp_path, monkeypatch):
+    """Return a function that writes a ``spyglass`` package and its deps.
+
+    It is importable here and, through PYTHONPATH, in child interpreters.
+    """
+    site = tmp_path / "site"
+
+    def install(init: str = "", subdirs: dict | None = None) -> Path:
+        package = site / "spyglass"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text(init)
+        if subdirs:
+            (package / "directory_schema.json").write_text(
+                json.dumps({"directory_schema": {"spyglass": subdirs}})
+            )
+        (site / "datajoint.py").write_text("config = {'custom': None}\n")
+        monkeypatch.syspath_prepend(str(site))
+        monkeypatch.setenv("PYTHONPATH", str(site))
+        monkeypatch.delitem(sys.modules, "spyglass", raising=False)
+        return package
+
+    return install
 
 
 # ---------------------------------------------------------------------------
@@ -149,18 +190,49 @@ def test_check_spyglass_importable_skips_when_missing(verify_module, monkeypatch
     assert result.status == "skip"
 
 
-def test_check_spyglass_importable_ok(verify_module, monkeypatch, tmp_path):
-    fake_spyglass = mock.MagicMock()
-    fake_spyglass.__version__ = "0.5.5"
-    # Ensure __file__ resolves to a real path so the Path walk succeeds.
-    fake_file = tmp_path / "spyglass" / "__init__.py"
-    fake_file.parent.mkdir()
-    fake_file.touch()
-    fake_spyglass.__file__ = str(fake_file)
-    monkeypatch.setitem(sys.modules, "spyglass", fake_spyglass)
+# Like the real package: the import creates the configured directories.
+_CREATES_DIRS = """
+import os, datajoint
+base = datajoint.config["custom"]["spyglass_dirs"]["base"]
+raw = os.environ.get("SPYGLASS_RAW_DIR") or os.path.join(base, "raw")
+os.makedirs(raw, exist_ok=True)
+__version__ = "0.5.5"
+"""
+
+
+def test_check_spyglass_importable_ok(verify_module, install_spyglass):
+    package = install_spyglass(_CREATES_DIRS)
     result = verify_module.check_spyglass_importable()
-    assert result.status == "ok"
-    assert "0.5.5" in result.message
+    assert result.status == "ok", result.message
+    assert result.evidence == {"version": "0.5.5", "path": str(package)}
+
+
+def test_import_check_does_not_create_configured_dirs(
+    verify_module, install_spyglass, monkeypatch, tmp_path
+):
+    """A mistyped base directory must still be missing after the check."""
+    install_spyglass(_CREATES_DIRS)
+    monkeypatch.setenv("SPYGLASS_BASE_DIR", str(tmp_path / "typo"))
+    monkeypatch.setenv("SPYGLASS_RAW_DIR", str(tmp_path / "typo_raw"))
+    assert verify_module.check_spyglass_importable().status == "ok"
+    assert not (tmp_path / "typo").exists()
+    assert not (tmp_path / "typo_raw").exists()
+
+
+def test_import_check_reports_the_error_line(verify_module, install_spyglass):
+    install_spyglass("import json\njson.WaveformExtractor\n")
+    result = verify_module.check_spyglass_importable()
+    assert result.status == "fail"
+    assert "AttributeError" in result.message
+    assert "WaveformExtractor" in result.message
+
+
+def test_import_check_times_out(verify_module, install_spyglass, monkeypatch):
+    install_spyglass("import time\ntime.sleep(30)\n")
+    monkeypatch.setattr(verify_module, "_IMPORT_TIMEOUT_S", 1)
+    result = verify_module.check_spyglass_importable()
+    assert result.status == "fail"
+    assert "still running after 1s" in result.message
 
 
 # ---------------------------------------------------------------------------
@@ -206,27 +278,64 @@ def test_check_base_dir_exists_writable_fail_missing(
     assert "does not exist" in result.message
 
 
-def test_check_subdirs_fail_when_missing(verify_module, monkeypatch, tmp_path):
-    # Create base but none of the expected subdirs.
-    fake_dj = mock.MagicMock()
-    fake_dj.config = {"custom": {"spyglass_dirs": {"base": str(tmp_path)}}}
-    monkeypatch.setitem(sys.modules, "datajoint", fake_dj)
-    # Force the fallback list by making SpyglassConfig unavailable.
-    monkeypatch.setitem(sys.modules, "spyglass.settings", None)
+def test_base_dir_expands_home(verify_module, dj_custom, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    dj_custom["spyglass_dirs"]["base"] = "~/data"
+    base, _ = verify_module._resolve_base_dir()
+    assert base == str((tmp_path / "data").resolve())
+
+
+def test_check_subdirs_warns_on_fresh_base(verify_module, dj_custom, tmp_path):
+    """Spyglass creates them on import, so a fresh base is not a failure."""
+    dj_custom["spyglass_dirs"]["base"] = str(tmp_path)
+    result = verify_module.check_subdirs_exist_writable()
+    assert result.status == "warn"
+    assert result.evidence["missing"] == list(verify_module._DEFAULT_SUBDIRS)
+
+
+def test_check_subdirs_fail_when_base_missing(verify_module, dj_custom, tmp_path):
+    dj_custom["spyglass_dirs"]["base"] = str(tmp_path / "typo")
+    assert verify_module.check_subdirs_exist_writable().status == "fail"
+
+
+def test_check_subdirs_ok_when_all_present(verify_module, dj_custom, tmp_path):
+    # The directories Spyglass itself creates under a base.
+    for name in ("raw", "analysis", "recording", "spikesorting", "waveforms", "tmp"):
+        (tmp_path / name).mkdir()
+    dj_custom["spyglass_dirs"]["base"] = str(tmp_path)
+    result = verify_module.check_subdirs_exist_writable()
+    assert result.status == "ok", result.message
+
+
+def test_subdir_paths_follow_spyglass_precedence(
+    verify_module, dj_custom, install_spyglass, monkeypatch
+):
+    """dj.config beats the environment, which beats the packaged name."""
+    install_spyglass(subdirs={"raw": "raw", "sorting": "sorts_v9", "video": "video"})
+    dj_custom["spyglass_dirs"]["raw"] = "/config/raw"
+    monkeypatch.setenv("SPYGLASS_RAW_DIR", "/env/raw")
+    monkeypatch.setenv("SPYGLASS_TEMP_DIR", "/env/temp")
+    paths = verify_module._subdir_paths("/base")
+    assert paths == {
+        "raw": Path("/config/raw"),
+        "analysis": Path("/base/analysis"),
+        "recording": Path("/base/recording"),
+        "sorting": Path("/base/sorts_v9"),
+        "waveforms": Path("/base/waveforms"),
+        "temp": Path("/env/temp"),
+    }
+
+
+def test_check_subdirs_missing_outside_base_fails(
+    verify_module, dj_custom, monkeypatch, tmp_path
+):
+    base = tmp_path / "base"
+    base.mkdir()
+    dj_custom["spyglass_dirs"]["base"] = str(base)
+    monkeypatch.setenv("SPYGLASS_RAW_DIR", str(tmp_path / "unmounted"))
     result = verify_module.check_subdirs_exist_writable()
     assert result.status == "fail"
-    assert result.evidence["missing"]
-
-
-def test_check_subdirs_ok_when_all_present(verify_module, monkeypatch, tmp_path):
-    for name in ("raw", "analysis", "recording", "sorting", "waveforms", "temp"):
-        (tmp_path / name).mkdir()
-    fake_dj = mock.MagicMock()
-    fake_dj.config = {"custom": {"spyglass_dirs": {"base": str(tmp_path)}}}
-    monkeypatch.setitem(sys.modules, "datajoint", fake_dj)
-    monkeypatch.setitem(sys.modules, "spyglass.settings", None)
-    result = verify_module.check_subdirs_exist_writable()
-    assert result.status == "ok"
+    assert str(tmp_path / "unmounted") in result.message
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +357,17 @@ def test_check_dj_connection_ok(verify_module, monkeypatch):
     assert result.status == "ok"
 
 
+def test_check_dj_connection_does_not_prompt(verify_module, monkeypatch):
+    """dj.conn() would ask for the missing values on the terminal."""
+    fake_dj = mock.MagicMock()
+    fake_dj.config = {"database.host": "db", "database.user": None}
+    monkeypatch.setitem(sys.modules, "datajoint", fake_dj)
+    result = verify_module.check_dj_connection(timeout=5)
+    assert result.status == "fail"
+    assert result.evidence["unset"] == ["database.user", "database.password"]
+    fake_dj.conn.assert_not_called()
+
+
 def test_check_dj_connection_fails_on_exception(verify_module, monkeypatch):
     fake_dj = mock.MagicMock()
     fake_dj.conn.side_effect = RuntimeError("deliberately-failing-creds")
@@ -259,6 +379,27 @@ def test_check_dj_connection_fails_on_exception(verify_module, monkeypatch):
     # connection string with credentials).
     assert "RuntimeError" in result.message
     assert "deliberately-failing-creds" not in result.message
+
+
+@pytest.mark.parametrize(
+    ("args", "code"),
+    [((1045, "Access denied for user 'u'"), 1045), (("no code: s3cret",), None)],
+)
+def test_check_dj_connection_reports_mysql_code_only(
+    verify_module, monkeypatch, args, code
+):
+    """The numeric code separates a bad password from a dead host; the
+    message text can hold credentials and must stay out."""
+
+    fake_dj = mock.MagicMock()
+    fake_dj.conn.side_effect = RuntimeError(*args)
+    monkeypatch.setitem(sys.modules, "datajoint", fake_dj)
+    result = verify_module.check_dj_connection(timeout=5)
+    assert result.status == "fail"
+    assert result.evidence["error_code"] == code
+    assert (str(code) in result.message) is (code is not None)
+    assert "denied" not in result.message
+    assert "s3cret" not in result.message + repr(result.evidence)
 
 
 def test_check_dj_connection_times_out_within_window(
@@ -292,7 +433,12 @@ def test_check_dj_connection_times_out_within_window(
 
 
 def test_check_version_pins_skips_without_spyglass(verify_module, monkeypatch):
-    monkeypatch.setitem(sys.modules, "spyglass", None)
+    def not_installed(name):
+        raise verify_module.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(
+        verify_module.importlib.metadata, "requires", not_installed
+    )
     result = verify_module.check_version_pins()
     assert result.status == "skip"
 
@@ -325,6 +471,44 @@ def test_cli_json_output_is_parseable():
     assert "results" in payload
     assert "summary" in payload
     assert payload["summary"]["total"] == 1
+
+
+def test_run_keeps_other_results_when_a_check_crashes(verify_module, monkeypatch):
+    def crash():
+        raise AttributeError("host=db password=hunter2")
+
+    def fine():
+        return verify_module.CheckResult("fine", "ok", "")
+
+    monkeypatch.setattr(verify_module, "CHECKS", {"bad": crash, "fine": fine})
+    # Registry order, whatever order the names were given in.
+    bad, ok = verify_module.run(selected=["fine", "bad"])
+    assert (bad.name, bad.status) == ("bad", "fail")
+    assert "AttributeError" in bad.message
+    assert "hunter2" not in bad.message
+    assert ok.status == "ok"
+
+
+def test_broken_spyglass_does_not_hide_other_checks(
+    install_spyglass, monkeypatch, tmp_path
+):
+    """End to end: the import fails, the directory checks still report."""
+    install_spyglass("raise AttributeError('drift')")
+    monkeypatch.setenv("SPYGLASS_BASE_DIR", str(tmp_path / "typo"))
+    result = _run_cli(["--json"])
+    statuses = {
+        r["name"]: r["status"] for r in json.loads(result.stdout)["results"]
+    }
+    assert result.returncode == 1
+    assert len(statuses) == 7
+    assert statuses["spyglass_importable"] == "fail"
+    assert statuses["base_dir_exists_writable"] == "fail"
+    assert not (tmp_path / "typo").exists()
+
+
+def test_cli_help_lists_exit_codes():
+    out = _run_cli(["--help"]).stdout
+    assert all(f"\n  {code}  " in out for code in (0, 1, 2))
 
 
 def test_cli_selected_check_only_runs_that_check():
@@ -364,35 +548,17 @@ def test_cli_render_human_includes_summary(verify_module):
     assert "⚠" in output
 
 
-def test_cli_strict_end_to_end_exits_1_on_warn():
-    """End-to-end CLI test of --strict: pick a check that will warn
-    (not fail) on a default system, and confirm --strict promotes
-    to exit 1 while plain mode returns 0.
-
-    We rely on `dj_config_loaded` which returns fail on a fresh env
-    without datajoint.config. To force a *warn* instead, use
-    version_pins via a subprocess where spyglass is "importable" but
-    we inject a module that exports no __version__ — hmm, that's hard
-    to set up via CLI. Simpler path: monkeypatch in the subprocess via
-    env var.
-
-    Practical alternative: use --check on a synthetic list and verify
-    that in the presence of any warn, --strict is strictly stricter.
-    Since we can't easily force a warn result through a subprocess
-    without Spyglass present, we test the decide-exit path
-    end-to-end by running against a pre-installed datajoint (no DB)
-    and confirming exit semantics: with --strict any warn → 1; without
-    --strict, only fails matter.
-    """
-    # This subprocess will run against whatever environment is present.
-    # spyglass_importable will skip; dj_config_loaded will either skip
-    # (no datajoint) or fail (datajoint present but no config). Either
-    # way, nothing warns, so --strict and non-strict should agree.
-    plain = _run_cli(["--check", "spyglass_importable"])
-    strict = _run_cli(["--check", "spyglass_importable", "--strict"])
-    assert plain.returncode == strict.returncode
-    # A skip alone never triggers either exit mode.
-    assert plain.returncode == 0
+def test_cli_strict_end_to_end_exits_1_on_warn(monkeypatch, tmp_path):
+    """A fresh base only warns: exit 0 normally, 1 under --strict."""
+    for name in list(os.environ):
+        if name.startswith("SPYGLASS_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("SPYGLASS_BASE_DIR", str(tmp_path))
+    # Not the developer's DataJoint config.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    check = ["--check", "subdirs_exist_writable"]
+    assert _run_cli(check).returncode == 0
+    assert _run_cli([*check, "--strict"]).returncode == 1
 
 
 def test_cli_json_roundtrips_nested_evidence(tmp_path):
@@ -414,7 +580,7 @@ def test_cli_json_roundtrips_nested_evidence(tmp_path):
         capture_output=True,
         text=True,
         env={
-            **__import__("os").environ,
+            **os.environ,
             "SPYGLASS_BASE_DIR": str(tmp_path),
         },
         check=False,
@@ -426,8 +592,7 @@ def test_cli_json_roundtrips_nested_evidence(tmp_path):
     assert isinstance(evidence.get("subdirs"), dict)
     assert evidence["subdirs"].get("raw") == "ok"
     # Subdirs we didn't create must appear as missing in the map.
-    assert "missing" in evidence
-    assert any("recording" in m or "sorting" in m for m in evidence["missing"])
+    assert evidence["missing"] == ["recording", "sorting", "waveforms", "temp"]
 
 
 def test_check_version_pins_skips_undeclared_package_when_absent(
@@ -438,10 +603,6 @@ def test_check_version_pins_skips_undeclared_package_when_absent(
     installed, report ``skipped``, not ``missing`` (which would warn
     on every healthy environment).
     """
-    # Provide a minimal fake spyglass so the import gate passes.
-    fake_spyglass = mock.MagicMock()
-    monkeypatch.setitem(sys.modules, "spyglass", fake_spyglass)
-
     # Return a requires list that omits trodes-to-nwb entirely.
     monkeypatch.setattr(
         verify_module.importlib.metadata,
