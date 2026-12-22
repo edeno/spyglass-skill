@@ -1916,6 +1916,30 @@ def fixture_link_landing_positive(src_root):
     return False
 
 
+def fixture_link_landing_bare_filename(src_root):
+    """Link text that is just the target's filename must NOT warn.
+
+    A file named `feedback_loops.md` need not contain "feedback" or "loops",
+    and the link text promises nothing beyond the file itself.
+    """
+    tmp = Path(tempfile.mkdtemp())
+    source_md = _write_named_md(
+        tmp, "source.md", "See [feedback_loops.md](feedback_loops.md)."
+    )
+    target_md = _write_named_md(
+        tmp, "feedback_loops.md", "This file talks about shoes and boats."
+    )
+    with _with_md_file_list([source_md, target_md]):
+        results = v.ValidationResult()
+        v.check_link_landing(results)
+    hits = [w for w in results.warnings if "link" in w]
+    if not hits:
+        print("  [ok] link-landing: bare filename link not flagged")
+        return True
+    print(f"  [FAIL] bare filename link wrongly warned: {hits}")
+    return False
+
+
 def fixture_citation_content_direct_match(src_root):
     """Citation where cited line range contains the identifier must pass.
 
@@ -3289,6 +3313,7 @@ FIXTURES = [
     fixture_definition_divider_dashes_variants,
     fixture_link_landing_positive,
     fixture_link_landing_negative,
+    fixture_link_landing_bare_filename,
     fixture_citation_content_direct_match,
     fixture_citation_content_enclosing_def,
     fixture_citation_content_stale,

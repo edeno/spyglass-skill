@@ -2079,6 +2079,10 @@ def check_link_landing(results: ValidationResult):
             if not target_file.exists() or target_file.suffix != ".md":
                 continue  # broken link or non-markdown target; not our job
 
+            # `[foo.md](foo.md)` names the file; it promises nothing to check.
+            if raw_text.strip("`") == target_file.name:
+                continue
+
             text_words = _extract_content_words(raw_text)
             if not text_words:
                 continue  # text was all stopwords / too short — can't verify
