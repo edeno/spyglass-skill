@@ -2,21 +2,20 @@
 """Print a DataJoint / Spyglass config file with secrets masked.
 
 Reads `dj_local_conf.json` or `~/.datajoint_config.json` and emits the
-same JSON with sensitive fields (password, access_key, secret_key, token,
-credential, api_key, auth) replaced by the literal string
-``"***MASKED***"``. Host, user, port, and directory paths are preserved so
-an agent or reviewer can still inspect the environment without leaking
-credentials into the conversation history.
+same JSON with two kinds of value masked: anything under a key whose name
+looks like a secret (see ``is_sensitive_key``), and the password in a
+``user:password@host`` string under any key. Host, user, port, and directory
+paths are preserved.
+
+Masking goes by name, so a secret stored under a neutral name (``"note"``)
+is not recognized.
 
 The scrubbing header is written to stderr; the scrubbed body is written
 to stdout so you can pipe (``python scrub_dj_config.py | jq .database.host``)
 without header contamination.
 
-Exit codes:
-    0 - success
-    2 - no config file found at default or explicit path
-    3 - config file exists but contains invalid JSON
-    4 - unexpected failure (raw file is NEVER printed as a fallback)
+Exit codes are listed by --help. On any failure stdout is empty: the raw
+file is never printed as a fallback. Python 3.9+, standard library only.
 
 Lifecycle: this is a prototype. Upstream candidate is
 ``spyglass.settings.scrub_config()`` + a ``python -m spyglass.settings``
@@ -30,20 +29,39 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
 MASKED = "***MASKED***"
 
+# Matched anywhere in the key once case and punctuation are removed, so
+# `access_key`, `accessKey` and `ACCESSKEY` are the same.
 _SENSITIVE_SUBSTRINGS = (
     "password",
+    "passwd",
+    "passphrase",
     "secret",
     "token",
     "credential",
-    "access_key",
-    "api_key",
+    "accesskey",
+    "apikey",
+    "privatekey",
+    "signingkey",
     "auth",
 )
+# Too short to match anywhere ("bypass", "keyword"): must be a whole word.
+_SENSITIVE_WORDS = {"pass", "pwd", "pw", "key", "keys"}
+
+# `user:password@`. Greedy, because a password can itself contain "@".
+_URL_PASSWORD_RE = re.compile(r"([^\s:/@]*):(?!//)\S+@")
+
+EXIT_CODES = {
+    0: "ok",
+    2: "usage error, or no config file at the default or given path",
+    3: "the config file is not valid JSON",
+    4: "the config could not be read or masked; nothing is printed",
+}
 
 
 def _default_config_paths() -> tuple[Path, ...]:
@@ -68,8 +86,13 @@ def is_sensitive_key(dotted_path: str) -> bool:
     """
     if not dotted_path:
         return False
-    final_segment = dotted_path.rsplit(".", 1)[-1].lower()
-    return any(token in final_segment for token in _SENSITIVE_SUBSTRINGS)
+    final_segment = dotted_path.rsplit(".", 1)[-1]
+    squashed = re.sub(r"[^a-z0-9]", "", final_segment.lower())
+    if any(token in squashed for token in _SENSITIVE_SUBSTRINGS):
+        return True
+    # Split on punctuation and on camelCase boundaries.
+    words = re.findall(r"[A-Z]?[a-z]+|[A-Z]+", final_segment)
+    return any(word.lower() in _SENSITIVE_WORDS for word in words)
 
 
 def scrub(config: dict) -> dict:
@@ -96,6 +119,8 @@ def _scrub_recursive(value, prefix: str):
         }
     if isinstance(value, list):
         return [_scrub_recursive(item, f"{prefix}[{i}]") for i, item in enumerate(value)]
+    if isinstance(value, str):
+        return _URL_PASSWORD_RE.sub(rf"\1:{MASKED}@", value)
     return value
 
 
@@ -139,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
             "Safe to run in conversation history — password and other "
             "sensitive leaves are replaced with '***MASKED***'."
         ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="exit codes:\n"
+        + "\n".join(f"  {code}  {text}" for code, text in EXIT_CODES.items()),
     )
     parser.add_argument(
         "path",
@@ -193,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         PermissionError,
         IsADirectoryError,
         OSError,
+        RecursionError,
     ) as exc:
         # Any other read-side failure (non-UTF-8 bytes, perms, symlink
         # loop, passed a dir by mistake). Report the exception class
@@ -206,18 +235,19 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         scrubbed = scrub(config)
+        if args.compact:
+            text = json.dumps(scrubbed, separators=(",", ":"))
+        else:
+            text = json.dumps(scrubbed, indent=2, sort_keys=False)
     except Exception as exc:  # noqa: BLE001 — deliberate: never leak raw
         print(
-            f"scrub_dj_config: SCRUB FAILED: {type(exc).__name__}: {exc}",
+            f"scrub_dj_config: SCRUB FAILED: {type(exc).__name__}",
             file=sys.stderr,
         )
         return 4
 
     print(f"Scrubbed config from: {resolved}", file=sys.stderr)
-    if args.compact:
-        print(json.dumps(scrubbed, separators=(",", ":")))
-    else:
-        print(json.dumps(scrubbed, indent=2, sort_keys=False))
+    print(text)
     return 0
 
 

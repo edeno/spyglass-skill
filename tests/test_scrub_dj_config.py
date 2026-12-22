@@ -65,9 +65,22 @@ def scrub_module():
         # safer default is to mask anything resembling an auth field.
         # (No unmask escape hatch — the safe over-mask is intentional.)
         ("authority", True),
-        # Edge: my_keyword contains "key" but not "access_key" / "api_key";
-        # since we don't match bare "key", this is NOT masked.
+        # Other spellings of the same names.
+        ("passwd", True),
+        ("database.pwd", True),
+        ("DJ_PASS", True),
+        ("dbPass", True),
+        ("smtp.pw", True),
+        ("accesskey", True),
+        ("apiKey", True),
+        ("private-key", True),
+        ("signing_key", True),
+        ("SSH_KEY", True),
+        ("ssh_passphrase", True),
+        # The short names match whole words only.
         ("my_keyword", False),
+        ("bypass", False),
+        ("compass_dir", False),
         # Empty path is never sensitive.
         ("", False),
         # "credentials" anywhere triggers the predicate; when the value
@@ -195,6 +208,26 @@ def test_scrub_masks_list_under_sensitive_key(scrub_module):
     assert scrubbed["custom"]["credentials_list"] == scrub_module.MASKED
 
 
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("mysql://me:hunter2@db:3306/x", "mysql://me:***MASKED***@db:3306/x"),
+        ("me:hunter2@db", "me:***MASKED***@db"),
+        ("me:p@ss@db", "me:***MASKED***@db"),
+        # No password in any of these.
+        ("https://example.org:8080/path", "https://example.org:8080/path"),
+        ("someone@example.org", "someone@example.org"),
+        ("git@github.com:org/repo.git", "git@github.com:org/repo.git"),
+        ("/data/raw", "/data/raw"),
+    ],
+)
+def test_scrub_masks_password_inside_values(scrub_module, value, expected):
+    """A connection URL under a neutral key still carries a password."""
+    assert scrub_module.scrub({"custom": {"urls": [value]}}) == {
+        "custom": {"urls": [expected]}
+    }
+
+
 # ---------------------------------------------------------------------------
 # CLI — exit codes and the leak-prevention invariant
 # ---------------------------------------------------------------------------
@@ -261,6 +294,21 @@ def test_cli_read_failure_returns_4_and_empty_stdout(tmp_path):
     assert result.returncode == 4
     assert result.stdout == ""
     assert "could not read" in result.stderr.lower()
+
+
+def test_cli_deeply_nested_config_returns_4(tmp_path):
+    nested = tmp_path / "nested.json"
+    depth = 100_000
+    nested.write_text('{"password": "hunter2", "a": ' + "[" * depth + "]" * depth + "}")
+    result = _run_cli([str(nested)])
+    assert result.returncode == 4
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
+
+
+def test_cli_help_lists_exit_codes():
+    out = _run_cli(["--help"]).stdout
+    assert all(f"\n  {code}  " in out for code in (0, 2, 3, 4))
 
 
 def test_cli_directory_as_path_returns_4(tmp_path):
