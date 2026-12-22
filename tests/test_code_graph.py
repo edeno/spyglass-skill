@@ -2567,7 +2567,10 @@ def fixture_payload_schema_stability(src_root: Path) -> bool:
     """
     universal = {"schema_version", "kind", "graph", "authority", "source_root"}
     expected_per_kind = {
-        "path": {"from", "to", "hops", "max_depth", "truncated", "truncated_at_depth"},
+        "path": {
+            "from", "to", "hops", "path_choice", "max_depth", "truncated",
+            "truncated_at_depth",
+        },
         "no_path": {
             "from", "to", "reason", "max_depth", "truncated", "truncated_at_depth",
         },
@@ -3072,7 +3075,431 @@ def fixture_real_spyglass_position_chains_reach_linearized(src_root: Path) -> bo
     return True
 
 
+def _import_index():
+    """Import ``_index`` in-process, for tests of its Python API."""
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    import _index
+
+    return _index
+
+
+def _check_equal(label: str, got: object, want: object) -> bool:
+    if got != want:
+        print(f"  [FAIL] {label}: expected {want!r}, got {got!r}")
+        return False
+    return True
+
+
+def fixture_index_child_inherits_only_parent_primary_key(src_root: Path) -> bool:
+    """A foreign key brings in the parent's primary key and nothing else."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "fakepipe/tables.py": '''
+                class Grand:
+                    definition = """
+                    grand_id: int
+                    ---
+                    grand_note: varchar(32)
+                    """
+                class Parent:
+                    definition = """
+                    parent_id: int
+                    ---
+                    -> Grand
+                    parent_note: varchar(32)
+                    """
+                class AboveDivider:
+                    definition = """
+                    -> Parent
+                    child_id: int
+                    ---
+                    child_note: varchar(32)
+                    """
+                class BelowDivider:
+                    definition = """
+                    child_id: int
+                    ---
+                    -> Parent
+                    -> Grand.proj(other_grand='grand_id')
+                    """
+            ''',
+        })
+        idx = _import_index().scan(tmp)
+        expected = {
+            "Parent": {"parent_id", "grand_id", "parent_note"},
+            "AboveDivider": {"parent_id", "child_id", "child_note"},
+            "BelowDivider": {"child_id", "parent_id", "other_grand"},
+        }
+        for name, want in expected.items():
+            for method in (idx.fields_for, idx.insert_fields_for):
+                if not _check_equal(f"{method.__name__}({name})", method(name), want):
+                    return False
+        if not _check_equal(
+            "pk_fields_for(BelowDivider)", idx.pk_fields_for("BelowDivider"), {"child_id"}
+        ):
+            return False
+    print("  [ok] index: children inherit only their parents' primary keys")
+    return True
+
+
+def fixture_index_fields_for_nested_parts(src_root: Path) -> bool:
+    """Part qualnames resolve; ``-> master`` contributes the master's key."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "utils/dj_merge_tables.py": "class _Merge:\n    pass\n",
+            "fakepipe/merge.py": '''
+                class Source:
+                    definition = """
+                    source_id: uuid
+                    ---
+                    nwb_file_name: varchar(64)
+                    """
+                class Output(_Merge):
+                    definition = """
+                    merge_id: uuid
+                    ---
+                    source: varchar(32)
+                    """
+                    class Source(dj.Part):
+                        definition = """
+                        -> master
+                        ---
+                        -> Source
+                        """
+                class PartConsumer:
+                    definition = """
+                    -> Output.Source
+                    ---
+                    """
+            ''',
+        })
+        idx = _import_index().scan(tmp)
+        for name, want in {
+            "Output.Source": {"merge_id", "source_id"},
+            "Source": {"source_id", "nwb_file_name"},
+            "PartConsumer": {"merge_id"},
+            "Output.Missing": None,
+        }.items():
+            if not _check_equal(f"fields_for({name})", idx.fields_for(name), want):
+                return False
+        if not _check_equal(
+            "pk_fields_for(Output.Source)", idx.pk_fields_for("Output.Source"), {"merge_id"}
+        ):
+            return False
+    print("  [ok] index: nested part fields = master key + source key + own fields")
+    return True
+
+
+def fixture_index_parent_resolves_in_child_version(src_root: Path) -> bool:
+    """An ambiguous parent name resolves in the child's file, then its version."""
+    def parent(field: str) -> str:
+        return (
+            'class Parent:\n    definition = """\n'
+            f'    {field}: int\n    ---\n    """\n'
+        )
+
+    child = 'class {name}:\n    definition = """\n    -> Parent\n    ---\n    """\n'
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "pipe/v0/parent.py": parent("v0_id"),
+            "pipe/v1/parent.py": parent("v1_id"),
+            "pipe/v1/child.py": child.format(name="ChildV1"),
+            "common/local.py": parent("local_id") + child.format(name="LocalChild"),
+            "common/other.py": child.format(name="UnversionedChild"),
+        })
+        idx = _import_index().scan(tmp)
+        for args, want in (
+            (("ChildV1",), {"v1_id"}),
+            (("LocalChild",), {"local_id"}),
+            (("UnversionedChild",), None),
+            (("UnversionedChild", "v0"), {"v0_id"}),
+            (("Parent",), None),
+        ):
+            for method in (idx.fields_for, idx.pk_fields_for):
+                if not _check_equal(f"{method.__name__}{args}", method(*args), want):
+                    return False
+        if not _check_equal(
+            "find_ambiguous_in_chain(ChildV1)",
+            idx.find_ambiguous_in_chain("ChildV1"), (None, None),
+        ):
+            return False
+        if not _check_equal(
+            "find_ambiguous_in_chain(UnversionedChild)",
+            idx.find_ambiguous_in_chain("UnversionedChild"), ("Parent", "ambiguous"),
+        ):
+            return False
+    print("  [ok] index: ambiguous parents resolve in the child's own version")
+    return True
+
+
+def fixture_real_spyglass_field_sets(src_root: Path) -> bool:
+    """Real Spyglass: field sets of v1 spike-sorting tables and merge parts."""
+    if not _real_spyglass_available(src_root):
+        print(f"  [skip] real Spyglass not at {src_root!r}")
+        return True
+    idx = _import_index().scan(src_root)
+    for args, want in (
+        (
+            ("ArtifactDetectionSelection", "v1"),
+            {"artifact_id", "recording_id", "artifact_param_name"},
+        ),
+        (
+            ("SpikeSortingSelection", "v1"),
+            {
+                "sorting_id", "recording_id", "sorter", "sorter_param_name",
+                "nwb_file_name", "interval_list_name",
+            },
+        ),
+        (("SpikeSortingOutput.CurationV1",), {"merge_id", "sorting_id", "curation_id"}),
+    ):
+        if not _check_equal(f"fields_for{args}", idx.fields_for(*args), want):
+            return False
+    print("  [ok] real Spyglass: spike-sorting field sets match their definitions")
+    return True
+
+
+_TWO_VERSION_PIPE = {
+    f"pipe/{version}/tables.py": f'''
+        class Selection:
+            definition = """
+            -> Root
+            {version}_id: int
+            ---
+            """
+        class Recording:
+            definition = """
+            -> Selection
+            ---
+            """
+        class Only{version.upper()}:
+            definition = """
+            -> Recording
+            ---
+            """
+    '''
+    for version in ("v0", "v1")
+} | {
+    "common/root.py": '''
+        class Root:
+            definition = """
+            root_id: int
+            ---
+            """
+    ''',
+}
+
+
+def _tree_edges(text: str) -> set[tuple[str, str]]:
+    """Parse the ``--up`` / ``--down`` text tree into (parent line, child line) pairs.
+
+    Each tree entry is identified by its ``file:line`` citation, the root by
+    ``"root"``. Nesting is four characters per level.
+    """
+    edges: set[tuple[str, str]] = set()
+    stack = ["root"]
+    for line in text.splitlines():
+        for connector in ("├── ", "└── "):
+            if connector in line:
+                depth = (line.index(connector) - 2) // 4
+                citation = line.split()[-1]
+                del stack[depth + 1:]
+                edges.add((stack[depth], citation))
+                stack.append(citation)
+    return edges
+
+
+def fixture_path_walk_text_keeps_versions_apart(src_root: Path) -> bool:
+    """The text tree nests each class under its own version's parent."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), _TWO_VERSION_PIPE)
+        for mode, target in (("--down", "Root"), ("--up", "OnlyV1")):
+            base = ["--src", str(tmp), "path", mode, target]
+            rc, text, err = _run_code_graph(base)
+            rc_json, out, _ = _run_code_graph([*base, "--json"])
+            if rc or rc_json:
+                print(f"  [FAIL] {mode} {target} exited {rc}/{rc_json}: {err!r}")
+                return False
+            payload = json.loads(out)
+            cite = {n["record_id"]: f"{n['file']}:{n['line']}" for n in payload["nodes"]}
+            cite[payload["root"]["record_id"]] = "root"
+            ends = ("child_id", "parent_id") if mode == "--up" else ("parent_id", "child_id")
+            want = {(cite[e[ends[0]]], cite[e[ends[1]]]) for e in payload["edges"]}
+            if len(want) != len(payload["nodes"]):
+                print(f"  [FAIL] {mode}: {len(want)} edges for {len(payload['nodes'])} nodes")
+                return False
+            if not _check_equal(f"{mode} {target} text tree", _tree_edges(text), want):
+                return False
+            crossed = {
+                (a, b) for a, b in want
+                if a != "root" and "/v" in a and "/v" in b
+                and a.split("/")[2] != b.split("/")[2]
+            }
+            if crossed:
+                print(f"  [FAIL] {mode}: edges cross versions: {crossed!r}")
+                return False
+    print("  [ok] path walks: text tree shows every node under its own version")
+    return True
+
+
+def fixture_path_walk_text_reports_truncation(src_root: Path) -> bool:
+    """A depth-capped text walk says so; a complete one does not."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), _TWO_VERSION_PIPE)
+        base = ["--src", str(tmp), "path", "--down", "Root"]
+        for extra, want in ((["--max-depth", "1"], True), ([], False)):
+            _, text, _ = _run_code_graph([*base, *extra])
+            if not _check_equal(f"truncation note {extra}", "truncated" in text, want):
+                return False
+    print("  [ok] path walks: text output reports depth truncation")
+    return True
+
+
+def fixture_path_walk_summary(src_root: Path) -> bool:
+    """``--summary`` lists every node by file, without the node/edge arrays."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), _TWO_VERSION_PIPE)
+        base = ["--src", str(tmp), "path", "--down", "Root"]
+        full = json.loads(_run_code_graph([*base, "--json"])[1])
+        rc, out, err = _run_code_graph([*base, "--summary", "--json"])
+        if rc != 0:
+            print(f"  [FAIL] --summary exited {rc}: {err!r}")
+            return False
+        summary = json.loads(out)
+        listed = {
+            f"{file}:{entry}" for file, entries in summary["classes_by_file"].items()
+            for entry in entries
+        }
+        for label, got, want in (
+            ("classes", listed, {n["record_id"] for n in full["nodes"]}),
+            ("node_count", summary["node_count"], len(full["nodes"])),
+            ("warning_count", summary["warning_count"], len(full["warnings"])),
+            ("omitted", summary["omitted"], ["nodes", "edges", "warnings"]),
+            ("truncated", summary["truncated"], False),
+            ("array keys", {"nodes", "edges", "warnings"} & set(summary), set()),
+        ):
+            if not _check_equal(f"summary {label}", got, want):
+                return False
+        _, text, _ = _run_code_graph([*base, "--summary"])
+        if not all(entry in text for es in summary["classes_by_file"].values() for entry in es):
+            print(f"  [FAIL] --summary text omits classes: {text!r}")
+            return False
+        rc, _, err = _run_code_graph(
+            ["--src", str(tmp), "path", "--to", "Root", "OnlyV1", "--summary"]
+        )
+        if rc != 2 or "--summary" not in err:
+            print(f"  [FAIL] --summary with --to should exit 2, got {rc}: {err!r}")
+            return False
+    print("  [ok] path walks: --summary groups every class by file")
+    return True
+
+
+def fixture_path_to_marks_key_hops_and_shortest(src_root: Path) -> bool:
+    """Hops say whether the foreign key is part of the primary key."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "utils/dj_merge_tables.py": "class _Merge:\n    pass\n",
+            "fakepipe/tables.py": '''
+                class A:
+                    definition = """
+                    a_id: int
+                    ---
+                    """
+                class B:
+                    definition = """
+                    -> A
+                    ---
+                    """
+                class C:
+                    definition = """
+                    c_id: int
+                    ---
+                    -> B
+                    """
+                class Out(_Merge):
+                    definition = """
+                    merge_id: uuid
+                    ---
+                    """
+                    class C(dj.Part):
+                        definition = """
+                        -> master
+                        ---
+                        -> C
+                        """
+            ''',
+        })
+        base = ["--src", str(tmp), "path", "--to", "A", "Out"]
+        payload = json.loads(_run_code_graph([*base, "--json"])[1])
+        got = [(h["qualname"], h["in_pk"]) for h in payload["hops"]]
+        want = [("A", None), ("B", True), ("C", False), ("Out.C", False), ("Out", None)]
+        if not _check_equal("hops in_pk", got, want):
+            return False
+        if not _check_equal("path_choice", payload.get("path_choice"), "shortest"):
+            return False
+        _, text, _ = _run_code_graph(base)
+        flagged = [ln.split()[1] for ln in text.splitlines() if "[not in primary key]" in ln]
+        if not _check_equal("text non-key hops", flagged, ["C", "Out.C"]):
+            return False
+        if "other paths may exist" not in text:
+            print(f"  [FAIL] text output does not say the path is one of several: {text!r}")
+            return False
+    print("  [ok] path --to: hops carry in_pk; output says it is the shortest path")
+    return True
+
+
+def fixture_cli_src_accepted_in_both_positions(src_root: Path) -> bool:
+    """``--src`` works before and after the subcommand; the later one wins."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), _TWO_VERSION_PIPE)
+        src = ["--src", str(tmp)]
+        for sub in (["describe", "Root"], ["path", "--down", "Root"], ["find-method", "nope"]):
+            before = _run_code_graph([*src, *sub])
+            after = _run_code_graph([*sub, *src])
+            override = _run_code_graph(["--src", "/nonexistent", *sub, *src])
+            if before[0] not in (0, 4) or not before == after == override:
+                print(f"  [FAIL] {sub}: {before!r} vs {after!r} vs {override!r}")
+                return False
+    print("  [ok] cli: --src accepted before and after every subcommand")
+    return True
+
+
+def fixture_cli_help_lists_exit_codes(src_root: Path) -> bool:
+    """``--help`` alone documents every exit code that ``info`` does."""
+    codes = json.loads(_run_code_graph(["info", "--json"])[1])["exit_codes"]
+    for sub in ([], ["path"], ["describe"], ["find-method"]):
+        _, text, _ = _run_code_graph([*sub, "--help"])
+        section = text.partition("exit codes:")[2]
+        missing = [c for c in codes if f"\n  {c}  " not in section]
+        if missing:
+            print(f"  [FAIL] {sub} --help lacks exit codes {missing}")
+            return False
+    print("  [ok] cli: --help lists the exit codes")
+    return True
+
+
+def fixture_scripts_postpone_annotations(src_root: Path) -> bool:
+    """Every runtime script postpones annotations, so it loads on Python 3.9."""
+    for script in sorted(SCRIPT_DIR.glob("*.py")):
+        if "\nfrom __future__ import annotations\n" not in script.read_text():
+            print(f"  [FAIL] {script.name} evaluates annotations at import time")
+            return False
+    print("  [ok] scripts: annotations postponed (Python 3.9 can load them)")
+    return True
+
+
 FIXTURES = [
+    fixture_path_walk_text_keeps_versions_apart,
+    fixture_path_walk_text_reports_truncation,
+    fixture_path_walk_summary,
+    fixture_path_to_marks_key_hops_and_shortest,
+    fixture_cli_src_accepted_in_both_positions,
+    fixture_cli_help_lists_exit_codes,
+    fixture_scripts_postpone_annotations,
+    fixture_index_child_inherits_only_parent_primary_key,
+    fixture_index_fields_for_nested_parts,
+    fixture_index_parent_resolves_in_child_version,
+    fixture_real_spyglass_field_sets,
     fixture_path_finds_direct_fk_path,
     fixture_path_names_merge_master_hop,
     fixture_path_disambiguates_multi_file_class,

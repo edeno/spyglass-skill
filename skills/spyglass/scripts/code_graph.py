@@ -11,7 +11,7 @@ three subcommands shipped here (``describe`` / ``path`` /
 variants (live ``Table.descendants()`` / ``dj.Diagram``) are out of
 scope for this source-only tool — the user's analysis session is the
 authoritative source for those. When upstream merges, retire the
-local module and update ``feedback_loops.md`` to route at
+local module and update the skill's references to route at
 ``python -m spyglass.code_graph``. The companion `_index.py` migrates
 together; see its own Lifecycle paragraph.
 
@@ -68,7 +68,8 @@ What ``path`` does NOT catch
 3. **Runtime-overridden FKs.** A table whose ``key_source`` is overridden
    in Python rather than declared in ``definition`` won't be reflected.
 4. **Path ambiguity.** When multiple FK paths exist between two classes,
-   the script prints the shortest. Read the source for full topology.
+   the script prints one shortest path and marks it as such. Read the
+   source for full topology.
 5. **Cross-class redesigns.** v0 ``Curation`` is not the same node as v1
    ``CurationV1``; the graph won't link them. Read both class declarations
    directly when comparing across versions.
@@ -96,22 +97,9 @@ What ``path`` does NOT catch
    ``Table.descendants()``." Don't conclude the table doesn't exist;
    conclude that this tool can't see it from source.
 
-Exit codes
-----------
+Exit codes are listed by ``--help`` (see ``EXIT_CODES``).
 
-* ``0`` — happy path (path found, or "no path between A and B" — both
-  are well-formed answers to a well-formed query).
-* ``2`` — usage error (argparse default).
-* ``3`` — unresolved ambiguity. Output (human or JSON) lists candidates;
-  re-run with ``--from-file`` / ``--to-file`` / ``--file``.
-* ``4`` — class not found in the index.
-* ``5`` — traversal needed a heuristic to disambiguate a same-qualname
-  collision (multiple records with the same qualname; same-package
-  preference picked one). Only emitted when the user opts in via
-  ``--fail-on-heuristic``; otherwise the heuristic resolution is
-  reported in the JSON payload's top-level ``warnings`` block.
-  Distinct from exit ``3`` (which means the user-supplied input was
-  ambiguous, not the internal traversal).
+Requires Python 3.9+ and nothing outside the standard library.
 """
 
 from __future__ import annotations
@@ -139,6 +127,26 @@ EXIT_NOT_FOUND = 4
 # opts in via ``--fail-on-heuristic``; otherwise the heuristic resolution
 # is reported in the payload's top-level ``warnings`` block instead.
 EXIT_HEURISTIC = 5
+
+# Single source for ``--help`` and ``info``.
+EXIT_CODES = {
+    "0": "ok (path found, no_path is also a well-formed answer).",
+    "2": "usage error (argparse default), or no Spyglass source found.",
+    "3": (
+        "user-supplied input ambiguous — re-run with "
+        "--from-file / --to-file / --file."
+    ),
+    "4": (
+        "class or method not found in the index. Payload carries "
+        "`suggestions` (close-name matches)."
+    ),
+    "5": (
+        "traversal needed a heuristic to disambiguate a same-qualname "
+        "collision; only emitted under --fail-on-heuristic. Otherwise "
+        "the resolution(s) appear in the payload's top-level "
+        "`warnings` block."
+    ),
+}
 
 # Top-level provenance fields stamped on every JSON payload. ``graph``
 # distinguishes this from a future DB-truth payload; ``authority`` is
@@ -276,26 +284,36 @@ def _stamp_payload(
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    epilog = "exit codes:\n" + "\n".join(f"  {c}  {m}" for c, m in EXIT_CODES.items())
+    src_help = (
+        "Path to the directory containing the `spyglass/` package "
+        "(overrides $SPYGLASS_SRC)."
+    )
     parser = argparse.ArgumentParser(
         description=(__doc__ or "").split("\n\n")[0],
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="See module docstring for full usage and limits.",
+        epilog=epilog,
     )
-    parser.add_argument(
-        "--src",
-        default=None,
-        help="Path to the directory containing the `spyglass/` package "
-        "(overrides $SPYGLASS_SRC).",
-    )
+    parser.add_argument("--src", default=None, help=src_help)
+    # Every subcommand repeats --src so it works on either side of the
+    # subcommand. SUPPRESS keeps an omitted one from overwriting the other.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--src", default=argparse.SUPPRESS, help=src_help)
+    sub_kwargs = {
+        "parents": [common],
+        "formatter_class": argparse.RawDescriptionHelpFormatter,
+        "epilog": epilog,
+    }
 
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     # path
     p_path = sub.add_parser(
         "path",
+        **sub_kwargs,
         help="FK edge traversal: --to A B | --up CLASS | --down CLASS",
-        description="FK path-finder. Walks `definition`-derived edges plus "
-        "master-part containment so merge-master hops are surfaced "
+        description="FK path-finder. Walks `definition`-derived edges plus\n"
+        "master-part containment so merge-master hops are surfaced\n"
         "explicitly rather than elided.",
     )
     g = p_path.add_mutually_exclusive_group(required=True)
@@ -336,6 +354,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON instead of human-readable arrows / tree.",
     )
     p_path.add_argument(
+        "--summary", action="store_true",
+        help="With --up / --down: list the classes grouped by file, without the "
+        "tree (text) or the nodes / edges / warnings arrays (JSON). Use it for "
+        "widely used tables; the full JSON for Session is ~100 KB.",
+    )
+    p_path.add_argument(
         "--fail-on-heuristic", action="store_true",
         help="Exit %(prog)s with code 5 if any same-qualname collision was "
         "resolved by the same-package heuristic during traversal. Use this "
@@ -347,6 +371,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # describe — node view + structured fields + mixin resolution.
     p_describe = sub.add_parser(
         "describe",
+        **sub_kwargs,
         help="Node view: tier, bases, structured PK / non-PK / FK / renames, "
         "body methods, methods inherited from registered Spyglass mixins.",
     )
@@ -367,6 +392,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # find-method — reverse method index ("where is method Y defined?").
     p_find = sub.add_parser(
         "find-method",
+        **sub_kwargs,
         help="Reverse method index: list every class that defines METHOD_NAME "
         "at body level, plus mixin inherited-availability summary.",
     )
@@ -393,6 +419,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # contract instead of consulting prose docs.
     p_info = sub.add_parser(
         "info",
+        **sub_kwargs,
         help="Dump tool contract: subcommand purposes, exit codes, "
         "node_kind / kind / ownership_kind enums, warnings vocabulary. "
         "Use this for machine-readable introspection.",
@@ -1077,6 +1104,27 @@ def _replay_on_path_heuristics(
                 break
 
 
+def _hop_in_pk(
+    idx: _index.ClassIndex,
+    previous: _index.ClassRecord | None,
+    rec: _index.ClassRecord,
+    evidence: str,
+) -> bool | None:
+    """Whether the foreign key from ``rec`` to ``previous`` is in ``rec``'s primary key.
+
+    None for the first hop and for part → master hops, which are
+    containment rather than a foreign key declared on ``rec``.
+    """
+    if previous is None:
+        return None
+    for edge in rec.fk_edges:
+        if edge.evidence == evidence and previous == _resolve_target_record(
+            idx, edge.qualname_target, anchor_rec=rec,
+        ):
+            return edge.in_pk
+    return None
+
+
 def _record_path_payload(
     idx: _index.ClassIndex,
     src_rec: _index.ClassRecord,
@@ -1093,17 +1141,23 @@ def _record_path_payload(
     ``_path_to_payload`` path).
     """
     rendered: list[dict] = []
+    previous: _index.ClassRecord | None = None
     for rec, kind, evidence in hops:
         node = _node_dict_from_record(rec, idx=idx)
         node["kind"] = kind
         node["evidence"] = evidence
+        node["in_pk"] = _hop_in_pk(idx, previous, rec, evidence)
         rendered.append(node)
+        previous = rec
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "path",
         "from": _node_dict_from_record(src_rec, idx=idx),
         "to": _node_dict_from_record(dst_rec, idx=idx),
         "hops": rendered,
+        # BFS returns one shortest path; a longer FK chain may carry the
+        # relationship the caller actually wants.
+        "path_choice": "shortest",
         "max_depth": max_depth,
         "truncated": False,
         "truncated_at_depth": None,
@@ -1370,8 +1424,11 @@ def _print_path_human(payload: dict) -> None:
         annotation = (
             f" [{hop['kind']}]" if hop["kind"] in ("proj", "merge_part", "nested_part") else ""
         )
+        if hop["in_pk"] is False:
+            annotation += " [not in primary key]"
         print(f"{indent}└─> {hop['qualname']}{annotation}  ({hop['file']}:{hop['line']})")
         indent += "    "
+    print("(shortest path; other paths may exist)")
 
 
 def _walk_payload(
@@ -1409,10 +1466,26 @@ def _walk_payload(
                 "parent": parent_rec.qualname,
                 "kind": kind,
                 "evidence": evidence,
+                # Qualnames repeat across pipeline versions; ids do not.
+                "child_id": _record_id(child_rec),
+                "parent_id": _record_id(parent_rec),
             }
             for parent_rec, child_rec, kind, evidence in edges
         ],
     }
+
+
+def _summarize_walk(payload: dict, log: _HeuristicLog) -> dict:
+    """Replace a walk payload's per-node arrays with classes grouped by file."""
+    by_file: dict[str, list[str]] = {}
+    for node in sorted(payload["nodes"], key=lambda n: (n["file"], n["line"])):
+        by_file.setdefault(node["file"], []).append(f"{node['line']}:{node['qualname']}")
+    summary = {k: v for k, v in payload.items() if k not in ("nodes", "edges")}
+    summary["node_count"] = len(payload["nodes"])
+    summary["classes_by_file"] = by_file
+    summary["warning_count"] = len(log.entries)
+    summary["omitted"] = ["nodes", "edges", "warnings"]
+    return summary
 
 
 def _node_dict_from_record(
@@ -1443,35 +1516,51 @@ def _node_dict_from_record(
 
 def _print_walk_human(payload: dict, walk_label: str) -> None:
     root = payload["root"]
+    summary = "classes_by_file" in payload
+    count = payload["node_count"] if summary else len(payload["nodes"])
     print(f"{root['name']} ({root['file']}:{root['line']})")
-    print(f"  {walk_label} (depth ≤ {payload['max_depth']}):")
-    # Build a child→parent or parent→child map from edges to render an indented tree.
-    is_ancestors = payload["kind"] == "ancestors"
-    adj: dict[str, list[tuple[str, str]]] = {}
-    for e in payload["edges"]:
-        if is_ancestors:
-            adj.setdefault(e["child"], []).append((e["parent"], e["kind"]))
-        else:
-            adj.setdefault(e["parent"], []).append((e["child"], e["kind"]))
-    by_qualname = {n["qualname"]: n for n in payload["nodes"]}
-    by_qualname[root["qualname"]] = {**root, "depth": 0}
-    seen: set[str] = set()
+    print(f"  {count} {walk_label} (depth ≤ {payload['max_depth']}):")
+    if summary:
+        for file, entries in payload["classes_by_file"].items():
+            print(f"  {file}: {', '.join(entries)}")
+    else:
+        _print_walk_tree(payload)
+    if payload["truncated"]:
+        print(
+            f"\n(truncated at depth {payload['truncated_at_depth']}: more "
+            f"{walk_label} exist; rerun with a larger --max-depth)"
+        )
 
-    def _walk(q: str, prefix: str) -> None:
-        children = adj.get(q, [])
-        for i, (cq, kind) in enumerate(children):
-            is_last = i == len(children) - 1
-            connector = "└── " if is_last else "├── "
-            tag = f" [{kind}]" if kind in ("proj", "merge_part", "nested_part") else ""
-            node = by_qualname.get(cq, {"qualname": cq, "file": "?", "line": 0})
-            print(f"{prefix}{connector}{cq}{tag}  {node['file']}:{node['line']}")
-            if cq in seen:
-                continue
-            seen.add(cq)
-            extension = "    " if is_last else "│   "
-            _walk(cq, prefix + extension)
 
-    _walk(root["qualname"], "  ")
+def _print_walk_tree(payload: dict) -> None:
+    """Print the walk's edges as an indented tree.
+
+    Keyed on ``record_id``: v0 and v1 classes share qualnames, and merging
+    them would attach one version's dependents to the other.
+    """
+    near, far = (
+        ("child_id", "parent_id") if payload["kind"] == "ancestors"
+        else ("parent_id", "child_id")
+    )
+    adjacent: dict[str, list[tuple[str, str]]] = {}
+    for edge in payload["edges"]:
+        adjacent.setdefault(edge[near], []).append((edge[far], edge["kind"]))
+    nodes = {node["record_id"]: node for node in payload["nodes"]}
+
+    def _walk(record_id: str, prefix: str) -> None:
+        # The BFS records one edge per node, so this visits each node once.
+        neighbors = adjacent.get(record_id, [])
+        for i, (neighbor, kind) in enumerate(neighbors, start=1):
+            is_last = i == len(neighbors)
+            tag = "" if kind == "fk" else f" [{kind}]"
+            node = nodes[neighbor]
+            print(
+                f"{prefix}{'└── ' if is_last else '├── '}{node['qualname']}{tag}"
+                f"  {node['file']}:{node['line']}"
+            )
+            _walk(neighbor, prefix + ("    " if is_last else "│   "))
+
+    _walk(payload["root"]["record_id"], "  ")
 
 
 # ---------------------------------------------------------------------------
@@ -1494,7 +1583,8 @@ def cmd_path(args: argparse.Namespace) -> int:
 
     def _finish(payload: dict, exit_code: int, *, human_render=None) -> int:
         """Stamp provenance + warnings, emit, and apply --fail-on-heuristic."""
-        _stamp_payload(payload, src_root, log)
+        # A summary carries `warning_count` in place of the warnings.
+        _stamp_payload(payload, src_root, None if "warning_count" in payload else log)
         if exit_code == EXIT_OK and fail_on_heuristic and log:
             exit_code = EXIT_HEURISTIC
         if json_out:
@@ -1603,6 +1693,8 @@ def cmd_path(args: argparse.Namespace) -> int:
             target_rec, walk_label, args.max_depth, nodes, edges,
             truncated=truncated, idx=idx,
         )
+        if args.summary:
+            payload = _summarize_walk(payload, log)
         return _finish(
             payload, EXIT_OK,
             human_render=lambda p: _print_walk_human(p, walk_label),
@@ -2138,6 +2230,15 @@ def cmd_info(args: argparse.Namespace) -> int:
                         "'truncated': true in the payload."
                     ),
                     (
+                        "--summary replaces a walk's nodes / edges / warnings "
+                        "with classes_by_file; use it for widely used tables."
+                    ),
+                    (
+                        "--to returns one shortest path. A hop with "
+                        "in_pk=false is a foreign key outside that table's "
+                        "primary key."
+                    ),
+                    (
                         "--fail-on-heuristic exits 5 if any same-qualname "
                         "collision was resolved via same-package preference."
                     ),
@@ -2166,24 +2267,7 @@ def cmd_info(args: argparse.Namespace) -> int:
                 "hints": [],
             },
         },
-        "exit_codes": {
-            "0": "ok (path found, no_path is also a well-formed answer).",
-            "2": "usage error (argparse default).",
-            "3": (
-                "user-supplied input ambiguous — re-run with "
-                "--from-file / --to-file / --file."
-            ),
-            "4": (
-                "class or method not found in the index. Payload carries "
-                "`suggestions` (close-name matches)."
-            ),
-            "5": (
-                "traversal needed a heuristic to disambiguate a same-qualname "
-                "collision; only emitted under --fail-on-heuristic. Otherwise "
-                "the resolution(s) appear in the payload's top-level "
-                "`warnings` block."
-            ),
-        },
+        "exit_codes": dict(EXIT_CODES),
         "node_kind_values": list(NODE_KIND_VALUES),
         "fk_edge_kinds": list(FK_EDGE_KIND_VALUES),
         "ownership_kinds": list(OWNERSHIP_KIND_VALUES),
@@ -2206,7 +2290,8 @@ def cmd_info(args: argparse.Namespace) -> int:
                 "schema_version", "kind", "graph", "authority", "source_root",
             ],
             "path": [
-                "from", "to", "hops", "max_depth", "truncated", "truncated_at_depth",
+                "from", "to", "hops", "path_choice", "max_depth", "truncated",
+                "truncated_at_depth",
             ],
             "no_path": [
                 "from", "to", "reason", "max_depth", "truncated",
@@ -2219,6 +2304,10 @@ def cmd_info(args: argparse.Namespace) -> int:
             "descendants": [
                 "root", "max_depth", "truncated", "truncated_at_depth",
                 "nodes", "edges",
+            ],
+            "ancestors/descendants with --summary": [
+                "root", "max_depth", "truncated", "truncated_at_depth",
+                "node_count", "classes_by_file", "warning_count", "omitted",
             ],
             "describe": [
                 "class", "bases", "pk_fields", "non_pk_fields", "fk_edges",
@@ -2256,6 +2345,8 @@ def main() -> int:
     parser = _build_parser()
     args = parser.parse_args()
     if args.cmd == "path":
+        if args.summary and args.to:
+            parser.error("--summary applies to --up / --down, not --to")
         return cmd_path(args)
     if args.cmd == "describe":
         return cmd_describe(args)
