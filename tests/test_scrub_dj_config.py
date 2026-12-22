@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "skills/spyglass/scripts/scrub_dj_config.py"
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures/dj_config"
 

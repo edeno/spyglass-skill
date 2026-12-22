@@ -69,13 +69,13 @@ jobs:
         # Working dir is spyglass-skill so the sibling-clone fallback
         # finds ../spyglass/src automatically — no SPYGLASS_SRC needed.
         working-directory: spyglass-skill
-        run: ./skills/spyglass/scripts/validate_all.sh --baseline-warnings 3
+        run: ./scripts/validate_all.sh
 
       - name: JSON sanity check
         working-directory: spyglass-skill
         run: |
           python -m json.tool .claude-plugin/plugin.json > /dev/null
-          python -m json.tool skills/spyglass/evals/evals.json > /dev/null
+          python -m json.tool evals/evals.json > /dev/null
 
       - name: Open drift issue on scheduled failure
         # Only on the weekly cron: push/PR failures already have a human

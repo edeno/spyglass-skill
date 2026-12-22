@@ -5,7 +5,7 @@
 # of remembering six invocations.
 #
 # Usage:
-#   spyglass/scripts/validate_all.sh [--spyglass-src PATH] [--python-env PATH]
+#   scripts/validate_all.sh [--spyglass-src PATH] [--python-env PATH]
 #     [--baseline-warnings N] [--strict]
 #
 # If --spyglass-src is omitted we try $SPYGLASS_SRC, then a sibling
@@ -25,7 +25,7 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_ROOT="$(dirname "$SCRIPT_DIR")"
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 
 SPYGLASS_SRC="${SPYGLASS_SRC:-}"
 PYTHON_ENV=""
@@ -54,9 +54,7 @@ done
 if [[ -z "$SPYGLASS_SRC" ]]; then
     # Best-effort guess: sibling checkout of spyglass next to spyglass-skill/
     # (i.e. .../GitHub/spyglass-skill/ and .../GitHub/spyglass/ side by side).
-    # SKILL_ROOT is spyglass-skill/skills/spyglass, so three levels up lands
-    # on the parent dir that holds spyglass-skill and, hopefully, spyglass.
-    guess="$(cd "$SKILL_ROOT/../../.." 2>/dev/null && pwd)/spyglass/src"
+    guess="$(cd "$REPO_ROOT/.." 2>/dev/null && pwd)/spyglass/src"
     if [[ -d "$guess/spyglass" ]]; then
         SPYGLASS_SRC="$guess"
     else
@@ -90,7 +88,7 @@ echo
 echo "============================================================"
 echo "[2/6] Validator-regression fixtures"
 echo "============================================================"
-"$PY" "$SKILL_ROOT/tests/test_validator_regressions.py" \
+"$PY" "$REPO_ROOT/tests/test_validator_regressions.py" \
     --spyglass-src "$SPYGLASS_SRC"
 regression_rc=$?
 
@@ -98,7 +96,7 @@ echo
 echo "============================================================"
 echo "[3/6] code_graph.py tool-contract fixtures"
 echo "============================================================"
-"$PY" "$SKILL_ROOT/tests/test_code_graph.py" \
+"$PY" "$REPO_ROOT/tests/test_code_graph.py" \
     --spyglass-src "$SPYGLASS_SRC"
 code_graph_rc=$?
 
@@ -110,7 +108,7 @@ echo "============================================================"
 # --python-env so subprocess fixtures use the interpreter the user picked.
 # The info path and fakes-backed fixtures run on stdlib-only Python; live
 # resolution fixtures skip unless that interpreter has DataJoint + Spyglass.
-"$PY" "$SKILL_ROOT/tests/test_db_graph.py" \
+"$PY" "$REPO_ROOT/tests/test_db_graph.py" \
     --spyglass-src "$SPYGLASS_SRC" \
     --python-env "$PY"
 db_graph_rc=$?
@@ -123,15 +121,15 @@ echo "============================================================"
 # buckets (required_substrings, forbidden_substrings, behavioral_checks).
 # When `assertions` changes but the script is forgotten, skill-creator's
 # stock grader reads stale expectations. Hard-fail on drift; fix with
-# `python3 skills/spyglass/evals/scripts/flatten_expectations.py`.
-"$PY" "$SKILL_ROOT/evals/scripts/flatten_expectations.py" --check
+# `python3 evals/scripts/flatten_expectations.py`.
+"$PY" "$REPO_ROOT/evals/scripts/flatten_expectations.py" --check
 expectations_rc=$?
 
 echo
 echo "============================================================"
 echo "[6/6] Runnable-example import harness (informational)"
 echo "============================================================"
-"$PY" "$SKILL_ROOT/tests/test_runnable_imports.py" \
+"$PY" "$REPO_ROOT/tests/test_runnable_imports.py" \
     --spyglass-src "$SPYGLASS_SRC" || true  # harness rc is informational
 
 echo

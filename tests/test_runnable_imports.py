@@ -29,7 +29,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-SKILL_DIR = Path(__file__).resolve().parent.parent
+SKILL_DIR = Path(__file__).resolve().parent.parent / "skills" / "spyglass"
 REFERENCES_DIR = SKILL_DIR / "references"
 
 

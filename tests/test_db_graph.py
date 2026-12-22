@@ -10,7 +10,7 @@ can be tested on a Python without DataJoint.
 
 Run::
 
-    python skills/spyglass/tests/test_db_graph.py [--spyglass-src PATH] \
+    python tests/test_db_graph.py [--spyglass-src PATH] \
         [--python-env PATH]
 
 Both flags are optional. ``--spyglass-src`` is parity with sibling test
@@ -59,7 +59,7 @@ import tempfile
 import textwrap
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parent.parent / "scripts"
+SCRIPT_DIR = Path(__file__).resolve().parent.parent / "skills" / "spyglass" / "scripts"
 DB_GRAPH = SCRIPT_DIR / "db_graph.py"
 
 

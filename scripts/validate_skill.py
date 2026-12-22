@@ -29,10 +29,12 @@ import sys
 import textwrap
 from pathlib import Path
 
-SKILL_DIR = Path(__file__).parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SKILL_DIR = REPO_ROOT / "skills" / "spyglass"
 REFERENCES_DIR = SKILL_DIR / "references"
+EVALS_DIR = REPO_ROOT / "evals"
 
-# Co-located shared module that powers code_graph.py. The validator
+# Shared module that powers the skill's code_graph.py. The validator
 # uses `_index.scan` as the single source of truth for class
 # discovery — every class declared in `$SPYGLASS_SRC/spyglass/` is
 # auto-discovered. The previous hand-curated KNOWN_CLASSES dict has
@@ -40,11 +42,11 @@ REFERENCES_DIR = SKILL_DIR / "references"
 # outside `$SPYGLASS_SRC`, see the comment block where KNOWN_CLASSES
 # used to live (just below this import) for the design constraints.
 #
-# The sys.path insert is needed because `_index` is a co-located private
+# The sys.path insert is needed because `_index` is a private
 # module (under skills/spyglass/scripts/), not a pip-installable package.
 # Each subprocess (pre-commit hook, CI, ad-hoc invocation) initializes
 # its own sys.path, so this insert doesn't pollute any other consumer.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(SKILL_DIR / "scripts"))
 import _index  # noqa: E402
 
 # No hardcoded default — use --spyglass-src or run from the repo root
@@ -2387,7 +2389,7 @@ def _load_evals_for_check(results, fail_on_parse=False):
     The hygiene + completeness checks run later and silently skip on a
     parse failure to avoid triple-reporting the same error.
     """
-    evals_path = SKILL_DIR / "evals" / "evals.json"
+    evals_path = EVALS_DIR / "evals.json"
     if not evals_path.exists():
         return []
     try:

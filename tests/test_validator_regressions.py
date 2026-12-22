@@ -556,13 +556,13 @@ def fixture_eval_hallucinated_method(src_root):
             },
         }],
     }))
-    original = v.SKILL_DIR
-    v.SKILL_DIR = tmp
+    original = v.EVALS_DIR
+    v.EVALS_DIR = tmp / "evals"
     try:
         results = v.ValidationResult()
         v.check_evals_content(src_root, results)
     finally:
-        v.SKILL_DIR = original
+        v.EVALS_DIR = original
 
     hits_hallucinated = [m for m in results.failed if "totally_fake_method" in m]
     # The instance-method failure message includes "instance method" in the
@@ -610,13 +610,13 @@ def fixture_eval_citation_lines_out_of_range(src_root):
             },
         }],
     }))
-    original = v.SKILL_DIR
-    v.SKILL_DIR = tmp
+    original = v.EVALS_DIR
+    v.EVALS_DIR = tmp / "evals"
     try:
         results = v.ValidationResult()
         v.check_eval_citation_lines(src_root, results)
     finally:
-        v.SKILL_DIR = original
+        v.EVALS_DIR = original
     hits = [
         m for m in results.failed
         if "evals.json[id=999]" in m and "out of range" in m
@@ -651,13 +651,13 @@ def fixture_eval_pr_citation_warns(src_root):
             },
         }],
     }))
-    original = v.SKILL_DIR
-    v.SKILL_DIR = tmp
+    original = v.EVALS_DIR
+    v.EVALS_DIR = tmp / "evals"
     try:
         results = v.ValidationResult()
         v.check_eval_no_pr_citations(results)
     finally:
-        v.SKILL_DIR = original
+        v.EVALS_DIR = original
     hits = [
         m for m in results.warnings
         if "evals.json[id=999]" in m and "PR #1234" in m
@@ -693,13 +693,13 @@ def fixture_eval_prose_path_missing(src_root):
             },
         }],
     }))
-    original = v.SKILL_DIR
-    v.SKILL_DIR = tmp
+    original = v.EVALS_DIR
+    v.EVALS_DIR = tmp / "evals"
     try:
         results = v.ValidationResult()
         v.check_eval_prose_paths(src_root, results)
     finally:
-        v.SKILL_DIR = original
+        v.EVALS_DIR = original
     hits = [
         m for m in results.failed
         if "evals.json[id=999]" in m and "does not exist" in m
@@ -747,13 +747,13 @@ def fixture_eval_citation_content_drift_warns(src_root):
             },
         }],
     }))
-    original = v.SKILL_DIR
-    v.SKILL_DIR = tmp
+    original = v.EVALS_DIR
+    v.EVALS_DIR = tmp / "evals"
     try:
         results = v.ValidationResult()
         v.check_eval_citation_content(src_root, results)
     finally:
-        v.SKILL_DIR = original
+        v.EVALS_DIR = original
 
     drift_hits = [
         m for m in results.warnings
@@ -2066,8 +2066,8 @@ def _run_eval_hygiene_on(evals_obj, src_root):
     tmp = P(tempfile.mkdtemp())
     (tmp / "evals").mkdir()
     (tmp / "evals" / "evals.json").write_text(json.dumps(evals_obj))
-    original = v.SKILL_DIR
-    v.SKILL_DIR = tmp
+    original = v.EVALS_DIR
+    v.EVALS_DIR = tmp / "evals"
     try:
         results = v.ValidationResult()
         registry = v._ClassRegistry(src_root, results)
@@ -2079,7 +2079,7 @@ def _run_eval_hygiene_on(evals_obj, src_root):
         )
         return results
     finally:
-        v.SKILL_DIR = original
+        v.EVALS_DIR = original
 
 
 def fixture_eval_bare_word_required_substring(src_root):

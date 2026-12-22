@@ -28,7 +28,7 @@ from unittest import mock
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "skills/spyglass/scripts/verify_spyglass_env.py"
 
 

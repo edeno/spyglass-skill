@@ -5,12 +5,11 @@ Pins the JSON output schema (``schema_version: 1``) for ``code_graph.py``'s
 three subcommands against synthetic Spyglass-shaped trees. Reusing
 ``test_validator_regressions.py`` would conflate the validator's
 "drift-detection on shipped reference content" job with ``code_graph.py``'s
-"output contract" job; keeping them separate matches the docs/plans/
-code-graph-impl-plan.md decision.
+"output contract" job.
 
 Run::
 
-    python skills/spyglass/tests/test_code_graph.py --spyglass-src PATH
+    python tests/test_code_graph.py --spyglass-src PATH
 
 Same CLI shape as ``test_validator_regressions.py`` — exits 0 if every
 fixture passes, 1 otherwise. ``--spyglass-src`` is required by argparse
@@ -26,7 +25,7 @@ import tempfile
 import textwrap
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parent.parent / "scripts"
+SCRIPT_DIR = Path(__file__).resolve().parent.parent / "skills" / "spyglass" / "scripts"
 CODE_GRAPH = SCRIPT_DIR / "code_graph.py"
 
 
