@@ -21,3 +21,6 @@ scripts/config.local.sh
 
 # Local concept / vision notes — not committed
 docs/concepts/
+
+# Output of `claude plugin eval`
+evals/results/
