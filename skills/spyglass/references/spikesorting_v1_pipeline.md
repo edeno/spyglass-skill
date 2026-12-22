@@ -1,480 +1,463 @@
 <!-- pipeline-version: v1 -->
 # Spike Sorting Pipeline (v1)
 
-Current spike-sorting pipeline (`SpikeSortingRecording` → `SpikeSorting` → `CurationV1` → metrics → `SpikeSortingOutput`). If the question is about dependency paths, upstream/downstream impact, runtime row existence, or destructive/parameter-swap cascade recovery, use [feedback_loops.md](feedback_loops.md) or [destructive_operations.md](destructive_operations.md) first; this file supplies spike-sorting-specific table details. For analysis surfaces *downstream* of curation (`SortedSpikesGroup`, `UnitAnnotation`), see [spikesorting_v1_analysis.md](spikesorting_v1_analysis.md). For v0 legacy, see [spikesorting_v0_legacy.md](spikesorting_v0_legacy.md).
+Raw ephys to curated spike times: `SpikeSortingRecording` → `ArtifactDetection`
+→ `SpikeSorting` → `CurationV1` → `SpikeSortingOutput`. Use v1 for new work.
+
+- Tables used after curation (`SortedSpikesGroup`, `UnitAnnotation`, firing
+  rates): [spikesorting_v1_analysis.md](spikesorting_v1_analysis.md).
+- Effects of re-running with new parameters, or recovery from an in-place edit:
+  [destructive_operations.md](destructive_operations.md#counterfactual--recovery--parameter-swap-cascade-template).
+- If the user's imports, traceback or install show `spyglass/spikesorting/v2/`,
+  this file does not apply. Read that source; do not map v1 table names onto it.
 
 ## Contents
 
-- [Overview](#overview)
 - [v0 Legacy Pointer](#v0-legacy-pointer)
-- [Canonical Example (v1)](#canonical-example-v1)
-- [SpikeSortingOutput Merge Table](#spikesortingoutput-merge-table)
 - [V1 Pipeline Flow](#v1-pipeline-flow)
+- [Canonical Example (v1)](#canonical-example-v1)
+- [Finding merge IDs](#finding-merge-ids)
+- [SpikeSortingOutput Merge Table](#spikesortingoutput-merge-table)
 - [Step 1: Recording Preprocessing](#step-1-recording-preprocessing)
 - [Step 2: Artifact Detection (Optional)](#step-2-artifact-detection-optional)
 - [Step 3: Spike Sorting](#step-3-spike-sorting)
 - [Step 4: Curation](#step-4-curation)
 - [Step 5: Quality Metrics (Optional)](#step-5-quality-metrics-optional)
 - [Step 6: Burst-Pair Curation (Optional)](#step-6-burst-pair-curation-optional)
-- [Post-pipeline analysis](#post-pipeline-analysis)
 - [Imported Spike Sorting](#imported-spike-sorting)
 - [Recomputing Deleted Recording Files](#recomputing-deleted-recording-files)
 
-## Overview
-
-The spike sorting pipeline processes raw electrophysiology data into curated spike times. The v1 pipeline is current/recommended; v0 is legacy but still accessible through the merge table.
-
-```python
-from spyglass.spikesorting.spikesorting_merge import SpikeSortingOutput
-from spyglass.spikesorting.analysis.v1.group import SortedSpikesGroup, UnitSelectionParams
-from spyglass.spikesorting.analysis.v1.unit_annotation import UnitAnnotation
-```
-
 ## v0 Legacy Pointer
 
-Use v1 for new work. If you're reading v0 code or querying existing v0 sortings, see [spikesorting_v0_legacy.md](spikesorting_v0_legacy.md) — v0 and v1 have class-name collisions and different insert conventions.
+v0 and v1 share many class names with different schemas and insert conventions.
+To read v0 code or query existing v0 sorts, see
+[spikesorting_v0_legacy.md](spikesorting_v0_legacy.md).
+
+## V1 Pipeline Flow
+
+```text
+SortGroup (electrode grouping)
+    ↓
+SpikeSortingRecordingSelection → SpikeSortingRecording
+    ↓                                  ↓
+    ↓            ArtifactDetectionSelection → ArtifactDetection
+    ↓                                  ↓ (writes an IntervalList row named str(artifact_id))
+SpikeSortingSelection → SpikeSorting
+    ↓
+CurationV1 ──→ MetricCurationSelection → MetricCuration ──→ BurstPairSelection → BurstPair
+    │    ↑                                    │
+    │    └── next curation, made from metric labels
+    ├──→ FigURLCurationSelection → FigURLCuration (manual curation UI)
+    ↓
+SpikeSortingOutput.CurationV1 (merge; you insert this row yourself)
+    ↓
+SortedSpikesGroup
+```
+
+After `SpikeSorting.populate` the next step is always a `CurationV1` row. An
+initial curation with no edits is required before metrics, FigURL or the merge
+table can be reached.
 
 ## Canonical Example (v1)
 
-End-to-end v1 flow: recording → artifact detection → sorting → curation → publish to `SpikeSortingOutput`. Each step uses the `insert_selection()` classmethod convention to generate the UUID PK and check for an existing matching row before inserting (`SpikeSortingRecordingSelection.insert_selection` at `recording.py:176-182`; `SpikeSortingSelection.insert_selection` at `sorting.py:224-230`; `ArtifactDetectionSelection.insert_selection` at `artifact.py:120-126`) — the helpers are not a separate key-validation layer beyond DataJoint's normal insert/FK checks; calling `.insert1()` directly on a v1 Selection table skips the UUID-mint and the existing-row check (you'd insert a fresh row with a new UUID even when an identical row already exists). Artifact detection is included because the merge layer's downstream lookup (`get_restricted_merge_ids`) defaults to `restrict_by_artifact=True` and routes the interval through the artifact-selection table (`spikesorting/spikesorting_merge.py:95`); skipping the artifact step makes that lookup return zero merge_ids unless the caller passes `restrict_by_artifact=False` explicitly.
-
-**Return-value gotcha — several v1 `insert_*` methods are rerun-tolerant.**
-`SpikeSortingRecordingSelection.insert_selection` (`recording.py:176-182`),
-`SpikeSortingSelection.insert_selection` (`sorting.py:222-228`),
-`ArtifactDetectionSelection.insert_selection` (`artifact.py:104`), and
-`CurationV1.insert_curation` (`curation.py:88-93`, only on the
-parent-rerun branch where `parent_curation_id == -1` already exists)
-return a single key **dict** on fresh insert but a **list of dicts**
-when a matching row is already present. `MetricCurationSelection.insert_selection`
-is the exception: it returns `fetch1()` (a single dict) on duplicate
-(`metric_curation.py:221-223`). Splatting with `**rec_key` blows up
-when the rerun returns a list — normalize to a single dict for the
-list-returning stages.
+The three selection tables have a UUID key that `insert_selection()` creates.
+Pass only the fields that table defines: DataJoint raises `KeyError: '<field>'
+is not in the table heading` if you spread a full upstream key into it.
 
 ```python
+from spyglass.common import IntervalList, LabTeam
 from spyglass.spikesorting.v1 import (
     SortGroup,
     SpikeSortingRecordingSelection, SpikeSortingRecording,
-    ArtifactDetectionParameters, ArtifactDetectionSelection, ArtifactDetection,
+    ArtifactDetectionSelection, ArtifactDetection,
     SpikeSortingSelection, SpikeSorting,
     CurationV1,
 )
 from spyglass.spikesorting.spikesorting_merge import SpikeSortingOutput
 
-def _one(result):
-    """Normalize the (dict | list[dict]) return of the rerun-tolerant
-    insert helpers (insert_selection on Recording / Sorting / Artifact,
-    and insert_curation's parent-rerun branch) to a single dict."""
-    if not isinstance(result, list):
-        return result
-    if len(result) != 1:
-        raise ValueError(f"Expected one matching selection row, got {len(result)}")
-    return result[0]
+def select_one(table, key):
+    """Insert a selection row, or reuse the matching one; return its key.
 
-# 1. Group electrodes by shank (warning: overwrites existing groups for
-#    this session — cascades to downstream sorts; see doc #11 gotcha).
-SortGroup().set_group_by_shank(nwb_file_name=nwb_file)
+    insert_selection() returns a dict on a new insert but usually a list of
+    dicts on a rerun, so read the key back from the table instead.
+    """
+    table.insert_selection(dict(key))
+    return (table & key).fetch1("KEY")
 
-# 2. Recording preprocessing
-rec_key = _one(SpikeSortingRecordingSelection.insert_selection({
-    "nwb_file_name": nwb_file, "sort_group_id": 0,
+# 0. Upstream rows this example refers to
+assert len(IntervalList & {"nwb_file_name": nwb_file,
+                           "interval_list_name": interval_name}) == 1
+assert len(LabTeam & {"team_name": team_name}) == 1
+
+# 1. Sort groups, one per shank. When the session already has groups,
+#    set_group_by_shank deletes them, and that cascades to their sorts.
+if not (SortGroup & {"nwb_file_name": nwb_file}):
+    SortGroup.set_group_by_shank(nwb_file_name=nwb_file)
+
+# 2. Filter and reference the recording
+recording_key = select_one(SpikeSortingRecordingSelection, {
+    "nwb_file_name": nwb_file,
+    "sort_group_id": sort_group_id,
     "interval_list_name": interval_name,
-    "preproc_param_name": "default", "team_name": "my_team",
-}))
-SpikeSortingRecording.populate(rec_key)
+    "preproc_param_name": "default",
+    "team_name": team_name,
+})
+SpikeSortingRecording.populate(recording_key)
 
-# 3. Artifact detection. Required for the default merge-layer lookup
-#    (see preamble). `ArtifactDetectionParameters` is `dj.Lookup`
-#    (`spikesorting/v1/artifact.py:27`) but ships only via
-#    `insert_default()` (`:88`); call it once before referencing
-#    "default".
-ArtifactDetectionParameters().insert_default()
-artifact_key = _one(ArtifactDetectionSelection.insert_selection({
-    **rec_key,                                  # carries recording_id
-    "artifact_param_name": "default",
-}))
+# 3. Artifact detection writes an IntervalList row named str(artifact_id)
+artifact_key = select_one(ArtifactDetectionSelection, {
+    "recording_id": recording_key["recording_id"],
+    "artifact_param_name": "default",       # "none" keeps the whole interval
+})
 ArtifactDetection.populate(artifact_key)
 
-# 4. Sort. `sorter_params` is sorter-specific — mountainsort5 params do
-#    NOT interchange with kilosort / ironclust. Use the paired defaults
-#    in SpikeSorterParameters.
-sort_key = _one(SpikeSortingSelection.insert_selection({
-    **rec_key,                # carries interval_list_name already
+# 4. Sort. The interval is the artifact-free one from step 3. Passing
+#    interval_name here would sort straight through the artifacts.
+sort_key = select_one(SpikeSortingSelection, {
+    "recording_id": recording_key["recording_id"],
     "sorter": "mountainsort4",
     "sorter_param_name": "franklab_tetrode_hippocampus_30KHz",
-}))
+    "nwb_file_name": nwb_file,
+    "interval_list_name": str(artifact_key["artifact_id"]),
+})
 SpikeSorting.populate(sort_key)
+assert len(SpikeSorting & sort_key) == 1, "sort did not complete"
 
-# 5. Register an initial curation (no edits — just anchors the sort_id).
-#    `insert_curation` returns the FULL key dict on fresh insert
-#    (`spikesorting/v1/curation.py:117-128`), but on rerun of an
-#    initial curation (parent_curation_id == -1 already exists) it
-#    returns a LIST of KEY dicts (`curation.py:88-93`). Normalize.
-curation_key = _one(CurationV1.insert_curation(
-    sorting_id=sort_key["sorting_id"], description="initial",
-))
+# 5. Initial curation. insert_curation adds another row on every call, so
+#    check first.
+curation_key = {"sorting_id": sort_key["sorting_id"], "curation_id": 0}
+if not (CurationV1 & curation_key):
+    CurationV1.insert_curation(
+        sorting_id=sort_key["sorting_id"], description="initial"
+    )
 
-# 6. Publish to the merge table. `insert` takes a LIST of dicts (not a
-#    bare dict — that raises TypeError). Use `part_name` to pick which
-#    part table's parent to look the row up in.
-merge_insert_key = (CurationV1 & curation_key).fetch("KEY", as_dict=True)
-SpikeSortingOutput.insert(merge_insert_key, part_name="CurationV1")
+# 6. Publish to the merge table: a list of dicts, plus the part name.
+#    Safe to rerun.
+SpikeSortingOutput.insert([curation_key], part_name="CurationV1")
 
-# 7. Downstream: get spike times via the merge. With artifact
-#    detection populated above, the default `restrict_by_artifact=True`
-#    works: the interval restriction routes through
-#    `ArtifactDetectionSelection` and returns the merge_id of the
-#    artifact-paired curation. Pass `restrict_by_artifact=False` only
-#    if you skipped Step 3.
+# 7. Load through the exact curation
+merge_id = (SpikeSortingOutput.CurationV1 & curation_key).fetch1("merge_id")
+spike_times = SpikeSortingOutput().get_spike_times({"merge_id": merge_id})
+```
+
+`populate()` with nothing to do is silent, so keep the row-count check. If it is
+0, see
+[populate_debugging.md § key_source](populate_debugging.md#key_source-what-drives-populate-iteration).
+
+## Finding merge IDs
+
+`SpikeSortingOutput.CurationV1` has only `sorting_id` and `curation_id`, so a
+session filter needs the helper, which walks the v1 selection tables:
+
+```python
 merge_ids = SpikeSortingOutput().get_restricted_merge_ids(
-    {"nwb_file_name": nwb_file, "interval_list_name": interval_name},
+    {"nwb_file_name": nwb_file, "interval_list_name": interval_name,
+     "sort_group_id": sort_group_id},
     sources=["v1"],
 )
-for mid in merge_ids:
-    spikes = SpikeSortingOutput().get_spike_times({"merge_id": mid})
+```
+
+- **`restrict_by_artifact=True` (the default)** returns only sorts whose
+  `interval_list_name` is a `str(artifact_id)`, as in step 4 above.
+  `interval_list_name` in your key is then the *recording* interval.
+- **`restrict_by_artifact=False`** matches `interval_list_name` against both the
+  recording and the sort, so it finds sorts run directly on that interval. Use it
+  when artifact detection was skipped.
+- An empty list therefore does not prove there is no sort. Try the other setting,
+  then check `CurationV1` for the row and `SpikeSortingOutput.CurationV1` for a
+  missing merge insert.
+- Every published curation of a sort has its own `merge_id`. Add `curation_id` to
+  the key when you want one version.
+- With no `interval_list_name` in the key, `False` returns everything `True` does,
+  plus sorts run without artifact detection. Use it to list a whole session.
+- `key` is a single dict (a list raises `TypeError`). Loop over sort groups.
+
+The helper returns bare IDs. To see which sort and curation each one is, and which
+curations were never published:
+
+```python
+curations = (
+    CurationV1.proj("description")
+    * SpikeSortingSelection.proj(
+        "recording_id", "sorter", "sorter_param_name",
+        sort_interval="interval_list_name")          # renamed: both tables have it
+    * SpikeSortingRecordingSelection.proj(
+        "nwb_file_name", "sort_group_id", "interval_list_name")
+) & {"nwb_file_name": nwb_file}
+SpikeSortingOutput.CurationV1 * curations            # has a merge_id
+curations - SpikeSortingOutput.CurationV1.proj("sorting_id", "curation_id")   # has none
 ```
 
 ## SpikeSortingOutput Merge Table
 
-**Primary Key**: `merge_id` (UUID)
+| Part table | Source | Contents |
+| --- | --- | --- |
+| `SpikeSortingOutput.CurationV1` | `CurationV1` | v1 curated sorts |
+| `SpikeSortingOutput.CuratedSpikeSorting` | v0 `CuratedSpikeSorting` | legacy sorts |
+| `SpikeSortingOutput.ImportedSpikeSorting` | `ImportedSpikeSorting` | units read from the NWB file |
 
-### Part Tables
+| Method (`key` = `{"merge_id": ...}`) | Returns |
+| --- | --- |
+| `get_spike_times(key)` | list of arrays, one per unit |
+| `get_spike_indicator(key, time)` | `(n_time, n_units)` spike counts |
+| `get_firing_rate(key, time, multiunit, smoothing_sigma)` | smoothed rates |
+| `get_recording(key)`, `get_sorting(key)` | SpikeInterface objects. Both raise `NotImplementedError` for `ImportedSpikeSorting` |
+| `get_sort_group_info(key)` | query joining `merge_id` to electrode and brain region |
+| `get_restricted_merge_ids(key, sources, restrict_by_artifact, as_dict)` | see above |
 
-| Part Table | Source Class | Description |
-| ------------ | ------------- | ------------- |
-| `SpikeSortingOutput.CurationV1` | `CurationV1` | V1 curated spike sorting |
-| `SpikeSortingOutput.ImportedSpikeSorting` | `ImportedSpikeSorting` | Pre-sorted spikes from NWB |
-| `SpikeSortingOutput.CuratedSpikeSorting` | `CuratedSpikeSorting` | V0 legacy curated sorting |
+### Brain region of a sort
 
-### Key Methods on SpikeSortingOutput
+Region belongs to the electrode (`Electrode` → `BrainRegion`), not to a unit or
+a curation. All units in a sort group share the same electrodes, so `unit_id`
+does not change the answer.
 
-| Method | Returns | Description |
-| -------- | --------- | ------------- |
-| `get_spike_times(key)` | list[np.array] | Spike times for each unit |
-| `get_spike_indicator(key, time)` | np.array | Binary spike indicator matrix (n_time × n_units) |
-| `get_firing_rate(key, time, multiunit, smoothing_sigma)` | np.array | Smoothed firing rate(s) |
-| `get_recording(key)` | BaseRecording | SpikeInterface recording object. **Routes through the merge's part class — `ImportedSpikeSorting.get_recording` deliberately raises `NotImplementedError` (`spikesorting/imported.py:95-97`).** Use only on v0/v1 computed sortings; for imported NWB units, fetch the units table directly. |
-| `get_sorting(key)` | BaseSorting | SpikeInterface sorting object. Same merge-routing: `ImportedSpikeSorting.get_sorting` raises `NotImplementedError` (`imported.py:102-104`). |
-| `get_sort_group_info(key)` | dj.Table | DataJoint query joining merge_id to electrode/brain region info (call `.fetch()` to materialize) |
-| `get_restricted_merge_ids(key, sources, restrict_by_artifact, as_dict)` | list | Filter merge IDs by friendly keys |
+`get_sort_group_info(key)` returns one row per electrode of the sort group, so
+collect the regions rather than calling `fetch1`:
 
-## V1 Pipeline Flow
+```python
+info = SpikeSortingOutput.get_sort_group_info({"merge_id": merge_id})
+regions = set(info.fetch("region_name"))
+```
 
-```text
-Raw (common)
-    ↓
-SortGroup (electrode grouping)
-    ↓
-SpikeSortingRecordingSelection → SpikeSortingRecording (preprocessing)
-    ↓                                    ↓
-    ↓                          ArtifactDetectionSelection → ArtifactDetection
-    ↓                                                          ↓
-SpikeSortingSelection → SpikeSorting (run sorter)
-    ↓
-CurationV1 (labels + merge groups)
-    ↓                          ├─→ FigURLCurationSelection → FigURLCuration (manual curation UI; FKs CurationV1 directly, not MetricCuration)
-    ↓                          ↓
-    ↓               MetricCurationSelection → MetricCuration (quality metrics)
-    ↓                          │
-    ↓                          └─→ BurstPairSelection → BurstPair (optional burst-pair analysis)
-    ↓                          ↓
-SpikeSortingOutput.CurationV1 (merge table)
-    ↓
-SortedSpikesGroup (analysis grouping)
+A sort group on a polymer probe can span several regions, and then `regions` has
+more than one entry. Some installs return a single sampled electrode per sort
+group, which hides this. If `len(info)` is 1 for a multi-channel group, walk the
+keys instead:
+
+```python
+rows = (
+    (CurationV1 & curation_key).proj()
+    * SpikeSortingSelection.proj("recording_id")
+    * SpikeSortingRecordingSelection.proj("nwb_file_name", "sort_group_id")
+    * SortGroup.SortGroupElectrode * Electrode * BrainRegion   # last two: spyglass.common
+)
+regions = set(rows.fetch("region_name"))
 ```
 
 ## Step 1: Recording Preprocessing
 
-```python
-from spyglass.spikesorting.v1 import (
-    SortGroup,
-    SpikeSortingPreprocessingParameters,
-    SpikeSortingRecordingSelection,
-    SpikeSortingRecording,
-)
-```
+**SortGroup** (Manual; key `nwb_file_name`, `sort_group_id`; part
+`SortGroup.SortGroupElectrode`)
 
-**SortGroup** (Manual)
+**Use one sort group per shank.** Electrodes on different shanks can share the
+same `(x, y)` contact position, and `SpikeSortingRecording.populate` then raises
+a `ValueError` such as `Contact positions must be unique within a probe`. This
+affects clusterless sorting and every other waveform-based sorter.
 
-- Key: `nwb_file_name`, `sort_group_id`
-- Part table: `SortGroup.SortGroupElectrode`
-- Method: `set_group_by_shank()` — Auto-organizes electrodes by probe shank
+- `set_group_by_shank(nwb_file_name=...)` is the only grouper on v1 `SortGroup`
+  (`SortGroup` in `spikesorting/v1/recording.py`). It omits bad channels.
+- `set_group_by_electrode_group` exists only in v0
+  (`spikesorting/v0/spikesorting_recording.py`). It makes one group per
+  `electrode_group_name`, which merges the shanks of a multi-shank probe.
+- **A `sort_group_id` from a v0 script may be a different tetrode in v1.** That v0
+  method uses the electrode group's name as the ID; `set_group_by_shank` counts up
+  from 0. It also skips groups with one good electrode unless you pass
+  `omit_unitrode=False`. Check the mapping with the query below.
+- To inspect existing groups, list the shanks in each one. A `sort_group_id` that
+  appears on more than one line spans several shanks and needs regrouping:
 
-**Parallel HDF5 reads can fail intermittently.** Current v1
-`SpikeSortingRecording.populate(...)` writes the processed recording
-into an analysis NWB via `SpikeInterfaceRecordingDataChunkIterator`
-(`spikesorting/v1/recording.py:906, 945`); the historical
-`write_binary_recording` / `save_to_folder` path is no longer how v1
-stores its output. On older installs (or when SpikeInterface's
-multi-worker writers are still in the chain via custom params), the
-underlying h5py/HDF5 stack can crash with `OSError: Can't read data
-(wrong B-tree signature)` on concurrent reads of one NWB file.
+  ```python
+  import datajoint as dj
+  from spyglass.common import Electrode
 
-**Fix.** If the install genuinely runs the legacy path, re-run with
-`n_jobs=1` and upgrade `h5py` / `pynwb` / `hdmf`. The default v1
-`SpikeSortingPreprocessingParameters` row (`recording.py:127`) does
-not currently expose `n_jobs`; if you need it, define a custom
-preprocessing-params row with the kwarg you need rather than
-mutating the default.
+  dj.U("sort_group_id", "electrode_group_name", "probe_shank") & (
+      (SortGroup.SortGroupElectrode & {"nwb_file_name": nwb_file}) * Electrode
+  )
+  ```
 
-**Clusterless sorting requires one sort group per shank.** Sort groups
-spanning multiple shanks produce duplicate `(x, y)` contact positions,
-which SpikeInterface / probeinterface reject at `SpikeSortingRecording.populate`
-with a `ValueError` on non-unique contact positions — the exact wording is
-probeinterface-version-specific (e.g. `Contact positions must be unique within
-a probe. Found N duplicate(s)…`, `probeinterface/probe.py`).
+- Regrouping deletes the session's sort groups and everything computed from
+  them. Follow the inspect-and-confirm steps in
+  [destructive_operations.md](destructive_operations.md) before calling
+  `set_group_by_shank` on a session that already has groups.
 
-```python
-SortGroup().set_group_by_shank(nwb_file_name=nwb_file)
-# ^ The only v1 grouper (`spikesorting/v1/recording.py:51`). v0's
-#   `set_group_by_electrode_group` (`spikesorting/v0/spikesorting_recording.py:94`)
-#   does NOT exist on v1's SortGroup — do not port that v0 pattern
-#   into clusterless / waveform-based v1 workflows.
-```
+**SpikeSortingPreprocessingParameters** (Lookup; key `preproc_param_name`)
+ships `"default"`: `frequency_min` 300, `frequency_max` 6000, `margin_ms`,
+`seed`, `min_segment_length`.
 
-Inspect `(SortGroup.SortGroupElectrode & key)` — if rows from more than
-one shank appear per `sort_group_id`, regroup before inserting
-selection rows.
+**SpikeSortingRecording** (Computed) applies the bandpass filter and
+referencing only. **Whitening happens later**, and is set in two places:
 
-**Whitening happens during sorting / waveform extraction, NOT
-during the recording stage.** The recording stage applies bandpass
-filtering and referencing only — see `spyglass/spikesorting/v1/recording.py`
-(the `bandpass_filter` block in the populate handler). The
-whitening kwarg lives on the parameter tables instead:
+- `SpikeSorterParameters`: `whiten` in `sorter_params`, default `True` for the
+  MountainSort presets. `SpikeSorting` whitens the recording itself, then turns
+  off the sorter's own whitening. `clusterless_thresholder` ignores the setting.
+- `WaveformParameters`: `whiten` in the waveform params. Presets
+  `default_not_whitened` and `default_whitened`. Choose deliberately, because it
+  changes the scale of the waveforms and metrics.
 
-- **`SpikeSorterParameters`** — kwarg name is `whiten`, default
-  `True`. See `spyglass/spikesorting/v1/sorting.py` (the
-  `mountain_default` dict). Controls whether the sorter sees whitened
-  data; if your sorter applies its own whitening downstream, the
-  populate handler can pop it from `sorter_params` before the call.
-- **`WaveformParameters`** — same kwarg `whiten`. The default
-  presets are `default_not_whitened` (`whiten: False`) and
-  `default_whitened` (`whiten: True`); see
-  `spyglass/spikesorting/v1/metric_curation.py` (the contents block
-  near the top of the class). MetricCuration waveforms can be either;
-  pick the preset deliberately if you care about scientific
-  interpretation of the saved waveforms.
-
-**SpikeSortingPreprocessingParameters** (Lookup)
-
-- Key: `preproc_param_name`
-- Default: `"default"` with `frequency_min`, `frequency_max`, `margin_ms`
-
-**SpikeSortingRecording** (Computed)
-
-- Applies bandpass filter and referencing to raw data
-- Methods: `get_recording(key)` — Returns SpikeInterface BaseRecording
-
-### Running Recording Preprocessing
-
-The v1 spike sorting pipeline uses `insert_selection()` class methods instead of raw `insert1()`:
-
-```python
-# Set up SortGroup (groups electrodes by probe shank)
-SortGroup().set_group_by_shank(nwb_file_name=nwb_file)
-
-# Selection — insert_selection() generates a recording_id UUID on
-# fresh insert. Note that on rerun, when a matching row already
-# exists, it returns a list of dicts instead of a single dict
-# (`spikesorting/v1/recording.py:176-182`); normalize before
-# splatting downstream.
-def _one(result):
-    if not isinstance(result, list):
-        return result
-    if len(result) != 1:
-        raise ValueError(f"Expected one matching selection row, got {len(result)}")
-    return result[0]
-
-recording_key = _one(SpikeSortingRecordingSelection.insert_selection({
-    "nwb_file_name": nwb_file, "sort_group_id": 0,
-    "interval_list_name": interval_name, "preproc_param_name": "default",
-    "team_name": "my_team",
-}))
-
-# Populate
-SpikeSortingRecording.populate(recording_key)
-```
-
-The same `insert_selection()` + `populate()` pattern applies to `ArtifactDetection`, `SpikeSorting`, `MetricCuration`, and other v1 stages. The dict-vs-list rerun shape only applies to selection helpers that wrap `fetch()` (which returns a list of dicts). `MetricCurationSelection.insert_selection` is the exception — on a duplicate row it returns `fetch1()` directly (`spikesorting/v1/metric_curation.py:221`), so the value is already a single dict and you don't index into `[0]`.
+**Error `Can't read data (wrong B-tree signature)`** (an `OSError` from
+h5py/HDF5) is typical of parallel reads of one NWB file. Retry with one process,
+then update `h5py`, `pynwb` and `hdmf` together.
 
 ## Step 2: Artifact Detection (Optional)
 
-```python
-from spyglass.spikesorting.v1 import (
-    ArtifactDetection,
-    ArtifactDetectionParameters,
-    ArtifactDetectionSelection,
-)
-```
+**ArtifactDetectionParameters** (Lookup; key `artifact_param_name`) ships
+`"default"` and `"none"`. To see the fields inside the `artifact_params` blob,
+fetch a row: `(ArtifactDetectionParameters & key).fetch1("artifact_params")`.
+`.describe()` shows only the outer column.
 
-**ArtifactDetectionParameters** (Lookup)
-
-- Key: `artifact_param_name`
-- Defaults: `"default"`, `"none"`
-- `artifact_params` is a `blob` column (`spikesorting/v1/artifact.py:55`), so `ArtifactDetectionParameters.describe()` only shows the outer column — it cannot reveal blob-internal keys. Discover blob-internal fields via `ArtifactDetectionParameters().insert_default()` (then read a stock row), `(ArtifactDetectionParameters & key).fetch1("artifact_params")` on an existing row, or source: read the `contents` list and `_get_artifact_times` for the keys actually consumed.
+The step is optional in the schema, but recommended even when you want no
+artifact removal: `"none"` still creates the artifact interval that the default
+merge lookup matches on. If you skip it, use the original `interval_name` in
+`SpikeSortingSelection` and pass `restrict_by_artifact=False` when looking up
+merge IDs.
 
 ## Step 3: Spike Sorting
 
-```python
-from spyglass.spikesorting.v1 import (
-    SpikeSorterParameters,
-    SpikeSortingSelection,
-    SpikeSorting,
-)
-```
+**SpikeSorterParameters** (Lookup; key `sorter`, `sorter_param_name`). Pairs that
+ship by default include:
 
-**SpikeSorterParameters** (Lookup)
+- `mountainsort4` / `franklab_tetrode_hippocampus_30KHz`
+- `mountainsort4` / `franklab_probe_ctx_30KHz`. The two differ only in `freq_min`:
+  600 Hz for tetrodes, 300 Hz for probes
+- `clusterless_thresholder` / `default_clusterless`
 
-- Key: `sorter`, `sorter_param_name`
-- Defaults include:
-  - `mountainsort4` / `franklab_tetrode_hippocampus_30KHz`
-  - `mountainsort4` / `franklab_probe_ctx_30KHz`
-  - `clusterless_thresholder` / `default_clusterless`
+Parameters belong to one sorter and cannot be reused for another. List what is
+available with `SpikeSorterParameters.fetch("KEY", as_dict=True)`.
 
-**SpikeSorting** (Computed)
+**SpikeSorting** (Computed) runs the sorter. `get_sorting(key)` returns the
+SpikeInterface sorting.
 
-- Runs SpikeInterface sorter
-- Methods: `get_sorting(key)` — Returns SpikeInterface BaseSorting
+A different interval, preprocessing setting or sorter setting means a new
+selection row with a new `recording_id` or `sorting_id`, and new rows for every
+later stage. Old curations do not carry over, because the labels refer to unit
+numbers of the old sort. Do not `update1` a selection row.
 
 ## Step 4: Curation
 
-```python
-from spyglass.spikesorting.v1 import CurationV1
-```
+**CurationV1** (Manual; key `sorting_id`, `curation_id`). Each row is one version
+of the curation and points to its parent through `parent_curation_id` (-1 for the
+first).
 
-**CurationV1** (Manual)
+`insert_curation(sorting_id, parent_curation_id=-1, labels=None,
+merge_groups=None, apply_merge=False, metrics=None, description="")`
 
-- Key: `sorting_id`, `curation_id`
-- Conventional labels used by Spyglass curation/display/filtering: `"reject"`, `"noise"`, `"artifact"`, `"mua"`, `"accept"`. The constant lives in source as `valid_labels`, but `insert_curation` does not enforce membership; downstream filters and viewers expect this set, so other strings will store but won't be recognized by the standard tooling.
-- Methods:
-  - `insert_curation(sorting_id, parent_curation_id, labels, merge_groups, apply_merge, metrics, description)`
-  - `get_recording(key)` — SpikeInterface BaseRecording
-  - `get_sorting(key, as_dataframe=False)` — `as_dataframe=False` (default) builds a `si.NumpySorting` from spike times and does NOT carry curation-label properties (`spikesorting/v1/curation.py:182-223`); the labels live on the analysis NWB units table. Pass `as_dataframe=True` to get a pandas dataframe whose rows include the `curation_label` column.
-  - `get_merged_sorting(key)` — Sorting with merge groups applied
-  - `get_sort_group_info(key)` — joins `SortGroup.SortGroupElectrode * Electrode * BrainRegion` and samples one electrode per sort group via `fetch(limit=1)` (`curation.py:283-302`). Usually appropriate for standard tetrode groups (one shank, region typically uniform across the four channels — but not enforced; verify explicitly if regions may vary). On polymer probes / multi-region sort groups it under-reports: a single sort group can span CA1+CA3 within one shank, and the helper returns only the first electrode's region. For polymer / multi-region datasets — or any sort group where you can't pre-confirm region uniformity — walk the FK chain explicitly: `(CurationV1 & key) * SpikeSortingSelection * SpikeSortingRecordingSelection.proj("recording_id", "sort_group_id") * SortGroup.SortGroupElectrode * Electrode * BrainRegion` and inspect `region_name.unique()` per `sort_group_id`.
+- `labels`: `{unit_id: ["noise", "reject"], ...}`. The names Spyglass tools
+  recognize are `reject`, `noise`, `artifact`, `mua` and `accept` (`valid_labels`
+  in `spikesorting/v1/curation.py`). Other strings are stored without an error
+  but filters and viewers ignore them.
+- `merge_groups`: `[[unit_a, unit_b], ...]`. They are recorded as suggestions
+  unless `apply_merge=True`.
+- `metrics`: `{metric_name: {unit_id: value}}`, stored as unit columns.
+- Every call adds a row with the next `curation_id`, including a repeat of the
+  initial curation. Check for the row first when a script may be rerun.
 
-**Gotcha — `FigURLCurationSelection.generate_curation_uri` requires
-the parent CurationV1 NWB to have a `curation_label` column.**
+| Method | Returns |
+| --- | --- |
+| `get_sorting(key)` | SpikeInterface sorting, **without** labels |
+| `get_sorting(key, as_dataframe=True)` | unit table, with `curation_label` if labels were stored |
+| `get_merged_sorting(key)` | sorting with merge groups applied |
+| `get_recording(key)`, `get_sort_group_info(key)` | as for the merge table |
 
-`CurationV1.insert_curation(..., labels=None)` writes no
-`curation_label` column to the analysis NWB. Downstream,
-`FigURLCurationSelection.generate_curation_uri` reads that column
-and — when it's absent — raises `ValueError: Sorting object must have
-a 'curation_label' column ...` (`spikesorting/v1/figurl_curation.py:87-93`).
-
-The required condition is the **labels column**, not metrics.
-`figurl_curation.py:87-93` checks for `curation_label` only; it does
-not check whether metrics were stored. Pass explicit labels to
-`insert_curation` (an empty labels dict per unit is enough to
-materialize the column), OR generate figurl from a curation that
-already has labels (e.g. one inserted from `MetricCuration` with a
-labeling step). Metrics may improve the FigURL display but are not
-the gate.
+**FigURL needs at least one label.** `FigURLCurationSelection.generate_curation_uri`
+raises `ValueError: Sorting object must have a 'curation_label' column` when the
+curation has none. The column is written only when at least one unit has a
+non-empty label, so `labels={}` or empty lists do not create it. Generate the URI
+from a labeled curation, such as the one in Step 5, or label at least one unit
+that you have reviewed (for example `["accept"]`). Metrics are not required. For
+the viewer itself, see [figurl.md](figurl.md).
 
 ## Step 5: Quality Metrics (Optional)
 
+`MetricCuration` computes metrics on an existing curation and proposes labels. It
+does not change that curation. To use the result, insert a child curation and
+publish it.
+
 ```python
-from spyglass.spikesorting.v1 import (
-    WaveformParameters,
-    MetricParameters,
-    MetricCurationParameters,
-    MetricCurationSelection,
-    MetricCuration,
-)
+from spyglass.spikesorting.v1 import MetricCurationSelection, MetricCuration
+
+metric_key = select_one(MetricCurationSelection, {
+    "sorting_id": sort_key["sorting_id"],
+    "curation_id": 0,
+    "waveform_param_name": "default_not_whitened",
+    "metric_param_name": "franklab_default",
+    "metric_curation_param_name": "default",
+})
+MetricCuration.populate(metric_key)
+assert len(MetricCuration & metric_key) == 1, "metrics did not complete"
+
+child = {"sorting_id": sort_key["sorting_id"], "parent_curation_id": 0,
+         "description": "metric labels"}
+if not (CurationV1 & child):
+    CurationV1.insert_curation(
+        **child,
+        labels=MetricCuration.get_labels(metric_key),
+        merge_groups=MetricCuration.get_merge_groups(metric_key),
+        metrics=MetricCuration.get_metrics(metric_key),
+    )
+labeled_key = (CurationV1 & child).fetch1("KEY")
+SpikeSortingOutput.insert([labeled_key], part_name="CurationV1")
 ```
 
-**MetricParameters** (Lookup)
+- **Publish the curation you want used downstream.** The initial curation has no
+  labels, so `UnitSelectionParams` filters such as `exclude_noise` remove nothing
+  from it.
+- `CurationV1.insert_metric_curation(metric_key)` is a shortcut that copies the
+  labels and merge groups but not the metric values. It also adds a row per call.
+- All parameter tables here are Lookups with shipped rows. `"default"` in
+  `MetricCurationParameters` labels units with `nn_noise_overlap` above 0.1 as
+  `["noise", "reject"]`; `"none"` adds no labels.
+- Metrics available to `MetricParameters`: `snr`, `isi_violation`,
+  `nn_isolation`, `nn_noise_overlap`, `peak_offset`, `peak_channel`,
+  `num_spikes` (`MetricParameters().show_available_metrics()`).
 
-- Available metrics: `snr`, `isi_violation`, `nn_isolation`, `nn_noise_overlap`, `peak_offset`, `peak_channel`, `num_spikes`
-- Method: `show_available_metrics()`
-
-**MetricCuration** (Computed)
-
-- Extracts waveforms, computes quality metrics, generates labels/merge groups
-- Methods: `get_waveforms(key)`, internal metric computation
-
-**Gotcha — "sorting has spikes exceeding the recording duration"**
-
-`MetricCuration.populate` can raise `ValueError: The sorting object
-has spikes exceeding the recording duration. You have to remove those
-spikes with spikeinterface.curation.remove_excess_spikes()` when the
-sorter placed a spike at or past the last recording timestamp.
-Typically ~30% of units can be affected on a bad sort.
-
-**Current Spyglass handles this automatically.** `CurationV1.get_sorting`
-calls `spike_times_to_valid_samples` internally to trim excess spikes
-at fetch time (see `src/spyglass/spikesorting/v1/curation.py:182-230`),
-so `MetricCuration.populate` succeeds without any user action. If you
-hit the error on current Spyglass, file a bug — the automatic
-trimming should have caught it. On older installs that predate the
-fix, there was no user-side workaround in the published API — upgrade
-Spyglass (`git pull && pip install -e .`).
+**Error `The sorting object has spikes exceeding the recording duration`.**
+`CurationV1.get_sorting` trims these spikes. If `MetricCuration.populate` still
+raises it, look for `spike_times_to_valid_samples` in the installed
+`spikesorting/v1/curation.py`. If it is missing, the install needs updating.
 
 ## Step 6: Burst-Pair Curation (Optional)
 
-Identifies likely over-split unit pairs from the same neuron using waveform similarity, ISI violations, and cross-correlogram asymmetry. Downstream of `MetricCuration`; produces suggestions, not edits — you still decide whether to merge in a subsequent `CurationV1` entry. See `12_Burst_Merge_Curation.ipynb`.
+`BurstPair` scores unit pairs that may be one neuron split in two, using waveform
+similarity, ISI violations and cross-correlogram asymmetry. It only suggests; you
+decide which pairs to merge. Tutorial: `12_Burst_Merge_Curation.ipynb`.
 
 ```python
-from spyglass.spikesorting.v1.burst_curation import (
-    BurstPairParams,
-    BurstPairSelection,
-    BurstPair,
-)
+from spyglass.spikesorting.v1.burst_curation import BurstPairSelection, BurstPair
+
+burst_key = {**metric_key, "burst_params_name": "default"}
+BurstPairSelection().insert_by_curation_id(**burst_key)
+BurstPair.populate(burst_key)     # both fields, or every params row runs
+pairs = (BurstPair.BurstPairUnit & burst_key).fetch(format="frame")
+# unit1, unit2, wf_similarity, isi_violation, xcorrel_asymm
 ```
 
-**BurstPairParams** (Lookup) — ships a `"default"` preset (`burst_curation.py:53`): `sorter="mountainsort4"`, `correl_window_ms=100`, `correl_bin_ms=5`, `correl_method="numba"`. For other sorters, insert a new params row with the matching `sorter` string.
-
-**BurstPairSelection** (Manual) — FK to `MetricCuration` and `BurstPairParams`. Use the bulk-insert helper:
-
-```python
-burst_params_name = "default"
-BurstPairSelection().insert_by_curation_id(
-    metric_curation_id=metric_curation_id,   # uuid of the MetricCuration row
-    burst_params_name=burst_params_name,
-)
-# `BurstPair` inherits `BurstPairSelection`, which combines
-# `MetricCuration` + `BurstPairParams` (`burst_curation.py:71-75`).
-# Restricting populate to `metric_curation_id` alone leaves
-# `burst_params_name` open and re-runs against every BurstPairParams
-# row paired with this curation.
-# Scope to the params name you just inserted:
-BurstPair.populate({
-    "metric_curation_id": metric_curation_id,
-    "burst_params_name": burst_params_name,
-})
-```
-
-**BurstPair** (Computed) — per-pair similarity/ISI/xcorrel scores in `BurstPair.BurstPairUnit`. Exposes plotting helpers (`plot_by_sort_group_ids`, `investigate_pair_xcorrel`, `investigate_pair_peaks`, `plot_peak_over_time`) for manual inspection before deciding to merge via a follow-up `CurationV1.insert_curation(..., merge_groups=...)`.
-
-## Post-pipeline analysis
-
-`SortedSpikesGroup` (aggregating units across sort groups for decoding / MUA / population analysis), `UnitAnnotation`, and the post-curation common patterns (spike-time fetch, firing-rate compute, SpikeInterface accessors) live in [spikesorting_v1_analysis.md](spikesorting_v1_analysis.md). For tutorial flow, see `notebooks/11_Spike_Sorting_Analysis.ipynb`; for schema/API authority trust `src/spyglass/...` over the notebook prose. This file stays focused on the pipeline itself (preprocessing → sorting → curation → metrics → burst-pair).
+The `"default"` `BurstPairParams` row is for `mountainsort4`; insert a row with
+the matching `sorter` for another one. Inspect candidates with
+`BurstPair().plot_by_sort_group_ids`, `investigate_pair_xcorrel`,
+`investigate_pair_peaks` and `plot_peak_over_time`. Then record the merges in a
+new curation: `insert_curation(..., merge_groups=[[1, 5]], apply_merge=True)`.
 
 ## Imported Spike Sorting
 
-```python
-from spyglass.spikesorting.imported import ImportedSpikeSorting
-```
+`ImportedSpikeSorting` (`spyglass.spikesorting.imported`) reads units that
+already exist in the NWB `units` table.
 
-For pre-sorted spikes stored in NWB Units table.
-
-- `insert_from_nwbfile(nwb_file_name)` — Import units from NWB
-- `add_annotation(key, id, label, annotations)` — Add unit annotations
-- Auto-inserts into `SpikeSortingOutput.ImportedSpikeSorting`
+- `ImportedSpikeSorting().insert_from_nwbfile(nwb_file_name)` imports the units
+  and also inserts the `SpikeSortingOutput` entry.
+- `add_annotation(key, id, label, annotations)` stores labels per unit in
+  `ImportedSpikeSorting.Annotations`.
+- `get_spike_times` works through the merge table. `get_recording` and
+  `get_sorting` raise `NotImplementedError`.
 
 ## Recomputing Deleted Recording Files
 
-`SpikeSortingRecording` writes a large preprocessed recording analysis file. Labs may delete that file to save storage, then recreate it later from the raw NWB plus the stored `SpikeSortingRecordingSelection` row.
+`SpikeSortingRecording` writes large preprocessed files. They can be deleted to
+free space, because `SpikeSortingRecording.get_recording` rebuilds a missing file
+from the raw NWB and the stored selection row.
 
-The recompute tables (all in `spyglass.spikesorting.v1.recompute`, source: `spikesorting/v1/recompute.py:1-15, 55-103, 188-230`) support that storage-reclamation workflow:
+The rebuild can fail or differ if the environment has changed, so test it
+**before** deleting. The tables in `spyglass.spikesorting.v1.recompute` do that:
 
-- `RecordingRecomputeVersions` records the NWB namespace / dependency versions associated with the stored recording file.
-- `RecordingRecomputeVersions().this_env` is a cached property that filters to recordings compatible with the current PyNWB / namespace stack.
-- `RecordingRecomputeSelection` records a recompute attempt and the `UserEnvironment` used.
-- `RecordingRecompute` recreates the same preprocessed recording intermediate.
+1. `RecordingRecomputeVersions` (populate it first) records the NWB versions each
+   file was made with.
+   `RecordingRecomputeVersions().this_env` lists files that match the current
+   environment.
+2. `RecordingRecomputeSelection().attempt_all(restriction)` queues attempts.
+3. `RecordingRecompute.populate(...)` rebuilds a copy and compares it with the
+   original. `matched=1` means they agree.
+4. `RecordingRecompute().delete_files(restriction, dry_run=True)` lists the
+   originals it would remove: matched rows only, older than 7 days by default.
+   Show the list and get confirmation before `dry_run=False`.
 
-Use recompute when the `SpikeSortingRecording` analysis file is missing or intentionally deleted and you want to restore the same intermediate. Normal lifecycle: recompute / match first (`RecordingRecompute.make()` compares old vs. new hashes, `recompute.py:794-860`), *then* delete the old file via `RecordingRecompute.delete_files(...)` — which only removes files for `matched=1` entries (`recompute.py:882-938`); a later recompute recreates the same intermediate from the stored selection row. Do **not** use recompute to change preprocessing, sorter, curation, or metric parameters — insert a new selection row and repopulate downstream instead (see [destructive_operations.md § Counterfactual / recovery / parameter-swap cascade template](destructive_operations.md#counterfactual--recovery--parameter-swap-cascade-template)).
-
-## See also
-
-- For "what cascades if I re-run sorting with new params" or "how do I recover after editing a `SpikeSortingSelection` / `WaveformSelection` row" questions, see [destructive_operations.md → Counterfactual / recovery / parameter-swap cascade template](destructive_operations.md#counterfactual--recovery--parameter-swap-cascade-template).
+Recompute restores the same file. To change preprocessing, insert a new selection
+row and run the later stages again.

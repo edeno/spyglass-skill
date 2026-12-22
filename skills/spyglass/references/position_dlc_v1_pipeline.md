@@ -1,50 +1,49 @@
 # Position Pipeline — DeepLabCut (DLC v1)
 
-Multi-stage video-based pose estimation. The DLC pipeline lives
-under `spyglass.position.v1`; the populate handler for `DLCPosV1.make`
-auto-inserts the resulting row into `PositionOutput` via
-`PositionOutput._merge_insert(...)` (`position/v1/position_dlc_selection.py:85`).
-
-For the umbrella merge layer (`PositionOutput`, the per-source
-method matrix, and the imported-pose path), see
-[position_pipeline.md](position_pipeline.md). For Trodes LED
-tracking, see [position_trodes_v1_pipeline.md](position_trodes_v1_pipeline.md).
+Position and body part poses from video with a trained DeepLabCut model. For the
+merge table and the other sources, see
+[position_pipeline.md](position_pipeline.md). For LED tracking, see
+[position_trodes_v1_pipeline.md](position_trodes_v1_pipeline.md). Tutorials:
+`21_DLC.ipynb`, and `22_DLC_Loop.ipynb` for several epochs.
 
 ## Contents
 
 - [Pipeline Flow](#pipeline-flow)
-- [Key DLC Tables](#key-dlc-tables)
-- [Key DLC Invariants](#key-dlc-invariants)
+- [Canonical Example](#canonical-example)
+- [DLC Parameter Tables](#dlc-parameter-tables)
+- [DLC Data Access](#dlc-data-access)
 - [Gotcha — pose estimation hangs on existing video](#gotcha--pose-estimation-hangs-on-existing-video)
 - [Gotcha — empty PositionIntervalMap](#gotcha--empty-positionintervalmap-on-old-ingestions-or-dlc-only-sessions)
 - [Gotcha — DLC env vars must be set in the kernel](#gotcha--dlc-env-vars-must-be-set-in-the-kernel)
-- [Gotcha — `test_mode` string vs bool](#dlc-test_mode-string-vs-bool-gotcha)
-- [DLC Parameter Tables](#dlc-parameter-tables)
-- [DLC Data Access](#dlc-data-access)
+- [DLC: `test_mode` string vs bool gotcha](#dlc-test_mode-string-vs-bool-gotcha)
 
 ## Pipeline Flow
 
 ```text
-DLCProject → DLCModelSource → DLCModelSelection → DLCModel
-                                                       ↓
-DLCPoseEstimationSelection → DLCPoseEstimation → DLCPoseEstimation.BodyPart
-                                                       ↓
-DLCSmoothInterpParams → DLCSmoothInterpSelection → DLCSmoothInterp (per bodypart)
-                                                       ↓
-DLCSmoothInterpCohortSelection → DLCSmoothInterpCohort (combines bodyparts)
-        ↓                                    ↓
-DLCCentroidParams → DLCCentroidSelection → DLCCentroid
-DLCOrientationParams → DLCOrientationSelection → DLCOrientation
-        ↓                                    ↓
-                    DLCPosSelection → DLCPosV1 → PositionOutput.DLCPosV1
+DLCProject → DLCModelSource → DLCModelSelection → DLCModel      (model exists)
+VideoFile ─┐                                         │
+           └→ DLCPoseEstimationSelection → DLCPoseEstimation (+ BodyPart part)
+                                                     ↓
+     DLCSmoothInterpSelection → DLCSmoothInterp      one row per body part
+                                                     ↓
+     DLCSmoothInterpCohortSelection → DLCSmoothInterpCohort   collects body parts
+                        ↓                            ↓
+     DLCCentroidSelection → DLCCentroid    DLCOrientationSelection → DLCOrientation
+                        └─────────────┬──────────────┘
+                         DLCPosSelection → DLCPosV1 → PositionOutput.DLCPosV1
 ```
 
-## Key DLC Tables
+## Canonical Example
+
+From a trained model to a `PositionOutput` entry. Every stage adds its own field
+to the pose estimation key, so build each key from `pose_key` rather than from
+the previous stage's key.
 
 ```python
+from spyglass.common import VideoFile
+from spyglass.position import PositionOutput
 from spyglass.position.v1 import (
-    BodyPart, DLCProject,
-    DLCModel, DLCModelParams, DLCModelSelection, DLCModelSource,
+    DLCModel,
     DLCPoseEstimation, DLCPoseEstimationSelection,
     DLCSmoothInterp, DLCSmoothInterpParams, DLCSmoothInterpSelection,
     DLCSmoothInterpCohort, DLCSmoothInterpCohortSelection,
@@ -52,129 +51,239 @@ from spyglass.position.v1 import (
     DLCOrientation, DLCOrientationParams, DLCOrientationSelection,
     DLCPosSelection, DLCPosV1,
 )
-```
 
-(The downstream `*Selection` classes shown above are exported from
-`spyglass.position.v1`'s `__init__.py` — `DLCModelSelection`,
-`DLCPoseEstimationSelection`, `DLCSmoothInterpSelection`,
-`DLCSmoothInterpCohortSelection`, `DLCCentroidSelection`,
-`DLCOrientationSelection`, and `DLCPosSelection`, plus training /
-video selections — and are required by their respective `populate`
-calls. Verify the full export list against
-`spyglass/position/v1/__init__.py:20, :43, :50` on your install.)
+def check_one(table, key):
+    if len(table & key) != 1:
+        raise RuntimeError(f"{table.__name__}: {len(table & key)} rows for {key}")
 
-## Key DLC Invariants
+# 1. Params. get_default() inserts the row if it is missing. The centroid and
+#    orientation defaults expect body parts "greenLED" and "redLED_C"; for
+#    other names insert your own rows first (see DLC Parameter Tables).
+DLCSmoothInterpParams.get_default()
+DLCCentroidParams.get_default()
+DLCOrientationParams.get_default()
 
-For the full 7-step DLC inference workflow (`insert_estimation_task` → `DLCPoseEstimation` → `DLCSmoothInterp` per-bodypart → `DLCSmoothInterpCohort` → `DLCCentroid` + `DLCOrientation` → `DLCPosV1` → `PositionOutput`), see `21_DLC.ipynb`. Two things the notebook does not flag that will bite you:
-
-- Each selection stage shares the `DLCPoseEstimation` foreign key but adds its own parameter name; build the key by extending `pose_estimation_key` one field at a time, not by reusing the previous stage's full key.
-- **`DLCPosSelection` is the exception to that pattern.** It projects `dlc_si_cohort_selection_name` into two separate aliases (`dlc_si_cohort_centroid` and `dlc_si_cohort_orientation`), so those must be set explicitly — spreading `cohort_key` leaves the wrong field names and `populate()` silently produces no rows.
-
-## Gotcha — pose estimation hangs on existing video
-
-`DLCPoseEstimationSelection.insert_estimation_task(...)` can appear to hang (no error, no progress) when an `.mp4` with the same name already sits in the DLC target video directory — observed lab failure mode, not a documented Spyglass contract. The path is whatever the install sets for `dlc_video_dir` (check `spyglass.settings` or `dj.config['custom']['dlc_dirs']`; this is a site/lab-specific path, not a Spyglass-shipped default). Manually delete the stale `.mp4` before re-running. If the call appears to hang, this is the first thing to check.
-
-## Gotcha — empty PositionIntervalMap on old ingestions or DLC-only sessions
-
-If DLC populate crashes with `IndexError: index 0 is out of bounds for axis 0 with size 0` from `convert_epoch_interval_name_to_position_interval_name`, the session has no resolvable `PositionIntervalMap` row. Note that `DLCPoseEstimation`'s `make()` already calls `convert_epoch_interval_name_to_position_interval_name` internally with `populate_missing=True` (`position/v1/position_dlc_pose_estimation.py:255-263`), so re-running the converter manually rarely helps — the converter ran, didn't resolve, and `DLCPoseEstimation` continued by falling back to video timestamps. `DLCPoseEstimation` itself only reaches the `RawPosition` lookup at `position/v1/position_dlc_pose_estimation.py:264` when `interval_list_name` is truthy; otherwise it sets `spatial_series = None`. So if the IndexError appears, inspect *which stage* actually threw it — the converter returning `[]` is a clue that no Trodes-derived position interval exists, not proof that every downstream DLC stage requires one. The diagnostic is upstream:
-
-```python
-from spyglass.common import convert_epoch_interval_name_to_position_interval_name
-
-# Check what the converter actually returned for this epoch — an
-# EMPTY list ([]) means it inserted a null map row and there's no
-# position interval to resolve (`common/common_behav.py:886, 955,
-# 991`). Test `if not result:`, not `if result is None:`.
-result = convert_epoch_interval_name_to_position_interval_name(
-    {"nwb_file_name": nwb_file, "epoch": epoch_id},
-    populate_missing=True,
+# 2. Pose estimation: one video + one model
+pose_key = {
+    "nwb_file_name": nwb_file,
+    "epoch": epoch,
+    "video_file_num": video_file_num,
+    "project_name": project_name,
+    "dlc_model_name": dlc_model_name,
+    "dlc_model_params_name": "default",
+}
+check_one(VideoFile, {k: pose_key[k]
+                      for k in ("nwb_file_name", "epoch", "video_file_num")})
+check_one(DLCModel, {k: pose_key[k]
+                     for k in ("project_name", "dlc_model_name",
+                               "dlc_model_params_name")})
+# "trigger" runs DLC (GPU); "load" reads existing results. Ignore the return
+# value: it adds task_mode, which the later tables do not accept.
+DLCPoseEstimationSelection().insert_estimation_task(
+    pose_key, task_mode="trigger", params={"videotype": "mp4"}
 )
-if not result:
-    print(f"No position-interval map for epoch={epoch_id}; "
-          "session is DLC-only or RawPosition not populated.")
+DLCPoseEstimation.populate(pose_key)
+check_one(DLCPoseEstimation, pose_key)
+
+# 3. Smooth each body part
+bodyparts = ["greenLED", "redLED_C"]
+for bodypart in bodyparts:
+    si_key = {**pose_key, "bodypart": bodypart, "dlc_si_params_name": "default"}
+    DLCSmoothInterpSelection.insert1(si_key, skip_duplicates=True)
+    DLCSmoothInterp.populate(si_key)
+    check_one(DLCSmoothInterp, si_key)
+
+# 4. Collect them in a cohort
+cohort_key = {**pose_key, "dlc_si_cohort_selection_name": "led_pair"}
+DLCSmoothInterpCohortSelection.insert1(
+    {**cohort_key,
+     "bodyparts_params_dict": {bodypart: "default" for bodypart in bodyparts}},
+    skip_duplicates=True,
+)
+DLCSmoothInterpCohort.populate(cohort_key)
+check_one(DLCSmoothInterpCohort, cohort_key)
+
+# 5. Centroid and orientation, both from the cohort
+centroid_key = {**cohort_key, "dlc_centroid_params_name": "default"}
+DLCCentroidSelection.insert1(centroid_key, skip_duplicates=True)
+DLCCentroid.populate(centroid_key)
+check_one(DLCCentroid, centroid_key)
+
+orient_key = {**cohort_key, "dlc_orientation_params_name": "default"}
+DLCOrientationSelection.insert1(orient_key, skip_duplicates=True)
+DLCOrientation.populate(orient_key)
+check_one(DLCOrientation, orient_key)
+
+# 6. Combine. Here the cohort name has two renamed fields.
+dlc_key = {
+    **pose_key,
+    "dlc_si_cohort_centroid": cohort_key["dlc_si_cohort_selection_name"],
+    "dlc_centroid_params_name": "default",
+    "dlc_si_cohort_orientation": cohort_key["dlc_si_cohort_selection_name"],
+    "dlc_orientation_params_name": "default",
+}
+DLCPosSelection.insert1(dlc_key, skip_duplicates=True)
+DLCPosV1.populate(dlc_key)            # also adds the PositionOutput entry
+check_one(DLCPosV1, dlc_key)
+
+# 7. Load
+merge_key = {
+    "merge_id": (PositionOutput.DLCPosV1 & dlc_key).fetch1("merge_id")
+}
+position_df = (PositionOutput & merge_key).fetch1_dataframe()
 ```
 
-**DLC-only sessions** (no Trodes-derived position). The converter only accepts interval names that pass `PositionSource._is_valid_name()` (matches `pos N valid times`, `common/common_behav.py:178-180`); when none are present it inserts a *null* map row and the converter helper returns `[]` rather than `None` (`common/common_behav.py:1030-1048`) — diagnostic checks should test for an empty list, not `None`. Two paths exist:
-
-- **Raw position is available for the session.** Populate `PositionSource` / `RawPosition` first so the `pos N valid times` intervals exist, then the mapper can resolve them.
-- **Genuinely DLC-only.** `DLCPoseEstimation.make()` already falls back to the source video's timestamps when the mapper returns no position-interval name (`position/v1/position_dlc_pose_estimation.py:264`) — you don't need to invent a `RawPosition` row to make pose estimation run. `DLCCentroid` and `DLCOrientation` use `RawPosition` only if available and otherwise fall back to empty metadata (`position/v1/position_dlc_centroid.py:311`, `position/v1/position_dlc_orient.py:188`), so they don't strictly require a Trodes position interval either. If a downstream stage fails on a DLC-only session, verify whether the failure is actually missing bodypart / cohort data, parameter mismatch, or metadata lookup — not just absent Trodes position — before assuming you have to inject a fake `RawPosition` row.
-
-## Gotcha — DLC env vars must be set in the kernel
-
-IDEs / SSH sessions frequently don't source the login profile, so `os.environ['DLC_OUTPUT_DIR']` returns `None` in the Python kernel and paths like `None/<video>.mp4` or `Path(None)` cause `TypeError` / `ffprobe` errors deep in the populate.
-
-**Check.** The canonical names current Spyglass reads are `DLC_PROJECT_DIR`, `DLC_VIDEO_DIR`, `DLC_OUTPUT_DIR` — `settings.py` derives them as `f"{dir_type.upper()}_{dir.upper()}_DIR"` via `dir_to_var()` (see `settings.py:516-518`). `DLC_PROJECT_PATH` is only a legacy / base-dir fallback (`settings.py:321-330`); newer code paths expect `_DIR`.
-
-```python
-import os
-need = ['DLC_PROJECT_DIR', 'DLC_VIDEO_DIR', 'DLC_OUTPUT_DIR',
-        'HDF5_USE_FILE_LOCKING']
-missing = [k for k in need if not os.environ.get(k)]
-if missing:
-    raise RuntimeError(f'DLC env vars not set: {missing}')
-```
-
-**Fix.** Prefer routing DLC paths through `dj.config['custom']['dlc_dirs']` (see `setup_config.md` "Per-Directory Overrides") and `dj.config.save_global()` — `dj.config` is honored from any kernel, unlike `~/.bashrc`. `HDF5_USE_FILE_LOCKING='FALSE'` is required on shared filesystems.
-
-## DLC: `test_mode` string vs bool gotcha
-
-Symptom: `DLCModelTraining.populate(...)` finishes in minutes with no useful model; log says `max_iters=2`.
-
-Root cause: `spyglass.settings.test_mode` was saved as the string `'false'` (not the boolean `False`) in the user's `dj.config`. Python evaluates `bool('false')` as `True`, so Spyglass's test-mode code path — which shortens DLC training to 2 iterations — runs in production.
-
-**Check.**
-
-```python
-from spyglass.settings import test_mode
-print(test_mode, type(test_mode))   # must be <class 'bool'>
-```
-
-If the type is `str`, remove the entry from your DataJoint config file (or overwrite with an actual Python `False`) and restart the kernel.
-
-**Current Spyglass handles this.** `SpyglassConfig` applies `str_to_bool` on load (`src/spyglass/settings.py:171`), so the type check will always show `bool` on a current install. If you see `type(test_mode) == str` on current Spyglass, something is overwriting `test_mode` after load — investigate the import path.
-
-Sanity check if the training keeps stopping early even with a proper bool: look at the DLC project `config.yaml`'s `num_iterations` — DLC itself may have a per-project cap independent of Spyglass.
+- **`KeyError: 'dlc_si_cohort_selection_name' is not in the table heading`** at
+  step 6 means the cohort key was spread into `DLCPosSelection`. Use the two
+  renamed fields.
+- **`Mismatch: DLCSmoothInterp ...`** at step 4 means a body part in
+  `bodyparts_params_dict` has no `DLCSmoothInterp` row with that params name.
+- Do not reuse a cohort name for a different set of body parts.
+  `skip_duplicates=True` would keep the old set without an error.
 
 ## DLC Parameter Tables
 
-| Table | Key |
-| ------- | ----- |
-| `DLCModelParams` | `dlc_model_params_name` |
-| `DLCSmoothInterpParams` | `dlc_si_params_name` |
-| `DLCCentroidParams` | `dlc_centroid_params_name` |
-| `DLCOrientationParams` | `dlc_orientation_params_name` |
+| Table | Key | Default assumes |
+| --- | --- | --- |
+| `DLCModelParams` | `dlc_model_params_name` | |
+| `DLCSmoothInterpParams` | `dlc_si_params_name` | `likelihood_thresh` 0.95, 0.05 s moving average |
+| `DLCCentroidParams` | `dlc_centroid_params_name` | `two_pt_centroid` of `greenLED` and `redLED_C` |
+| `DLCOrientationParams` | `dlc_orientation_params_name` | `red_green_orientation`, same two LEDs |
 
-These tables store their tunables in a `params: longblob` column, so `TableName.describe()` only shows the outer `params` column — not the keys *inside* the blob. To inspect the actual blob-internal keys, fetch a populated row (`fetch1('params')`) or read the table's `insert_default()` source for the shipped defaults (e.g. `DLCSmoothInterpParams` defines `params: longblob` at `position/v1/position_dlc_position.py:55` and the default keys live in `insert_default` at `:67`). For top-level table fields, `describe()` is fine; for blob-internal parameter keys, treat it as insufficient.
+The settings are inside a `params` blob, so `.describe()` does not show them.
+Print `Table.get_default()["params"]` to see the keys, change a copy, and insert it
+under a new name. `insert1` on the smoothing and centroid tables rejects invalid
+values at that point.
 
-**Validating a proposed params dict before insert.** `spyglass.position.v1.dlc_utils` exposes `validate_option`, `validate_list`, and `validate_smooth_params` — the same validators the DLC pipeline uses internally. Call them before inserting a custom Params row to catch bad values at author time instead of `populate()` time. These are also the idiomatic validators to reuse when authoring a new params table for a custom pipeline downstream of DLC.
-
-Defaults check:
+For your own body parts, the names must match the model
+(`(DLCModel.BodyPart & pose_key).fetch("bodypart")`), and the cohort must contain
+every body part that the centroid and orientation rows use:
 
 ```python
-DLCSmoothInterpParams.fetch('dlc_si_params_name')
+params = DLCCentroidParams.get_default()["params"]
+params["points"] = {"point1": "nose", "point2": "tailBase"}
+params["max_LED_separation"] = max_separation_cm      # default 12 suits LEDs
+DLCCentroidParams().insert1(
+    {"dlc_centroid_params_name": "nose_tail", "params": params},
+    skip_duplicates=True,
+)
 ```
+
+`DLCSmoothInterpParams.get_nan_params()` provides `"just_nan"`, which removes
+low-likelihood samples but leaves smoothing to the centroid step.
 
 ## DLC Data Access
 
 ```python
-# Get pose data for all bodyparts
-pose_df = (PositionOutput & merge_key).fetch_pose_dataframe()
+# Raw model output for one body part: video_frame_ind, x, y, likelihood
+(DLCPoseEstimation.BodyPart & {**pose_key, "bodypart": "greenLED"}).fetch1_dataframe()
 
-# Get raw pose estimation for a bodypart (before smoothing)
-(DLCPoseEstimation.BodyPart & key).fetch1_dataframe()
-# Columns: video_frame_ind, x, y, likelihood
+# After smoothing: video_frame_ind, x, y
+(DLCSmoothInterp & si_key).fetch1_dataframe()
 
-# Get smoothed pose for a bodypart
-(DLCSmoothInterp & key).fetch1_dataframe()
-# Columns: video_frame_ind, x, y
+# Through the merge table
+(PositionOutput & merge_key).fetch_pose_dataframe()   # all body parts
+(PositionOutput & merge_key).fetch_video_path()
 ```
 
-## Fetch via PositionOutput
+`fetch1_dataframe()` on the merge entry returns `video_frame_ind`, `position_x`,
+`position_y`, `orientation`, `velocity_x`, `velocity_y`, `speed`.
+
+## Gotcha — pose estimation hangs on existing video
+
+`insert_estimation_task` converts the video to `.mp4` in `dlc_video_dir`
+(`from spyglass.settings import dlc_video_dir`). Check there for an `.mp4` with
+the same name as the session video:
+
+- **The call hangs.** On installs that do not log `already exists, skipping
+  conversion`, ffmpeg can wait for an answer about overwriting the file.
+- **The call succeeds but the results are cut short.** Installs that do log it
+  reuse the file as it is, even if an interrupted conversion left it incomplete.
+
+Compare the file's size and duration with the original. If it is stale, confirm
+with the user, move it aside and run the call again.
+
+## Gotcha — empty PositionIntervalMap on old ingestions or DLC-only sessions
+
+**Symptom:** `IndexError: index 0 is out of bounds for axis 0 with size 0` from
+`convert_epoch_interval_name_to_position_interval_name`.
+
+`PositionIntervalMap` links an epoch interval to its position interval
+(`pos N valid times`). The error means there is no row for the epoch.
+`DLCPoseEstimation` already tries to create one, so calling the converter again
+rarely helps. Find which input is missing instead:
 
 ```python
-# Per-DLC video path (defined at position/v1/position_dlc_selection.py:315):
-video_path = (PositionOutput & merge_key).fetch_video_path()
+from spyglass.common import (
+    IntervalList, PositionIntervalMap, PositionSource, RawPosition, TaskEpoch,
+)
 
-# Per-DLC position dataframe (same columns as Trodes):
-position_df = (PositionOutput & merge_key).fetch1_dataframe()
+session = {"nwb_file_name": nwb_file}
+
+# 1. The epoch must map to exactly one interval name
+epoch_intervals = (TaskEpoch & {**session, "epoch": epoch}).fetch("interval_list_name")
+print("epoch interval:", epoch_intervals)
+
+# 2. That name must exist in IntervalList. Position intervals, if any, too
+names = (IntervalList & session).fetch("interval_list_name")
+print("missing:", set(epoch_intervals) - set(names))
+print("position intervals:", [n for n in names if n.startswith("pos ")])
+
+# 3. The map. An empty position_interval_name means "looked, found none".
+#    Its key is nwb_file_name + interval_list_name, not epoch.
+print(PositionIntervalMap & session)
+print(len(PositionSource & session), len(RawPosition & session))
 ```
+
+| Result | Meaning | Action |
+| --- | --- | --- |
+| Zero or several epoch intervals, or a missing name | the epoch cannot be mapped | fix the ingestion of `TaskEpoch` / `IntervalList` |
+| Position data is in the NWB file but `PositionSource` / `RawPosition` are empty | position was not ingested | ingest it, then populate again |
+| Position intervals exist but the map is empty | their times do not match one epoch (tolerance about 0.5 s) | compare `valid_times` of both intervals |
+| No position data in the file | the session is DLC-only | not an error, see below |
+
+**DLC-only sessions** work without `RawPosition`. The converter returns an empty
+list (test with `if not result`), and `DLCPoseEstimation` uses the video
+timestamps. `DLCCentroid` and `DLCOrientation` use `RawPosition` only for
+metadata. If a later stage fails, look for a missing body part or cohort row. Do
+not insert a made-up `RawPosition` row.
+
+## Gotcha — DLC env vars must be set in the kernel
+
+Paths such as `None/<video>.mp4`, or `TypeError` from `Path(None)`, mean the DLC
+directories are not configured. IDE and SSH kernels often do not read the login
+profile, so `export` lines there are missing.
+
+```python
+from spyglass.settings import dlc_project_dir, dlc_video_dir, dlc_output_dir
+print(dlc_project_dir, dlc_video_dir, dlc_output_dir)
+```
+
+Set them in `dj.config["custom"]["dlc_dirs"]`, which every kernel reads. See
+[setup_config.md](setup_config.md). The environment variables are
+`DLC_PROJECT_DIR`, `DLC_VIDEO_DIR` and `DLC_OUTPUT_DIR`. `DLC_PROJECT_PATH` is
+only a fallback for the base directory. Restart the kernel after a change.
+
+HDF5 file locking must be off on shared file systems. Spyglass sets
+`HDF5_USE_FILE_LOCKING=FALSE` by default when it loads.
+
+## DLC: `test_mode` string vs bool gotcha
+
+**Symptom:** `DLCModelTraining.populate()` finishes in minutes with an unusable
+model, and the log shows a maximum of 2 iterations.
+
+That limit applies when Spyglass runs in test mode:
+
+```python
+from spyglass.settings import test_mode
+print(repr(test_mode))      # must be False (bool)
+```
+
+- `True`: remove `test_mode` from the `custom` section of the DataJoint config.
+- `'false'` (a string, so it counts as true): the install does not convert the
+  setting. Store the boolean `false` in the config, and update Spyglass.
+- `False`: test mode is not the cause. Check `maxiters` in the
+  `DLCModelTraining` params and the iteration limits in the DLC project's
+  `config.yaml`.
+
+Restart the kernel after changing the config.
