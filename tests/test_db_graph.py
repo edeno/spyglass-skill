@@ -169,6 +169,7 @@ def fixture_info_field_order_is_stable(args: argparse.Namespace) -> bool:
         "source_root",
         "subcommands",
         "exit_codes",
+        "error_kinds",
         "payload_envelopes",
         "result_shapes",
         "timings_keys",
@@ -217,6 +218,7 @@ def fixture_info_advertises_required_contract_fields(
     required = {
         "subcommands": dict,
         "exit_codes": dict,
+        "error_kinds": dict,
         "payload_envelopes": dict,
         "result_shapes": list,
         "timings_keys": list,
@@ -3788,38 +3790,30 @@ def fixture_find_instance_no_restrgraph_or_tablechain_in_source(
     return True
 
 
-# DataJoint write methods that have no plausible stdlib analogue at our
-# call sites — flagging an attribute call to any of these means we
-# accidentally introduced a write path. ``insert`` and ``delete`` are
-# excluded from the AST check because both are stdlib container methods
-# (``list.insert``, ``set.delete``) and ``sys.path.insert`` is part of
-# our standard module bootstrap; flagging them by attribute name alone
-# would be a false positive. The plan-required read-only invariant is
-# adequately pinned by the unambiguous methods below.
+# Calls db_graph.py must not contain. ``query`` is raw SQL; the read-only
+# guard reaches DataJoint's own method through a saved reference, not ``.query(``.
 _DJ_WRITE_METHODS = (
+    "insert",
     "insert1",
+    "update1",
+    "delete",
     "delete_quick",
     "drop",
     "drop_quick",
     "populate",
     "alter",
+    "query",
 )
 
 
 def fixture_find_instance_read_only_no_write_method_calls_in_source(
     _args: argparse.Namespace,
 ) -> bool:
-    """Plan #23 / Definition-of-done: read-only invariant pinned in source.
+    """AST-walk the source and flag any call to a DataJoint write method.
 
-    AST-walks the source and flags any ``Call`` whose target is one of
-    the unambiguous DataJoint write methods. Comments and docstrings
-    that NAME the methods (the ``security_profile`` block in
-    ``info --json``) pass the check because Constant nodes are not Calls.
-    Strong signal that no code path mutates the production database.
-
-    See the ``_DJ_WRITE_METHODS`` definition for which methods this
-    fixture pins and why ``insert`` / ``delete`` are excluded as
-    ambiguous with stdlib container methods.
+    Docstrings and the ``security_profile`` block that NAME the methods pass
+    because Constant nodes are not Calls. ``sys.path.insert`` is the one
+    allowed namesake.
     """
     import ast as _ast
 
@@ -3830,6 +3824,8 @@ def fixture_find_instance_read_only_no_write_method_calls_in_source(
         if not isinstance(node, _ast.Call):
             continue
         func = node.func
+        if _ast.unparse(func) == "sys.path.insert":
+            continue
         if isinstance(func, _ast.Attribute) and func.attr in _DJ_WRITE_METHODS:
             bad.append((func.attr, node.lineno))
         elif isinstance(func, _ast.Name) and func.id in _DJ_WRITE_METHODS:
@@ -3837,8 +3833,7 @@ def fixture_find_instance_read_only_no_write_method_calls_in_source(
     if bad:
         print(
             f"  [FAIL] db_graph.py contains call-shape references to "
-            f"{[f'{n}@{ln}' for n, ln in bad]!r}; the plan declares "
-            "find-instance is read-only by construction."
+            f"{[f'{n}@{ln}' for n, ln in bad]!r}"
         )
         return False
     print(
@@ -5303,6 +5298,476 @@ def fixture_find_instance_empty_result_fail_on_empty_exit_seven(
 
 
 # ---------------------------------------------------------------------------
+# Read-only guard, import failures, CLI conventions
+# ---------------------------------------------------------------------------
+
+
+def _run_lab_module(
+    args: argparse.Namespace,
+    source: str,
+    cli: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str, str, str]:
+    """Resolve ``lab_module:Lab`` from ``source`` in the fakes sandbox.
+
+    Returns ``(returncode, stdout, stderr, sql_log)``, where ``sql_log`` is
+    what reached the fake server.
+    """
+    import fakes as _fakes_module
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _fakes_module.prepare_sandbox(Path(tmp_str))
+        (tmp / "lab_module.py").write_text(textwrap.dedent(source))
+        log = tmp / "sql.log"
+        log.write_text("")
+        rc, out, err = _run_db_graph(
+            cli or ["describe", "lab_module:Lab"],
+            python_env=args.python_env,
+            extra_env={
+                "PYTHONPATH": str(tmp),
+                "FAKE_SQL_LOG": str(log),
+                **(extra_env or {}),
+            },
+        )
+        return rc, out, err, log.read_text()
+
+
+_LAB_CLASS = """
+    import os
+    import datajoint as dj
+    from fakes import FakeHeading, FakeRelation
+
+    class Lab(dj.Manual):
+        def __new__(cls):
+            return FakeRelation(
+                heading=FakeHeading(
+                    primary_key=("lab_id",),
+                    names=("lab_id", "notes", "report"),
+                    attributes={
+                        "lab_id": "int", "notes": "varchar(64)", "report": "attach",
+                    },
+                ),
+                rows=[{"lab_id": 1, "notes": os.environ.get("SPYGLASS_EXPORT_ID")}],
+            )
+"""
+
+
+def _expect_error(
+    label: str, result: tuple, *, rc: int, payload_kind: str, error_kind: str
+) -> dict | None:
+    """Check exit code, payload kind and error.kind; return the error block."""
+    got_rc, out, err = result[:3]
+    payload = _parse_json_or_fail(out, label)
+    if payload is None:
+        return None
+    error = payload.get("error", {})
+    got = (got_rc, payload.get("kind"), error.get("kind"))
+    if got != (rc, payload_kind, error_kind):
+        print(f"  [FAIL] {label}: got {got}, error={error!r}, stderr={err[-300:]!r}")
+        return None
+    if "Traceback" in err:
+        print(f"  [FAIL] {label}: traceback on stderr: {err[-300:]!r}")
+        return None
+    return error
+
+
+def fixture_guard_refuses_schema_creation_at_import(args: argparse.Namespace) -> bool:
+    """Importing a module that would create its schema exits 6, unexecuted.
+
+    The module wraps the refusal in its own error, as DataJoint's
+    ``Schema.activate`` does.
+    """
+    result = _run_lab_module(args, """
+        import datajoint as dj
+        try:
+            dj.conn().query("CREATE DATABASE `lab_new`")
+        except dj.errors.AccessError:
+            raise dj.errors.DataJointError("could not be created")
+    """)
+    error = _expect_error(
+        "create schema", result, rc=6, payload_kind="unsafe", error_kind="read_only"
+    )
+    if error is None:
+        return False
+    if result[3] or "CREATE DATABASE `lab_new`" not in error["message"]:
+        print(f"  [FAIL] executed={result[3]!r}, message={error['message']!r}")
+        return False
+    print("  [ok] schema creation at import: refused with exit 6, nothing sent")
+    return True
+
+
+def fixture_guard_filters_statements_and_skips_import_inserts(
+    args: argparse.Namespace,
+) -> bool:
+    """Reads pass, every write is refused, inserts at import are skipped."""
+    rc, out, err, sql = _run_lab_module(args, _LAB_CLASS + """
+    reads = [
+        "SELECT 1", "  select 1", "(SELECT 1) UNION (SELECT 2)",
+        "SHOW TABLES", "DESCRIBE t", "\\nEXPLAIN SELECT 1",
+    ]
+    writes = [
+        "CREATE TABLE t (a int)", "INSERT INTO t VALUES (1)", "REPLACE INTO t",
+        "UPDATE t SET a=1", "DELETE FROM t", "DROP TABLE t", "ALTER TABLE t",
+        "START TRANSACTION", "COMMIT", "GRANT ALL ON *.* TO x",
+        "WITH c AS (SELECT 1) DELETE FROM t", "SELECTED",
+    ]
+    for statement in reads:
+        dj.conn().query(statement)
+    for statement in writes:
+        try:
+            dj.conn().query(statement)
+        except dj.errors.AccessError:
+            continue
+        raise AssertionError(f"guard let through: {statement}")
+    dj.Lookup().insert([{"lab_id": 1}])
+    """)
+    sent = [line for line in sql.splitlines() if line]
+    if rc != 0 or len(sent) != 6 or "INSERT" in sent:
+        print(f"  [FAIL] rc={rc}, sent={sent}, stdout={out[:300]!r}")
+        return False
+    if "skipped 1 insert" not in err:
+        print(f"  [FAIL] stderr does not report the skipped insert: {err!r}")
+        return False
+    print("  [ok] guard: 6 reads sent, 12 writes refused, import insert skipped")
+    return True
+
+
+def fixture_guard_missing_target_refuses(args: argparse.Namespace) -> bool:
+    """A DataJoint without the guarded methods is refused, not run unguarded."""
+    import fakes as _fakes_module
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _fakes_module.prepare_sandbox(Path(tmp_str))
+        (tmp / "datajoint" / "table.py").write_text("class Table:\n    pass\n")
+        (tmp / "lab_module.py").write_text(textwrap.dedent(_LAB_CLASS))
+        result = _run_db_graph(
+            ["describe", "lab_module:Lab"],
+            python_env=args.python_env,
+            extra_env={"PYTHONPATH": str(tmp)},
+        )
+    if _expect_error(
+        "no guard target", result, rc=6, payload_kind="unsafe", error_kind="read_only"
+    ) is None:
+        return False
+    print("  [ok] guard: missing Table.insert exits 6")
+    return True
+
+
+_REAL_DATAJOINT_LAB = """
+    import os
+    import pymysql
+    import datajoint as dj
+
+    dj.config["database.user"] = "tester"
+    dj.config["database.password"] = "unused"
+
+    class Cursor:
+        # Answers like a server that has schema `lab` (and table `#lab` when
+        # LAB_TABLE is set) with no rows.
+        def execute(self, query, args=None):
+            query = " ".join(query.split())
+            with open(os.environ["SQL_LOG"], "a") as log:
+                print(query, file=log)
+            self.rows = []
+            table = bool(os.environ.get("LAB_TABLE"))
+            if query.startswith("SELECT connection_id()"):
+                self.rows = [(1,)]
+            elif "information_schema.schemata" in query.lower():
+                self.rows = [("lab",)] if os.environ.get("LAB_SCHEMA") else []
+            elif query.startswith("SHOW TABLES") and table:
+                self.rows = [("#lab",)]
+            elif query.startswith("SHOW TABLE STATUS") and table:
+                self.rows = [{"Name": "#lab", "Comment": ""}]
+            elif query.startswith("SHOW FULL COLUMNS"):
+                self.rows = [{
+                    "Field": "lab_id", "Type": "int", "Null": "NO", "Key": "PRI",
+                    "Default": None, "Extra": "", "Comment": "",
+                }]
+            elif query.lower().startswith("select count("):
+                self.rows = [(0,)]
+
+        @property
+        def rowcount(self):
+            return len(self.rows)
+
+        def fetchone(self):
+            return self.rows.pop(0) if self.rows else None
+
+        def fetchall(self):
+            return self.rows
+
+        def __iter__(self):
+            return iter(self.rows)
+
+    class Connection:
+        def cursor(self, cursor=None):
+            return Cursor()
+        def ping(self, reconnect=False):
+            pass
+        def autocommit(self, value):
+            pass
+        def close(self):
+            pass
+
+    pymysql.connect = lambda *args, **kwargs: Connection()
+    schema = dj.schema("lab")
+
+    @schema
+    class Lab(dj.Lookup):
+        definition = "lab_id: int"
+        contents = [(1,), (2,)]
+"""
+
+
+def fixture_guard_holds_for_real_datajoint_declaration(
+    args: argparse.Namespace,
+) -> bool:
+    """Real ``@schema`` / Lookup machinery, with only the socket replaced.
+
+    Without the guard these imports send CREATE DATABASE, CREATE TABLE and
+    INSERT respectively.
+    """
+    if not _require_capability(
+        args, datajoint=True, spyglass=False,
+        why="exercises DataJoint's own declaration code",
+    ):
+        return True
+    cases = [
+        ("schema missing", {}, 6, "read_only"),
+        ("table missing", {"LAB_SCHEMA": "1"}, 5, "schema"),
+        ("Lookup unfilled", {"LAB_SCHEMA": "1", "LAB_TABLE": "1"}, 0, None),
+    ]
+    for label, env, want_rc, want_kind in cases:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            (tmp / "lab_module.py").write_text(textwrap.dedent(_REAL_DATAJOINT_LAB))
+            log = tmp / "sql.log"
+            rc, out, err = _run_db_graph(
+                ["find-instance", "--class", "lab_module:Lab", "--count"],
+                python_env=args.python_env,
+                # HOME: do not load the developer's DataJoint config.
+                extra_env={
+                    "PYTHONPATH": str(tmp), "SQL_LOG": str(log), "HOME": str(tmp), **env,
+                },
+            )
+            sent = log.read_text().splitlines() if log.exists() else []
+        payload = _parse_json_or_fail(out, label)
+        if payload is None:
+            print(f"         stderr: {err[-500:]!r}")
+            return False
+        kind = payload.get("error", {}).get("kind")
+        writes = [q for q in sent if q.split()[0].upper() not in ("SELECT", "SHOW")]
+        if rc != want_rc or kind != want_kind or writes or not sent:
+            print(
+                f"  [FAIL] {label}: rc={rc} kind={kind!r} writes={writes} "
+                f"sent={len(sent)} error={payload.get('error')!r}"
+            )
+            return False
+        if want_rc == 0 and (payload["count"] != 0 or "skipped 1 insert" not in err):
+            print(f"  [FAIL] {label}: count={payload['count']}, stderr={err!r}")
+            return False
+    print("  [ok] real DataJoint: no CREATE or INSERT reached the server")
+    return True
+
+
+def fixture_import_error_is_not_class_not_found(args: argparse.Namespace) -> bool:
+    """A module that raises on import is exit 5; a missing one is exit 4."""
+    raising = {
+        "missing dependency": "import no_such_dependency",
+        "attribute error": "import json; json.no_such_attribute",
+        "SystemExit": "raise SystemExit(3)",
+        "unrelated 'table'": "raise ValueError('bad lookup table')",
+    }
+    for label, source in raising.items():
+        result = _run_lab_module(args, f"print('noise on stdout')\n{source}\n")
+        if _expect_error(
+            label, result, rc=5, payload_kind="db_error", error_kind="import_error"
+        ) is None:
+            return False
+    result = _run_lab_module(args, """
+        from datajoint.errors import DataJointError
+        raise DataJointError("The table `lab`.`parent` is not defined.")
+    """)
+    if _expect_error(
+        "undeclared parent", result, rc=5, payload_kind="db_error", error_kind="schema"
+    ) is None:
+        return False
+    for name in ("no_such_module:Lab", "lab_module.no_such_child:Lab", "a..b:Lab"):
+        result = _run_lab_module(args, "", ["describe", name])
+        if _expect_error(
+            name, result, rc=4, payload_kind="not_found", error_kind="not_found"
+        ) is None:
+            return False
+    print("  [ok] raising module: exit 5 import_error; missing module: exit 4")
+    return True
+
+
+def fixture_missing_spyglass_names_the_interpreter(args: argparse.Namespace) -> bool:
+    """Without Spyglass, a stock class is exit 5 and the hint says why.
+
+    ``-S`` hides site-packages, so this holds on any ``python_env``.
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        package = Path(tmp_str) / "spyglass" / "common"
+        package.mkdir(parents=True)
+        (package / "common_x.py").write_text(
+            "class Stock(dj.Manual):\n    definition = 'stock_id: int'\n"
+        )
+        proc = subprocess.run(
+            [args.python_env, "-S", "-E", str(DB_GRAPH), "--src", tmp_str,
+             "describe", "Stock"],
+            capture_output=True, text=True, check=False,
+        )
+    error = _expect_error(
+        "no spyglass", (proc.returncode, proc.stdout, proc.stderr),
+        rc=5, payload_kind="db_error", error_kind="spyglass_import",
+    )
+    if error is None:
+        return False
+    if "This ran under" not in error.get("hint", ""):
+        print(f"  [FAIL] hint does not name the interpreter: {error!r}")
+        return False
+    print("  [ok] missing Spyglass: exit 5 spyglass_import, interpreter named")
+    return True
+
+
+def fixture_missing_credentials_do_not_prompt(args: argparse.Namespace) -> bool:
+    """No saved password → exit 5 ``config`` rather than a hidden prompt."""
+    result = _run_lab_module(args, """
+        import datajoint as dj
+        dj.config["database.password"] = None
+        dj.conn()
+    """)
+    error = _expect_error(
+        "credentials", result, rc=5, payload_kind="db_error", error_kind="config"
+    )
+    if error is None:
+        return False
+    if "database.password" not in error["message"]:
+        print(f"  [FAIL] message does not name the setting: {error!r}")
+        return False
+    print("  [ok] missing password: exit 5 config, no prompt")
+    return True
+
+
+def fixture_export_id_not_inherited(args: argparse.Namespace) -> bool:
+    """An active paper export does not log rows for this script's fetches."""
+    rc, out, err, _ = _run_lab_module(
+        args, _LAB_CLASS,
+        ["find-instance", "--class", "lab_module:Lab", "--fields", "notes"],
+        {"SPYGLASS_EXPORT_ID": "7"},
+    )
+    payload = _parse_json_or_fail(out, "export id")
+    if payload is None or rc != 0 or payload["rows"] != [{"notes": None}]:
+        print(f"  [FAIL] rc={rc}, payload={payload!r}, stderr={err!r}")
+        return False
+    print("  [ok] SPYGLASS_EXPORT_ID is removed before any query")
+    return True
+
+
+def fixture_attachment_fetch_refused(args: argparse.Namespace) -> bool:
+    """``--fields`` on an attachment would write into the cwd → exit 2."""
+    result = _run_lab_module(
+        args, _LAB_CLASS,
+        ["find-instance", "--class", "lab_module:Lab", "--fields", "lab_id,report"],
+    )
+    error = _expect_error(
+        "attachment", result, rc=2, payload_kind="invalid_query",
+        error_kind="attachment_fetch_refused",
+    )
+    if error is None or error["attachment_fields"] != ["report"]:
+        return False
+    print("  [ok] attachment field: exit 2 attachment_fetch_refused")
+    return True
+
+
+def fixture_source_root_lookup_does_not_import_spyglass(
+    args: argparse.Namespace,
+) -> bool:
+    """A Spyglass that fails to import still supplies the source index."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        package = Path(tmp_str) / "spyglass"
+        package.mkdir()
+        (package / "__init__.py").write_text("raise RuntimeError('imported')\n")
+        result = _run_db_graph(
+            ["describe", "NoSuchTable"],
+            python_env=args.python_env,
+            extra_env={"PYTHONPATH": tmp_str},
+        )
+        root = json.loads(result[1] or "{}").get("source_root")
+        same_root = root is not None and Path(root) == Path(tmp_str).resolve()
+    if _expect_error(
+        "broken spyglass", result, rc=4, payload_kind="not_found",
+        error_kind="not_found",
+    ) is None:
+        return False
+    if not same_root:
+        print(f"  [FAIL] source_root={root!r}")
+        return False
+    print("  [ok] installed source root is located without importing Spyglass")
+    return True
+
+
+def fixture_unexpected_error_stays_json(args: argparse.Namespace) -> bool:
+    """A bug in a handler is a scrubbed ``runtime`` payload, not a traceback."""
+    snippet = (
+        "import sys; sys.path.insert(0, sys.argv.pop(1)); import db_graph\n"
+        "def broken(args): raise RuntimeError('mysql://me:hunter2@db')\n"
+        "db_graph.cmd_describe = broken\n"
+        "sys.exit(db_graph.main())\n"
+    )
+    proc = subprocess.run(
+        [args.python_env, "-c", snippet, str(SCRIPT_DIR), "describe", "X"],
+        capture_output=True, text=True, check=False,
+    )
+    if "hunter2" in proc.stdout + proc.stderr:
+        print("  [FAIL] password leaked")
+        return False
+    if _expect_error(
+        "handler bug", (proc.returncode, proc.stdout, proc.stderr),
+        rc=5, payload_kind="db_error", error_kind="runtime",
+    ) is None:
+        return False
+    print("  [ok] unexpected error: exit 5 runtime payload, password scrubbed")
+    return True
+
+
+def fixture_cli_conventions_match_code_graph(args: argparse.Namespace) -> bool:
+    """--src on either side, exit codes in --help, same default walk depth."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        (Path(tmp_str) / "spyglass").mkdir()
+        roots = []
+        for cli in (
+            ["--src", tmp_str, "describe", "NoSuchTable"],
+            ["describe", "NoSuchTable", "--src", tmp_str],
+        ):
+            _rc, out, _err = _run_db_graph(cli, python_env=args.python_env)
+            roots.append(json.loads(out or "{}").get("source_root"))
+        if roots != [str(Path(tmp_str).resolve())] * 2:
+            print(f"  [FAIL] --src position changes the result: {roots}")
+            return False
+    for command in ([], ["describe"], ["path"], ["find-instance"], ["info"]):
+        _rc, out, _err = _run_db_graph([*command, "--help"], python_env=args.python_env)
+        if not all(f"\n  {code}  " in out for code in "0234567"):
+            print(f"  [FAIL] {command} --help does not list the exit codes")
+            return False
+    snippet = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import db_graph, code_graph\n"
+        "print(*[m._build_parser().parse_args(['path', '--up', 'X']).max_depth"
+        " for m in (db_graph, code_graph)])"
+    )
+    depths = subprocess.run(
+        [args.python_env, "-c", snippet, str(SCRIPT_DIR)],
+        capture_output=True, text=True, check=False,
+    ).stdout.split()
+    if len(depths) != 2 or depths[0] != depths[1]:
+        print(f"  [FAIL] default --max-depth differs: {depths}")
+        return False
+    print("  [ok] CLI: --src position, --help exit codes, --max-depth default")
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -5389,6 +5854,18 @@ FIXTURES = [
     fixture_find_instance_unknown_fetch_field_refused,
     fixture_find_instance_empty_result_exit_zero_by_default,
     fixture_find_instance_empty_result_fail_on_empty_exit_seven,
+    fixture_guard_refuses_schema_creation_at_import,
+    fixture_guard_filters_statements_and_skips_import_inserts,
+    fixture_guard_missing_target_refuses,
+    fixture_guard_holds_for_real_datajoint_declaration,
+    fixture_import_error_is_not_class_not_found,
+    fixture_missing_spyglass_names_the_interpreter,
+    fixture_missing_credentials_do_not_prompt,
+    fixture_export_id_not_inherited,
+    fixture_attachment_fetch_refused,
+    fixture_source_root_lookup_does_not_import_spyglass,
+    fixture_unexpected_error_stays_json,
+    fixture_cli_conventions_match_code_graph,
 ]
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DB-resolved Spyglass inspection (read-only).
+"""DB-resolved Spyglass inspection (sends no writes through DataJoint).
 
 Lifecycle
 ---------
@@ -10,9 +10,28 @@ script answers "what rows / runtime DataJoint tables exist in the
 configured session?" rather than "what does the checked-out source
 declare?"
 
-Read-only by construction. The script never inserts, deletes, updates,
-populates, alters, drops, or executes raw SQL. The CLI surface intentionally
-exposes no path that could mutate state.
+Read-only enforcement
+---------------------
+
+Importing a module that defines tables is not read-only in DataJoint: it can
+create the schema, create the tables, fill ``Lookup`` contents, and (for
+``spyglass.common``) load ``entries.yaml``. Before importing any Spyglass or
+``--import`` module, this script therefore replaces two DataJoint methods for
+the life of the process:
+
+* ``Connection.query`` passes only SELECT / SHOW / DESCRIBE / EXPLAIN.
+  Anything else raises before it reaches the server.
+* ``Table.insert`` does nothing while a module is being imported, so the
+  import can finish without filling tables. The skipped calls are counted on
+  stderr.
+
+A module whose schema does not exist yet cannot be imported this way; the
+script exits ``6`` instead of creating it.
+
+The guard covers DataJoint only. A module you ``--import`` is still arbitrary
+Python: it can write files or open its own database connection. Importing
+Spyglass also creates its configured directories if they are missing, and
+fetching a ``filepath@`` field can copy the file into the local stage.
 
 Boundary
 --------
@@ -49,10 +68,12 @@ Exit codes
   ``--import``.
 * ``4`` — class/table not found (distinct from "0 rows": this means the
   thing the user named could not be located at all).
-* ``5`` — DB/session error: connection, auth, schema, or DataJoint import
-  failure. Distinct from ``code_graph.py``'s exit ``5`` (heuristic
+* ``5`` — environment or DB/session error: DataJoint or Spyglass missing, a
+  module that raises on import, no credentials, connection, auth, or schema.
+  Distinct from ``code_graph.py``'s exit ``5`` (heuristic
   refusal). The ``info --json.comparison`` block flags this divergence.
-* ``6`` — refused unsafe request.
+* ``6`` — refused: the request would write, or the read-only guard cannot be
+  installed in this DataJoint version.
 * ``7`` — query succeeded but ``--fail-on-empty`` was set and ``count == 0``.
 
 Lazy-import discipline
@@ -61,10 +82,8 @@ Lazy-import discipline
 Top-of-module imports stay stdlib + ``_index`` + ``code_graph``. Both
 co-located helpers are stdlib-only (no ``datajoint``, no ``spyglass``).
 DataJoint and Spyglass are imported only when the resolver actually
-needs them: ``importlib.import_module`` runs inside ``_import_walk``
-when a class needs to be retrieved, and the ``UserTable`` predicate
-inside ``_is_datajoint_user_table`` imports ``datajoint.user_tables``.
-Resolution paths that fail before the predicate (ambiguous, malformed
+needs them, always through ``_import_module``, which installs the read-only
+guard first. Resolution paths that fail earlier (ambiguous, malformed
 input, missing module) never pay the DataJoint or Spyglass import cost,
 and ``info --json`` runs on a Python where neither is installed. This is
 the property that lets an LLM call ``info`` to introspect the tool
@@ -74,14 +93,19 @@ before paying import + connection cost.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
+import importlib.metadata
+import importlib.util
 import inspect
 import json
 import math
 import os
+import re
 import sys
 import time
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -91,8 +115,7 @@ from pathlib import Path
 # `code_graph` import is intentional: db_graph reuses code_graph's
 # class-resolution logic (`_resolve_class`) rather than duplicating the
 # same-qualname-disambiguation rules. The leading-underscore convention
-# marks it as module-private, but the cross-script reuse is sanctioned
-# by the implementation plan ("use the existing source-index helpers").
+# marks it as module-private; the reuse keeps the two CLIs' rules identical.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _index  # noqa: E402
 import code_graph  # noqa: E402
@@ -119,8 +142,50 @@ EXIT_UNSAFE = 6
 # ``count: 0`` because "I checked; there are zero rows" is a valid answer.
 EXIT_EMPTY = 7
 
+# Rows are printed as one JSON document that an agent reads in full: 100 keys
+# is a few thousand tokens, and past 1000 rows a script using DataJoint
+# directly is the better tool. ``count`` is exact whatever the limit.
 LIMIT_DEFAULT = 100
 LIMIT_HARD_MAX = 1000
+# Same default as code_graph.py, so a source walk and a runtime walk of the
+# same table are comparable. The longest Spyglass chain is ~8 hops.
+MAX_DEPTH_DEFAULT = 12
+
+# Shared by every ``--help`` epilog and ``info``.
+EXIT_CODES = {
+    "0": "ok. Zero rows is still success: `count: 0` is an answer.",
+    "2": (
+        "usage error, or a query DataJoint would silently mishandle "
+        "(`invalid_query`: unknown field, null, blob, attachment)."
+    ),
+    "3": (
+        "class name ambiguous; re-run with a dotted qualname (`Master.Part`) "
+        "or `module:Class`. --import alone does not disambiguate."
+    ),
+    "4": "no such class or module, or it is not a DataJoint table.",
+    "5": (
+        "environment or DB/session error; `error.kind` says which. (In "
+        "code_graph.py, 5 means a heuristic was refused.)"
+    ),
+    "6": (
+        "refused: the request would write to the database, or read-only "
+        "access cannot be enforced (`unsafe` payload, error.kind `read_only`)."
+    ),
+    "7": "--fail-on-empty was set and count == 0.",
+}
+
+# ``error.kind`` values of the exit-5 and exit-6 payloads.
+ERROR_KINDS = {
+    "datajoint_import": "DataJoint is not installed for this Python.",
+    "spyglass_import": "Spyglass is not installed for this Python.",
+    "import_error": "The module exists but raised while being imported.",
+    "config": "No saved database user or password; DataJoint would prompt.",
+    "auth": "The server rejected the credentials or privileges.",
+    "connection": "The server could not be reached, or the connection dropped.",
+    "schema": "The table or schema is not declared on this server.",
+    "runtime": "Any other error; read `error.message`.",
+    "read_only": "Refused write (exit 6).",
+}
 
 # Result-shape enum surfaced via ``info --json.result_shapes``.
 RESULT_SHAPE_VALUES = (
@@ -314,22 +379,229 @@ class _NotADataJointTable(_ClassResolutionError):
         self.actual_kind = actual_kind
 
 
-class _DataJointUnavailable(_ClassResolutionError):
-    """DataJoint cannot be imported, blocking the UserTable predicate.
+class _ImportFailed(_ClassResolutionError):
+    """The class may exist, but this interpreter cannot import it.
 
-    Distinct from ``_NotADataJointTable`` (class exists but is the wrong
-    type): this signals the runtime environment cannot run the type
-    check at all. Maps to the canonical exit-5 ``db_error`` shape with
-    ``error.kind="datajoint_import"`` so an LLM can distinguish "your
-    class is the wrong type" from "I can't even check the type."
+    Kept apart from ``_ClassNotFound`` because the recovery differs: fix the
+    environment, not the class name. ``kind`` becomes ``error.kind``.
     """
 
     exit_code = EXIT_DB
 
-    def __init__(self, name: str, original: ImportError) -> None:
-        super().__init__(f"DataJoint not importable: {original}")
-        self.name = name
-        self.original = original
+    def __init__(self, kind: str, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+        self.hint = hint
+
+
+_WRONG_PYTHON_HINT = (
+    f"This ran under {sys.executable}. Run db_graph.py with the Python that "
+    "runs your Spyglass session (activate that environment, or call its "
+    "`python` by path)."
+)
+
+
+# ---------------------------------------------------------------------------
+# Read-only guard
+# ---------------------------------------------------------------------------
+
+# First keyword of the statements that may reach the server. WITH is left out
+# because MySQL accepts `WITH ... DELETE`. A leading "(" is DataJoint's UNION.
+_READ_STATEMENT_RE = re.compile(
+    r"[\s(]*(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b", re.IGNORECASE
+)
+
+
+@dataclass
+class _GuardState:
+    """What the read-only guard has done so far in this process."""
+
+    installed: bool = False
+    importing: bool = False
+    skipped_inserts: int = 0
+
+
+_guard = _GuardState()
+
+
+def _install_read_only_guard() -> None:
+    """Make DataJoint refuse writes for the rest of this process.
+
+    See "Read-only enforcement" in the module docstring. Raises
+    ``_ImportFailed`` when DataJoint is missing (``datajoint_import``) or has
+    no method to guard (``read_only``): without the guard, importing a table
+    module could write, so there is no unguarded fallback.
+    """
+    if _guard.installed:
+        return
+    try:
+        connection = importlib.import_module("datajoint.connection")
+        table = importlib.import_module("datajoint.table")
+        errors = importlib.import_module("datajoint.errors")
+    except ImportError as exc:
+        raise _ImportFailed(
+            "datajoint_import",
+            f"DataJoint is not importable: {exc}",
+            hint=_WRONG_PYTHON_HINT,
+        ) from exc
+    try:
+        original_query = connection.Connection.query
+        original_insert = table.Table.insert
+        access_error = errors.AccessError
+    except AttributeError as exc:
+        raise _ImportFailed(
+            "read_only",
+            f"cannot enforce read-only access with this DataJoint: {exc}",
+            hint="Query the table from a Python session instead.",
+        ) from exc
+
+    class ReadOnlyViolation(access_error):  # type: ignore[misc, valid-type]
+        """A write reached the guard.
+
+        An ``AccessError`` because ``Table.declare`` tolerates that type: a
+        missing table then stays undeclared and the import continues, as it
+        does for a database user without CREATE privilege.
+        """
+
+        def __init__(self, blocked: str) -> None:
+            super().__init__(f"db_graph.py is read-only; refused: {blocked}")
+            self.blocked = blocked
+
+    def query(self, query, *args, **kwargs):  # noqa: ANN001, ANN202
+        if not _READ_STATEMENT_RE.match(query):
+            raise ReadOnlyViolation(" ".join(query.split())[:80])
+        return original_query(self, query, *args, **kwargs)
+
+    def insert(self, *args, **kwargs):  # noqa: ANN001, ANN202
+        if _guard.importing:
+            _guard.skipped_inserts += 1
+            return None
+        return original_insert(self, *args, **kwargs)
+
+    def refuse_prompt(prompt: str = "", *_args: object) -> str:
+        # DataJoint asks on the terminal for a missing user or password; an
+        # agent's shell would hang there until its timeout.
+        raise _ImportFailed(
+            "config",
+            (
+                "DataJoint has no saved credentials (it asked: "
+                f"{prompt.strip()!r}). Set database.user and "
+                "database.password in the DataJoint config that applies to "
+                "this directory, or DJ_USER / DJ_PASS."
+            ),
+        )
+
+    connection.Connection.query = query
+    table.Table.insert = insert
+    # ``conn()`` looks both names up in its own module.
+    connection.input = refuse_prompt
+    connection.getpass = refuse_prompt
+    _guard.installed = True
+
+
+@contextlib.contextmanager
+def _import_phase(module_name: str) -> Iterator[None]:
+    """Skip inserts, and keep the module's prints out of the JSON on stdout."""
+    before = _guard.skipped_inserts
+    _guard.importing = True
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            yield
+    finally:
+        _guard.importing = False
+        skipped = _guard.skipped_inserts - before
+        if skipped:
+            print(
+                f"db_graph.py: read-only: skipped {skipped} insert call(s) "
+                f"made while importing {module_name!r} (Lookup contents or "
+                "prepopulated rows not in the database yet)",
+                file=sys.stderr,
+            )
+
+
+def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """Yield ``exc`` and the exceptions that caused it, outermost first."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _import_module(user_name: str, module_name: str) -> object:
+    """Import ``module_name`` under the read-only guard.
+
+    Raises ``_ClassNotFound`` when there is no such module (the name is
+    wrong) and ``_ImportFailed`` when the module exists but this environment
+    cannot import it.
+    """
+    top_level = module_name.partition(".")[0]
+    not_found = _ClassNotFound(
+        user_name,
+        hint=(
+            f"module {module_name!r} not importable: no such module on this "
+            "interpreter's path. For a module outside site-packages, add its "
+            "directory to PYTHONPATH (the current directory is not searched)."
+        ),
+    )
+    if not all(part.isidentifier() for part in module_name.split(".")):
+        raise not_found
+    if top_level not in sys.modules and importlib.util.find_spec(top_level) is None:
+        if top_level == "spyglass":
+            raise _ImportFailed(
+                "spyglass_import",
+                "Spyglass is not installed for this interpreter.",
+                hint=_WRONG_PYTHON_HINT,
+            )
+        raise not_found
+
+    _install_read_only_guard()
+    try:
+        with _import_phase(module_name):
+            if top_level == "spyglass":
+                # spyglass.common loads entries.yaml when this is true, and
+                # reads back rows whose insert the guard skipped.
+                settings = importlib.import_module("spyglass.settings")
+                settings.prepopulate = False
+            return importlib.import_module(module_name)
+    except (Exception, SystemExit) as exc:
+        if isinstance(exc, ModuleNotFoundError) and exc.name is not None:
+            if f"{module_name}.".startswith(f"{exc.name}."):
+                raise not_found from exc
+        for cause in _exception_chain(exc):
+            if isinstance(cause, _ImportFailed):
+                raise cause from exc
+        kind = _classify_dj_error(exc)
+        # Truncated: a failed native library lists every path it tried.
+        message = (
+            f"importing {module_name!r} failed: {type(exc).__name__}: "
+            f"{str(exc)[:500]}"
+        )
+        hint = ""
+        if kind == "read_only":
+            blocked = next(
+                c.blocked for c in _exception_chain(exc) if hasattr(c, "blocked")
+            )
+            message = (
+                f"importing {module_name!r} would write to the database; "
+                f"refused: {blocked}"
+            )
+            hint = (
+                "The schema does not exist on this server yet. Check the host "
+                "and schema name; if creating it is intended, import the "
+                "module from a Python session."
+            )
+        elif kind == "schema" and type(exc).__module__.startswith("datajoint"):
+            hint = (
+                "A table this module depends on is not declared on this "
+                "server, and db_graph.py does not create it."
+            )
+        elif kind not in ("auth", "connection"):
+            # "table" in a non-DataJoint message says nothing about the server.
+            kind = "import_error"
+        raise _ImportFailed(kind, _scrub_secrets(message), hint=hint) from exc
 
 
 def _select_src_root(arg_src: str | None) -> Path | None:
@@ -338,7 +610,7 @@ def _select_src_root(arg_src: str | None) -> Path | None:
     Plan order:
 
     1. ``--src PATH`` if supplied (highest priority).
-    2. Installed-package parent: ``Path(spyglass.__file__).resolve().parent.parent``.
+    2. Installed-package parent (located, not imported).
        This is the directory containing the ``spyglass/`` package, which is
        what ``_index.scan`` requires (it looks up ``src_root / "spyglass"``).
     3. ``$SPYGLASS_SRC`` (lowest priority).
@@ -360,16 +632,11 @@ def _select_src_root(arg_src: str | None) -> Path | None:
         # spyglass/ — fall through so the resolver can surface a clear
         # error rather than silently swallowing the bogus path.
         return candidate
-    try:
-        import spyglass
-
-        spyglass_file = getattr(spyglass, "__file__", None)
-        if spyglass_file is not None:
-            candidate = Path(spyglass_file).resolve().parent.parent
-            if (candidate / "spyglass").is_dir():
-                return candidate
-    except ImportError:
-        pass
+    # ``find_spec`` locates the package without running it: importing Spyglass
+    # creates its directories, and a broken install would raise here.
+    spec = importlib.util.find_spec("spyglass")
+    if spec is not None and spec.origin is not None:
+        return Path(spec.origin).resolve().parent.parent
     env = os.environ.get("SPYGLASS_SRC")
     if env:
         return Path(env).resolve()
@@ -392,34 +659,17 @@ def _record_module_path(record: _index.ClassRecord) -> str:
     return ".".join(parts)
 
 
-def _is_datajoint_user_table(obj: object, *, name_hint: str) -> bool:
+def _is_datajoint_user_table(obj: object) -> bool:
     """Predicate for the DataJoint-table check.
 
-    Plan: ``inspect.isclass(cls) and issubclass(cls, UserTable)``.
     Avoids ``isinstance(cls(), dj.Table)`` because instantiation can
-    connect to the database, which would defeat the no-DB guarantee of
-    class resolution.
-
-    ``UserTable`` is the public superclass for ``dj.Manual``, ``dj.Lookup``,
-    ``dj.Imported``, ``dj.Computed``, and ``dj.Part`` in the currently
-    installed DataJoint version (verified against
-    ``datajoint==0.14.6``).
-
-    Raises ``_DataJointUnavailable`` (exit 5 ``db_error``) when datajoint
-    cannot be imported — distinct from returning ``False`` (which means
-    the class loaded but is not a UserTable subclass, exit 4
-    ``not_a_table``). Keeping the import lazy means resolution paths that
-    fail before reaching the predicate (ambiguous, not_found,
-    malformed-input) do not pay the DataJoint import cost. ``name_hint``
-    propagates the user-supplied class name into the exception so the
-    payload can cite it.
+    connect to the database. ``UserTable`` is the public superclass for
+    ``dj.Manual``, ``dj.Lookup``, ``dj.Imported``, ``dj.Computed``, and
+    ``dj.Part``. Only called after ``_import_module``, which has already
+    established that DataJoint is importable.
     """
-    try:
-        # IDE type-checker may not see conda site-packages; runtime path
-        # uses --python-env so this resolves correctly when invoked.
-        from datajoint.user_tables import UserTable  # ty: ignore[unresolved-import]
-    except ImportError as exc:
-        raise _DataJointUnavailable(name=name_hint, original=exc) from exc
+    from datajoint.user_tables import UserTable  # ty: ignore[unresolved-import]
+
     return inspect.isclass(obj) and issubclass(obj, UserTable)
 
 
@@ -447,15 +697,7 @@ def _import_walk(
     ``_NotADataJointTable`` when the resolved object is not a
     ``UserTable`` subclass.
     """
-    try:
-        module = importlib.import_module(module_name)
-    except ImportError as exc:
-        raise _ClassNotFound(
-            user_name,
-            hint=f"module {module_name!r} not importable: {exc}",
-        ) from exc
-
-    obj: object = module
+    obj = _import_module(user_name, module_name)
     for piece in qualname_tail.split("."):
         try:
             obj = getattr(obj, piece)
@@ -468,7 +710,7 @@ def _import_walk(
                 ),
             ) from exc
 
-    if not _is_datajoint_user_table(obj, name_hint=user_name):
+    if not _is_datajoint_user_table(obj):
         actual_kind = (
             obj.__name__ if inspect.isclass(obj) else type(obj).__name__
         )
@@ -512,18 +754,8 @@ def resolve_class(
 
     Raises ``_ClassResolutionError`` subclasses on every failure mode.
     """
-    # User --import statements. Failures here surface as not_found
-    # because the user's intent was "find this class via this module"
-    # — module import failure is a precondition, not a separate
-    # error class.
     for mod_name in imports:
-        try:
-            importlib.import_module(mod_name)
-        except ImportError as exc:
-            raise _ClassNotFound(
-                name,
-                hint=f"--import {mod_name!r} failed: {exc}",
-            ) from exc
+        _import_module(name, mod_name)
 
     # Explicit `module:Class` form.
     if ":" in name:
@@ -723,6 +955,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
         "source_root",
         "subcommands",
         "exit_codes",
+        "error_kinds",
         "payload_envelopes",
         "result_shapes",
         "timings_keys",
@@ -828,21 +1061,42 @@ def _nonnegative_int(raw: str) -> int:
     return value
 
 
+_SRC_HELP = (
+    "Spyglass source root for short-name lookup: the directory containing "
+    "`spyglass/`. Default: the installed package's parent directory, then "
+    "$SPYGLASS_SRC."
+)
+
+
 def _build_parser() -> argparse.ArgumentParser:
+    epilog = "exit codes:\n" + "\n".join(
+        f"  {code}  {meaning}" for code, meaning in EXIT_CODES.items()
+    )
     parser = argparse.ArgumentParser(
         description=(__doc__ or "").split("\n\n")[0],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "See module docstring for full usage and limits. "
+            epilog + "\n\n"
             "`db_graph.py info --json` dumps the machine-readable contract."
         ),
     )
+    parser.add_argument("--src", default=None, help=_SRC_HELP)
+
+    # Subcommands take --src too, so it works on either side of the
+    # subcommand. SUPPRESS keeps an omitted one from overwriting the other.
+    src_parent = argparse.ArgumentParser(add_help=False)
+    src_parent.add_argument("--src", default=argparse.SUPPRESS, help=_SRC_HELP)
+    common = {
+        "formatter_class": argparse.RawDescriptionHelpFormatter,
+        "epilog": epilog,
+    }
 
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     # info
     p_info = sub.add_parser(
         "info",
+        **common,
         help="Dump the tool's machine-readable contract (no DataJoint import).",
         description=(
             "Static contract dump. Does not import DataJoint or Spyglass — "
@@ -859,6 +1113,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # view — useful when the source graph and live-DB schema disagree.
     p_describe = sub.add_parser(
         "describe",
+        parents=[src_parent],
+        **common,
         help=(
             "Runtime view: heading (PK / secondary attrs / types), "
             "parent / child / part class names, optional row count."
@@ -875,7 +1131,6 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="CLASS",
         help="Class short name, dotted module path, or `module:Class`.",
     )
-    p_describe.add_argument("--src", default=None, help="Spyglass source root override.")
     p_describe.add_argument(
         "--import",
         dest="imports",
@@ -908,6 +1163,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # needs to be walked.
     p_path = sub.add_parser(
         "path",
+        parents=[src_parent],
+        **common,
         help=(
             "Runtime graph traversal: BFS over DataJoint parents / "
             "children. --to A B / --up CLASS / --down CLASS."
@@ -939,14 +1196,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_path.add_argument(
         "--max-depth",
         type=_nonnegative_int,
-        default=8,
+        default=MAX_DEPTH_DEFAULT,
         help=(
-            "Cap walk depth (default 8). Must be >= 0; "
+            f"Cap walk depth (default {MAX_DEPTH_DEFAULT}). Must be >= 0; "
             "``--max-depth 0`` returns just the start node. Truncation "
             "is reported in the payload's `truncated_at_depth` field."
         ),
     )
-    p_path.add_argument("--src", default=None, help="Spyglass source root override.")
     p_path.add_argument(
         "--import",
         dest="imports",
@@ -961,6 +1217,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # fetch, count, merge-key, set ops, grouped counts).
     p_fi = sub.add_parser(
         "find-instance",
+        parents=[src_parent],
+        **common,
         help=(
             "Bounded row lookup / count / merge-key resolution / set ops / "
             "grouped counts. Read-only."
@@ -980,15 +1238,6 @@ def _build_parser() -> argparse.ArgumentParser:
             "Required for non-merge queries. In merge mode "
             "(`--merge-master M --part P`), --class is optional and "
             "ignored if supplied."
-        ),
-    )
-    p_fi.add_argument(
-        "--src",
-        default=None,
-        help=(
-            "Spyglass source root override for stock short-name resolution. "
-            "Default is the installed `spyglass` package's parent directory; "
-            "fall back to $SPYGLASS_SRC when the package cannot be imported."
         ),
     )
     p_fi.add_argument(
@@ -1278,7 +1527,7 @@ def cmd_info(args: argparse.Namespace) -> int:
             },
             "hints": [
                 (
-                    "--max-depth defaults to 8; check `truncated` and "
+                    f"--max-depth defaults to {MAX_DEPTH_DEFAULT}; check `truncated` and "
                     "`truncated_at_depth` to decide whether to re-run "
                     "with a larger cap."
                 ),
@@ -1321,38 +1570,8 @@ def cmd_info(args: argparse.Namespace) -> int:
             ],
         },
     }
-    payload["exit_codes"] = {
-        "0": (
-            "ok. Empty rows count as success — `count: 0` is a valid answer."
-        ),
-        "2": (
-            "usage error (argparse default; also missing required flag combos "
-            "such as --merge-master without --part)."
-        ),
-        "3": (
-            "class resolution ambiguous; re-run with a dotted qualname "
-            "(e.g. `Master.Part`) or `module:Class`. --import alone does "
-            "not disambiguate; pair it with module:Class."
-        ),
-        "4": (
-            "class/table not found in the resolved source/runtime. Distinct "
-            "from `count: 0`: this means the thing the user named could not "
-            "be located at all."
-        ),
-        "5": (
-            "DB/session error: connection, auth, schema unavailable, or "
-            "DataJoint import failure. Payload's `error.kind` discriminates "
-            "(`connection|auth|schema|datajoint_import`). NOTE: differs from "
-            "`code_graph.py`'s exit 5 (heuristic refusal); see `comparison`."
-        ),
-        "6": (
-            "refused unsafe request (e.g., write method invocation, raw SQL)."
-        ),
-        "7": (
-            "query succeeded but --fail-on-empty was set and count == 0. "
-            "Opt-in only; default on empty is exit 0."
-        ),
-    }
+    payload["exit_codes"] = dict(EXIT_CODES)
+    payload["error_kinds"] = dict(ERROR_KINDS)
     payload["payload_envelopes"] = {
         k: list(v) for k, v in PAYLOAD_ENVELOPES.items()
     }
@@ -1360,22 +1579,34 @@ def cmd_info(args: argparse.Namespace) -> int:
     payload["timings_keys"] = list(TIMINGS_KEYS)
     payload["security_profile"] = {
         "read_only": True,
+        "enforcement": (
+            "Before any Spyglass or --import module is imported, DataJoint's "
+            "Connection.query is replaced: only SELECT / SHOW / DESCRIBE / "
+            "EXPLAIN reach the server. Table.insert is a no-op while a module "
+            "is being imported, so Lookup contents and entries.yaml are not "
+            "loaded; the count of skipped inserts goes to stderr."
+        ),
         "writes_refused": [
             "insert",
             "insert1",
+            "update1",
             "delete",
             "delete_quick",
             "drop",
             "drop_quick",
             "populate",
             "alter",
+            "CREATE DATABASE / CREATE TABLE at import",
+        ],
+        "not_covered": [
+            "An --import module is arbitrary Python: it can write files or "
+            "open its own database connection.",
+            "Importing Spyglass creates its configured directories if missing.",
+            "Fetching a `filepath@` field can copy the file into the local "
+            "stage and checksum it.",
         ],
         "raw_sql": False,
         "python_eval": False,
-        "import_side_effects": (
-            "Modules named via --import execute their normal Python import "
-            "side effects. The user supplies these names; no eval is provided."
-        ),
         "secrets_policy": (
             "Connection passwords, credentials, and full tracebacks are never "
             "printed. Use scrub_dj_config.py to inspect a DataJoint config."
@@ -1411,10 +1642,8 @@ def cmd_info(args: argparse.Namespace) -> int:
             ),
             "src_root_resolution": (
                 "db_graph adds an installed-package fallback "
-                "(Path(spyglass.__file__).resolve().parent.parent) before "
-                "$SPYGLASS_SRC. code_graph requires --src or $SPYGLASS_SRC. "
-                "Backporting the fallback to a shared helper is a deferred "
-                "follow-up; until then the divergence is intentional."
+                "(located without importing it) before "
+                "$SPYGLASS_SRC. code_graph requires --src or $SPYGLASS_SRC."
             ),
         },
     }
@@ -1615,18 +1844,20 @@ def _emit_db_error(
     message: str,
     src_root: Path | None,
     resolved: _Resolved | None = None,
+    hint: str = "",
 ) -> int:
-    """Print the db_error payload, return exit 5.
+    """Print the db_error payload and return exit 5.
 
-    ``error_kind`` discriminates the failure mode for the LLM:
-    ``datajoint_import`` (DataJoint not installed), ``connection``
-    (refused / lost), ``auth``, ``schema`` (missing table or column),
-    or ``runtime`` (unclassified). When a ``_Resolved`` is supplied,
+    A ``read_only`` refusal uses the ``unsafe`` payload and exit 6 instead.
+    ``error_kind`` is one of ``ERROR_KINDS``. When a ``_Resolved`` is supplied,
     the payload's ``query`` block carries the resolution provenance so
     a follow-up tool call can see *which class* triggered the failure
     rather than just the raw ``--class`` argument.
     """
-    payload = _stamp_envelope("db_error", source_root=src_root)
+    refused = error_kind == "read_only"
+    payload = _stamp_envelope(
+        "unsafe" if refused else "db_error", source_root=src_root
+    )
     payload["db"] = _build_db_envelope() if resolved is not None else None
     query: dict[str, object] = _failure_query_block(args)
     if resolved is not None:
@@ -1643,9 +1874,11 @@ def _emit_db_error(
         "kind": error_kind,
         "message": message,
     }
+    if hint:
+        payload["error"]["hint"] = hint
     payload["timings_ms"] = timer.finalize()
     print(json.dumps(payload))
-    return EXIT_DB
+    return EXIT_UNSAFE if refused else EXIT_DB
 
 
 # ---------------------------------------------------------------------------
@@ -1657,8 +1890,7 @@ class _InvalidQuery(Exception):
     """Field-validation or restriction error before the query reaches DataJoint.
 
     Distinct from ``_ClassResolutionError`` (which fires before we have a
-    table to query) and from ``_DataJointUnavailable`` (which fires when
-    the runtime can't even check the type). ``_InvalidQuery`` means the
+    table to query, or when the module cannot be imported). ``_InvalidQuery`` means the
     class was resolved, the runtime is healthy, but the user-supplied
     query is malformed in a way DataJoint would silently no-op
     (unknown field, blob restriction, etc.). Maps to the ``invalid_query``
@@ -1950,9 +2182,14 @@ def _validate_blob_restrictions(
 
 
 def _validate_fetch_fields(
-    fetch_fields: list[str], heading_names: tuple[str, ...]
+    fetch_fields: list[str],
+    heading_names: tuple[str, ...],
+    heading_attributes: dict,
 ) -> None:
-    """Refuse ``--fields`` entries that don't exist on the heading.
+    """Refuse ``--fields`` entries that are unknown or are attachments.
+
+    Fetching an attachment makes DataJoint write the file into the current
+    directory, so it is not a read-only request.
 
     The ``KEY`` sentinel is always valid (DataJoint expands it to the
     primary key). All other entries must be in ``heading_names``.
@@ -1966,6 +2203,21 @@ def _validate_fetch_fields(
             ),
             unknown_fields=unknown,
             valid_fields=list(heading_names),
+        )
+    attachments = [
+        f
+        for f in fetch_fields
+        if getattr(heading_attributes.get(f), "is_attachment", False)
+    ]
+    if attachments:
+        raise _InvalidQuery(
+            "attachment_fetch_refused",
+            (
+                f"fetch fields {attachments!r} are attachments; fetching one "
+                "writes the file into the current directory. Leave them out "
+                "of --fields, or fetch them from a Python session."
+            ),
+            attachment_fields=attachments,
         )
 
 
@@ -2138,18 +2390,14 @@ def _build_db_envelope() -> dict:
         info["datajoint_version"] = getattr(dj, "__version__", None)
     except Exception:
         pass
-    try:
-        import spyglass
-
-        info["spyglass_version"] = getattr(spyglass, "__version__", None)
-    except Exception:
-        pass
+    # Never import Spyglass just to report its version.
+    info["spyglass_version"] = getattr(
+        sys.modules.get("spyglass"), "__version__", None
+    )
     if info["spyglass_version"] is None:
         try:
-            import importlib.metadata as _md
-
-            info["spyglass_version"] = _md.version("spyglass-neuro")
-        except Exception:
+            info["spyglass_version"] = importlib.metadata.version("spyglass-neuro")
+        except importlib.metadata.PackageNotFoundError:
             pass
     return info
 
@@ -2376,7 +2624,11 @@ def _cmd_find_instance_merge(
     try:
         _validate_restriction_fields(restriction, part_heading_names)
         _validate_blob_restrictions(restriction, part_heading_attrs)
-        _validate_fetch_fields(fetch_fields, tuple(master_heading.names))
+        _validate_fetch_fields(
+            fetch_fields,
+            tuple(master_heading.names),
+            master_heading.attributes,
+        )
     except _InvalidQuery as exc:
         return _emit_invalid_query(
             args=args,
@@ -2610,6 +2862,7 @@ def _cmd_find_instance_setop(
         partner_heading_names: tuple[str, ...] = tuple(
             partner_rel.heading.names
         )
+        partner_heading_attrs = dict(partner_rel.heading.attributes)
         base_heading_attrs = dict(base_rel.heading.attributes)
     except Exception as exc:
         return _emit_db_error(
@@ -2733,7 +2986,11 @@ def _cmd_find_instance_setop(
             sorted(set(base_heading_names) | set(partner_heading_names))
         )
         try:
-            _validate_fetch_fields(fetch_fields, post_join_names)
+            _validate_fetch_fields(
+                fetch_fields,
+                post_join_names,
+                {**partner_heading_attrs, **base_heading_attrs},
+            )
         except _InvalidQuery as exc:
             return _emit_invalid_query(
                 args=args, timer=timer, resolved=base, exc=exc,
@@ -2743,7 +3000,9 @@ def _cmd_find_instance_setop(
         # intersect / except preserve the base's heading. Validate
         # fetch fields against the base.
         try:
-            _validate_fetch_fields(fetch_fields, base_heading_names)
+            _validate_fetch_fields(
+                fetch_fields, base_heading_names, base_heading_attrs
+            )
         except _InvalidQuery as exc:
             return _emit_invalid_query(
                 args=args, timer=timer, resolved=base, exc=exc,
@@ -3222,12 +3481,13 @@ def _handle_resolve(
         return _emit_not_a_table(
             args=args, timer=timer, exc=exc, src_root=src_root_used
         )
-    except _DataJointUnavailable as exc:
+    except _ImportFailed as exc:
         return _emit_db_error(
             args=args,
             timer=timer,
-            error_kind="datajoint_import",
-            message=f"DataJoint is not importable: {exc.original}",
+            error_kind=exc.kind,
+            message=exc.message,
+            hint=exc.hint,
             src_root=src_root_used,
         )
     except _ClassNotFound as exc:
@@ -3588,11 +3848,7 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
 
     # Parse user input BEFORE anything that imports Spyglass or
     # DataJoint. Malformed --key / --key-json / --fields are detected
-    # synchronously, with no cold Spyglass init cost — the entire
-    # invalid_query path stays under ~10 ms even on a slow interpreter.
-    # ``_select_src_root`` is intentionally NOT called here because its
-    # installed-package fallback does ``import spyglass``; resolving it
-    # eagerly would defeat the parser-fast-path discipline.
+    # synchronously, with no cold Spyglass init cost.
     try:
         restriction = _parse_key_args(args.key, args.key_json)
         fetch_fields = _parse_fields_arg(args.fields)
@@ -3605,8 +3861,6 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
             src_root=None,
         )
 
-    # Resolve src_root (may import spyglass for the installed-package
-    # fallback) and resolve the class.
     src_root_used = _select_src_root(args.src)
 
     # Merge-aware lookup branches off here. The merge handler shares
@@ -3683,7 +3937,7 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
     try:
         _validate_restriction_fields(restriction, heading_names)
         _validate_blob_restrictions(restriction, heading_attributes)
-        _validate_fetch_fields(fetch_fields, heading_names)
+        _validate_fetch_fields(fetch_fields, heading_names, heading_attributes)
     except _InvalidQuery as exc:
         return _emit_invalid_query(
             args=args,
@@ -3767,9 +4021,11 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
 def _classify_dj_error(exc: BaseException) -> str:
     """Map a DataJoint / pymysql exception to a stable ``error.kind``.
 
-    The discriminator promised by ``info --json``: ``connection`` /
-    ``auth`` / ``schema`` / ``datajoint_import``. Falls back to a
-    generic ``runtime`` for anything we cannot classify.
+    Returns ``read_only`` / ``config`` / ``auth`` / ``connection`` /
+    ``schema``, or ``runtime`` for anything we cannot classify.
+
+    A guard refusal is searched for along the whole exception chain because
+    DataJoint re-raises it as its own error (e.g. "could not be created").
 
     Auth-message check goes BEFORE the class-name check because pymysql
     raises ``OperationalError("(1045, 'Access denied...')")`` for
@@ -3778,6 +4034,11 @@ def _classify_dj_error(exc: BaseException) -> str:
     of credential review). Message-text wins on the auth path; the
     class-name list is the second-pass guard for true network failures.
     """
+    for cause in _exception_chain(exc):
+        if hasattr(cause, "blocked"):
+            return "read_only"
+        if isinstance(cause, _ImportFailed):
+            return cause.kind
     name = type(exc).__name__
     msg = str(exc).lower()
     if name == "AccessError" or "access denied" in msg:
@@ -3797,8 +4058,6 @@ def _scrub_secrets(text: str) -> str:
     of the connection string (especially ``OperationalError`` from
     pymysql). Replace anything that looks like ``user:password@host``.
     """
-    import re
-
     # Replace `name:secret@host` with `name:***@host`.
     text = re.sub(r"([\w\-.]+):[^@\s]+@", r"\1:***@", text)
     # Replace bare-password mentions.
@@ -3821,6 +4080,27 @@ def main() -> int:
     args = parser.parse_args()
     if args.cmd == "info":
         return cmd_info(args)
+    # Inside a paper export Spyglass logs every fetch to the export tables;
+    # a lookup made with this script is not part of the paper.
+    os.environ.pop("SPYGLASS_EXPORT_ID", None)
+    try:
+        return _dispatch(parser, args)
+    except Exception as exc:
+        # The contract is one JSON document; a traceback could also show
+        # connection details.
+        return _emit_db_error(
+            args=args,
+            timer=_Timer(),
+            error_kind=_classify_dj_error(exc),
+            message=_scrub_secrets(f"{type(exc).__name__}: {exc}"),
+            src_root=None,
+        )
+
+
+def _dispatch(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> int:
+    """Check cross-flag rules argparse cannot express, then run the command."""
     if args.cmd == "describe":
         return cmd_describe(args)
     if args.cmd == "path":

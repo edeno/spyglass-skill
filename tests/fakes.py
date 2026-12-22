@@ -82,10 +82,11 @@ class FakeHeading:
 
 
 class _FakeAttribute:
-    """Tiny stand-in for ``datajoint.heading.Attribute`` — only ``.type``."""
+    """Tiny stand-in for ``datajoint.heading.Attribute``."""
 
     def __init__(self, type_str: str) -> None:
         self.type = type_str
+        self.is_attachment = type_str.startswith("attach")
 
 
 class FakeRelation:
@@ -374,6 +375,11 @@ def build_fake_datajoint_sandbox(target: Path) -> Path:
       the error-classification path can be exercised by raising those
       exceptions from a synthetic class's fetch.
 
+    * ``dj.conn().query(sql)`` appends ``sql`` to the file named by
+      ``$FAKE_SQL_LOG``, standing in for the server, and
+      ``Table.insert`` appends ``INSERT``. ``dj.conn()`` prompts when
+      ``dj.config`` has no password, as DataJoint does.
+
     The fake intentionally provides no real DB connection. Synthetic
     test classes implement ``__and__`` / ``__len__`` / ``fetch`` /
     ``heading`` directly via :class:`FakeRelation`.
@@ -393,16 +399,16 @@ def build_fake_datajoint_sandbox(target: Path) -> Path:
                 Part,
             )
             from datajoint import errors
+            from datajoint.connection import conn
 
             __version__ = "0.fake"
 
             # Mirrors the surface ``_build_db_envelope`` pulls from. The
-            # config values here are deliberately scrub-friendly (no
-            # passwords) and match what an LLM would expect to see in a
-            # provenance block.
+            # password must never appear in a payload.
             config = {
                 "database.host": "fake-host.example",
                 "database.user": "fake-user",
+                "database.password": "fake-password",
                 "database.prefix": "fake_prefix_",
             }
 
@@ -444,14 +450,6 @@ def build_fake_datajoint_sandbox(target: Path) -> Path:
             _TABLE_GRAPH = {}
 
 
-            def conn():
-                return _ConnSentinel()
-
-
-            class _ConnSentinel:
-                pass
-
-
             class FreeTable:
                 def __init__(self, _conn, full_table_name):
                     self.full_table_name = full_table_name
@@ -472,13 +470,54 @@ def build_fake_datajoint_sandbox(target: Path) -> Path:
             '''
         )
     )
+    (pkg / "connection.py").write_text(
+        textwrap.dedent(
+            '''
+            """Connection stand-in that records the SQL it is asked to run."""
+            import os
+            from getpass import getpass
+
+
+            def _record(sql):
+                with open(os.environ["FAKE_SQL_LOG"], "a") as log:
+                    print(sql, file=log)
+
+
+            class Connection:
+                def query(self, query, args=(), **kwargs):
+                    _record(query)
+
+
+            def conn():
+                import datajoint
+
+                if datajoint.config.get("database.password") is None:
+                    getpass("Please enter DataJoint password: ")
+                return Connection()
+            '''
+        )
+    )
+    (pkg / "table.py").write_text(
+        textwrap.dedent(
+            '''
+            """Table base with the insert method the read-only guard wraps."""
+            from datajoint.connection import _record
+
+
+            class Table:
+                def insert(self, rows, **kwargs):
+                    _record("INSERT")
+            '''
+        )
+    )
     (pkg / "user_tables.py").write_text(
         textwrap.dedent(
             '''
             """User-table base classes used for the predicate check."""
+            from datajoint.table import Table
 
 
-            class UserTable:
+            class UserTable(Table):
                 """Tagging base — subclassed by synthetic test classes."""
 
 
