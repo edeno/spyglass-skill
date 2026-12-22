@@ -71,6 +71,12 @@ jobs:
         working-directory: spyglass-skill
         run: ./scripts/validate_all.sh
 
+      - name: Config-scrubbing and environment-check tests
+        working-directory: spyglass-skill
+        run: |
+          pip install pytest packaging
+          pytest -q tests/test_scrub_dj_config.py tests/test_verify_spyglass_env.py
+
       - name: JSON sanity check
         working-directory: spyglass-skill
         run: |

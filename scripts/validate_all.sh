@@ -66,15 +66,10 @@ fi
 
 PY="${PYTHON_ENV:-python3}"
 
-# Baseline: 3 size warnings (long reference files that have already been
-# split as far as the topic structure allows). All known multi-version
-# ambiguity is resolved at file scope via `<!-- pipeline-version: vN -->`
-# markers in the affected references; new ambiguity warnings are
-# fail-loud signals to fix, not noise to baseline away. Bump only when a
-# legitimate new size warning lands or when the maintainer consciously
-# accepts a new ambiguity case (and document why in the commit).
-if ! [[ " ${VALIDATOR_ARGS[*]} " == *" --baseline-warnings "* ]]; then
-    VALIDATOR_ARGS+=("--baseline-warnings" "3")
+# No warnings are accepted by default. If one has to stay, raise the number
+# here and say why in the commit.
+if ! [[ " ${VALIDATOR_ARGS[*]:-} " == *" --baseline-warnings "* ]]; then
+    VALIDATOR_ARGS+=("--baseline-warnings" "0")
 fi
 
 echo "============================================================"
