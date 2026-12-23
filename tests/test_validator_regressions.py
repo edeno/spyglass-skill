@@ -1187,6 +1187,11 @@ def fixture_insert_key_changed_after_assignment(src_root):
             key.pop("nwb_file_name")
             LinearizationSelection.insert1(key)
             """,
+        "updated with |=": """
+            key = {"nwb_file_name": f}
+            key |= other
+            LinearizationSelection.insert1(key)
+            """,
         "loop target": """
             key = {"nwb_file_name": f}
             for key in rows:

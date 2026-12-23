@@ -229,6 +229,7 @@ def test_scrub_masks_list_under_sensitive_key(scrub_module):
         ("host=h;user=u;PWD=a b;db=x", "host=h;user=u;PWD=***MASKED***;db=x"),
         ("DB_PASSWORD=abc", "DB_PASSWORD=***MASKED***"),
         ("Bearer abc.def", "Bearer ***MASKED***"),
+        ("https://abc123@example.org/x", "https://***MASKED***@example.org/x"),
         # No password in any of these.
         ("https://example.org:8080/path", "https://example.org:8080/path"),
         ("someone@example.org", "someone@example.org"),
@@ -245,9 +246,17 @@ def test_scrub_masks_password_inside_values(scrub_module, value, expected):
 
 def test_scrub_masks_name_value_pairs(scrub_module):
     """The secret's name can sit in a sibling field."""
-    config = [{"name": "password", "value": "abc"}, {"name": "host", "value": "db"}]
+    config = [
+        {"name": "password", "value": "abc"},
+        {"Name": "password", "Value": "abc"},
+        {"name": "host", "value": "db"},
+    ]
+    assert scrub_module.scrub({"custom": {"items": [{"key": "pwd", "value": "abc"}]}}) == {
+        "custom": {"items": [{"key": scrub_module.MASKED, "value": scrub_module.MASKED}]}
+    }
     assert scrub_module.scrub(config) == [
         {"name": "password", "value": scrub_module.MASKED},
+        {"Name": "password", "Value": scrub_module.MASKED},
         {"name": "host", "value": "db"},
     ]
 

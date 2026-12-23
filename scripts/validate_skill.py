@@ -1152,6 +1152,9 @@ def _changes_after_assignment(name, tree):
         elif isinstance(node, ast.arg):
             if node.arg == name:
                 return True
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == name:
+                return True
         elif isinstance(node, ast.Attribute):
             if (
                 isinstance(node.value, ast.Name)

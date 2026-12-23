@@ -5,8 +5,8 @@ Reads `dj_local_conf.json` or `~/.datajoint_config.json` and emits the
 same JSON with these values masked: anything under a key whose name looks
 like a secret (see ``is_sensitive_key``), the ``value`` of a
 ``{"name": "password", "value": ...}`` pair, and, under any key, the secret
-in ``user:password@host``, ``password=...`` and ``Bearer ...`` strings. Host,
-user, port, and directory paths are preserved.
+in ``user:password@host``, ``https://token@host``, ``password=...`` and
+``Bearer ...`` strings. Host, user, port, and directory paths are preserved.
 
 Masking goes by name, so a bare secret stored under a neutral name
 (``"note"``) is not recognized.
@@ -68,6 +68,8 @@ _ASSIGNMENT_RE = re.compile(
     r"((?:pass(?:word|wd|phrase|code)?|pwd|secret|token|key|sig(?:nature)?)\w*\s*=\s*)[^&;]+",
     re.IGNORECASE,
 )
+# `https://token@host`: a lone token before the "@".
+_SCHEME_TOKEN_RE = re.compile(r"((?:https?|ftps?)://)[^\s:/@]+@", re.IGNORECASE)
 _BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+\S+", re.IGNORECASE)
 
 EXIT_CODES = {
@@ -122,12 +124,14 @@ def scrub(value):
     """
     if isinstance(value, dict):
         # {"name": "password", "value": "..."}: the name is in another field.
-        named = value.get("name")
-        named_secret = isinstance(named, str) and is_sensitive_key(named)
+        named_secret = any(
+            key.lower() in ("name", "key") and isinstance(item, str) and is_sensitive_key(item)
+            for key, item in value.items()
+        )
         return {
             key: MASKED
             if item not in (None, "")
-            and (is_sensitive_key(key) or (named_secret and key == "value"))
+            and (is_sensitive_key(key) or (named_secret and key.lower() == "value"))
             else scrub(item)
             for key, item in value.items()
         }
@@ -141,6 +145,7 @@ def scrub(value):
 def _scrub_string(text: str) -> str:
     text = _SCHEME_PASSWORD_RE.sub(rf"\1:{MASKED}@", text)
     text = _URL_PASSWORD_RE.sub(rf"\1:{MASKED}@", text)
+    text = _SCHEME_TOKEN_RE.sub(rf"\1{MASKED}@", text)
     text = _ASSIGNMENT_RE.sub(rf"\1{MASKED}", text)
     return _BEARER_RE.sub(rf"\1 {MASKED}", text)
 
