@@ -185,8 +185,10 @@ keys and no `merge_*` methods:
 
 ## Import merge masters before cascade-deleting upstream keys
 
-A cascade can only follow tables whose Python classes are imported, and
-`spyglass.common` does not import the merge masters. Deleting from `Nwbfile`,
+Spyglass checks permissions through its own table graph, which only knows
+imported classes, and `spyglass.common` does not import the merge masters.
+**The delete itself reaches every dependent table in the database, imported or
+not**, so a missing import protects nothing. Deleting from `Nwbfile`,
 `Session` or `IntervalList` without them can raise `NetworkXError: The node ...
 is not in the digraph` or `ValueError: ... not found in graph. Please import
 this table and rerun`. Import them first, plus any lab module that extends a
@@ -204,8 +206,9 @@ When describing a cascade, include the merge hop: `LFPV1 → LFPOutput.LFPV1 →
 LFPBandSelection → LFPBandV1`.
 
 `DataJointError: Attempt to delete part table ... before deleting from its
-master` means the delete started at a part row. Start from the master instead;
-see [Deletion](#deletion).
+master` means the delete started at a part row, or that `super_delete` was called on a
+source row that has a merge entry. Start from the master instead; see
+[Deletion](#deletion).
 
 ## Finding and fetching methods
 
@@ -284,8 +287,7 @@ Tell the user, and do not switch to `super_delete`, `force_permission` or
 `delete_quick`. The options are in
 [destructive_operations.md](destructive_operations.md#merge-table-deletes).
 
-`merge_delete_parent(restriction, dry_run=True)` also targets the source rows and
-skips the team-permission check. Avoid `dry_run=False`: it can fail after the
+`merge_delete_parent(restriction, dry_run=True)` also targets the source rows. Avoid `dry_run=False`: it can fail after the
 merge rows are gone and leave the source rows. Delete the source row instead.
 
 ### Population

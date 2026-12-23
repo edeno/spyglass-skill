@@ -90,7 +90,8 @@ to the prompt.
 
 ### `super_delete(warn=True, *args, **kwargs)`
 
-Goes straight to DataJoint's delete: no team check and no file cleanup, so
+Goes straight to DataJoint's delete: no team check and no file cleanup (except on
+a merge master, where both still run), so
 analysis files and their tracking rows stay behind. Admin cleanup only, on
 explicit request. Reclaiming the files is covered in
 [destructive_operations.md § When a user explicitly asks to bypass](destructive_operations.md#when-a-user-explicitly-asks-to-bypass).
@@ -153,8 +154,8 @@ form as admin cleanup: show the dry-run result and confirm first.
 
 ### `get_params_blob_from_key(key, default="default") -> dict`
 
-Returns the params blob a key points to. If the name is not in the table it
-returns the `default` entry, so check that the row exists when the name matters.
+Returns the params blob a key points to. It uses the `default` entry only when the
+key has no name; an unknown name raises.
 
 ```python
 TrodesPosParams().get_params_blob_from_key({"trodes_pos_params_name": "default"})

@@ -102,9 +102,9 @@ Step 3 adds everything upstream of the recorded rows. A file that links to other
 
 6. **Validate again** with the loop from step 2, and check that `fetch_nwb()` still loads one of the files.
 
-The edit fixes sex and species codes, missing age, weight units, float16 data, missing table IDs, and the missing `source_script` file name, then updates the stored checksum. It does not fix unused cached extension specs, old multi-LED `SpatialSeries` layouts, or other errors from `pynwb.validate`.
+The edit gives files that share an `object_id` new ones, and fixes sex and species codes, missing age, weight units, float16 data, missing table IDs, and the missing `source_script` file name, then updates the stored checksum. It does not fix unused cached extension specs, old multi-LED `SpatialSeries` layouts, or other errors from `pynwb.validate`.
 
-**If it stops with an error, the current file may be partly edited and its checksum out of date.** Restore that file from the copy before doing anything else. Two causes:
+**If it stops with an error, the current file may be partly edited and its checksum out of date.** Restore that file from the copy before doing anything else, then check that `fetch_nwb()` loads it. If it fails the checksum, the file had already been given a new `object_id`, and an admin has to reset the stored checksum. Two causes:
 
 - `Unexpected value for sex` or a species message: the stored value isn't one it can convert.
 - `The truth value of an array with more than one element is ambiguous`: the file has more than one experimenter, which the name formatting step can't handle. Stop and tell the user this is an upstream bug. Names in files with one experimenter are also left unchanged.

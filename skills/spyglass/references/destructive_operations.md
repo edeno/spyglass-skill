@@ -22,23 +22,43 @@ Inspect, show, confirm, act, verify, in that order. Show and act belong in diffe
 **1. Inspect.** Nothing here writes.
 
 ```python
+import datajoint as dj
+from datajoint.utils import get_master
 from spyglass.common.common_nwbfile import schema as nwb_schema
+
+
+def preview_delete(target):
+    """Count the rows that target.delete() would remove, per table. Only reads."""
+    conn = target.connection
+    for name in dj.list_schemas():      # include custom and colleagues' schemas
+        dj.Schema(name, create_schema=False, create_tables=False)
+    conn.dependencies.load(force=True)
+    found, todo = {}, [(target.full_table_name, target.fetch("KEY"))]
+    while todo:
+        name, keys = todo.pop()
+        seen = found.setdefault(name, set())
+        new = [k for k in keys if tuple(k.values()) not in seen]
+        if not new:
+            continue
+        seen.update(tuple(k.values()) for k in new)
+        table = dj.FreeTable(conn, name) & new
+        for child, fk in table.children(as_objects=True, foreign_key_info=True):
+            renamed = {c: p for c, p in fk["attr_map"].items() if c != p}
+            rows = child & table.proj(**renamed)
+            todo.append((child.full_table_name, rows.fetch("KEY")))
+            master = get_master(child.full_table_name)
+            if master:                  # a part row takes its master, e.g. a merge entry
+                above = dj.FreeTable(conn, master) & rows.proj()
+                todo.append((master, above.fetch("KEY")))
+    return {name: len(rows) for name, rows in found.items() if rows}
+
 
 target = Table() & key
 print("ignored key fields:", set(key) - set(target.heading.names))  # must be empty
 print(len(target), "rows")
 print(target.fetch(as_dict=True, limit=5))
-
-# Downstream rows. load_shared_schemas() matters: descendants() only sees loaded schemas.
-target.load_shared_schemas()
-keys = target.fetch("KEY")
-for child in target.descendants(as_objects=True):
-    if child.full_table_name == target.full_table_name:
-        continue
-    if set(target.primary_key) <= set(child.heading.names):
-        print(child.full_table_name, len(child & keys))
-    else:  # key renamed, or behind a merge table: count it by its own key
-        print(child.full_table_name, "not countable from this key")
+for name, n in preview_delete(target).items():
+    print(n, name)
 
 # Files that the delete will also remove from disk
 for store in ("raw", "analysis"):
@@ -48,10 +68,12 @@ for store in ("raw", "analysis"):
 
 - **An ignored key field** means the restriction is wider than it looks: DataJoint drops dict fields the table doesn't have. Fix the key first.
 - **Zero rows** means the key is wrong. Stop. **More rows than expected** also means stop and ask.
+- **Use `preview_delete`, not `Table.descendants()`.** `descendants()` stops at a merge table's part, but the delete goes on through the merge master to linearization, ripple, decoding and custom tables. It also takes the whole group when one member goes, so another session's results can be in the list.
+- **It only sees schemas this account can read.** An admin sees everything. For anyone else, rows in a hidden schema make the delete fail and roll back. On a large database the preview can take minutes.
 - **The file preview is not optional.** After the row delete, `.delete()` on a `SpyglassMixin` table physically removes *every* unused tracked file in the common raw and analysis stores, lab-wide (`cautious_delete.py`, `CautiousDeleteMixin.cautious_delete`). Files released by this delete go too. If the list holds files the user doesn't recognize, stop and ask whoever runs the database.
 - `delete(dry_run=True)` is not a preview: it returns `None`. `cautious_delete(dry_run=True)` returns only the unused-file lists, never the rows.
 
-**2. Show.** In one message: the table and restriction, row count, sample rows, downstream tables with counts (and which could not be counted), files, and the exact call you propose. `target.get_table_storage_usage(human_readable=True)` adds disk size if the table has `analysis_file_name`; on other tables it reports 0 regardless.
+**2. Show.** In one message: the table and restriction, row count, sample rows, the `preview_delete` counts, files, and the exact call you propose. `target.get_table_storage_usage(human_readable=True)` adds disk size if the table has `analysis_file_name`; on other tables it reports 0 regardless.
 
 **3. Confirm.** Wait for a clear yes to that specific call ("yes, delete", "go ahead"). Silence, hedging, or a bare "ok" with no sign the user read the preview is not confirmation; ask again and name the call.
 
@@ -86,7 +108,7 @@ merge_key = part.fetch1("KEY")                 # raises unless exactly one row
 
 This removes the merge entry and leaves the source row (e.g. `TrodesPosV1`). Resolve `SpikeSortingOutput` IDs as described in [merge_methods.md](merge_methods.md); a session filter misses v1 sorts.
 
-- **`TypeError: ... unexpected keyword argument 'force_parts'`**: nothing was deleted. It is a bug in Spyglass, still on `master` in December 2026, so upgrading may not help. Tell the user, and suggest they report it with the traceback and their Spyglass and DataJoint versions. Don't switch to `super_delete`, `force_permission`, or `delete_quick`. If only the merge entry should go, it has to wait for a fix; until then, make sure nobody populates with its `merge_id`.
+- **`TypeError: ... unexpected keyword argument 'force_parts'`**: nothing was deleted. It is a bug in Spyglass, and upgrading may not help. Tell the user, and suggest they report it with the traceback and their Spyglass and DataJoint versions. Don't switch to `super_delete`, `force_permission`, or `delete_quick`. If only the merge entry should go, the safe course is to wait for a fix and make sure nobody populates with its `merge_id`.
 - **The source result should go too**: delete the source row, e.g. `(TrodesPosV1 & source_key).delete()`, through the full workflow. The cascade takes the merge entry and everything downstream of it.
 - **Avoid `merge_delete_parent(..., dry_run=False)`.** It can stop with `AttributeError: 'FreeTable' object has no attribute 'cautious_delete'` after the merge rows are gone, leaving the source rows. Its dry run can also list a whole source table when the restriction names a field the part lacks. Delete the source row instead.
 
@@ -95,9 +117,10 @@ This removes the merge entry and leaves the source row (e.g. `TrodesPosV1`). Res
 `target = Nwbfile() & {"nwb_file_name": f}` is the root of everything for a session. One `.delete()` cascades through every pipeline, including merge entries. Import the merge masters first ([merge_methods.md](merge_methods.md#import-merge-masters-before-cascade-deleting-upstream-keys)) and run the workflow above. In addition to step 5, check that no merge master was left without a part:
 
 ```python
+# Run before and after: the numbers should not go up
 for Master in (LFPOutput, PositionOutput, SpikeSortingOutput,
                LinearizedPositionOutput, DecodingOutput):
-    print(Master.__name__, len(Master() - Master().parts(as_objects=True)))  # 0
+    print(Master.__name__, len(Master() - Master().parts(as_objects=True)))
 ```
 
 `insert_sessions(..., reinsert=True)` performs this same delete with the prompt turned off. Inspect and confirm before running it.
@@ -130,9 +153,14 @@ Enter this section only when the user names `super_delete` or `force_permission=
 - **`(Table & key).delete(force_permission=True)`** skips only the team check. The prompt and file cleanup still run. Prefer this one.
 - **`(Table & key).super_delete()`** also skips file cleanup. It records the bypass in `common_usage.CautiousDelete`; `warn=False` suppresses that record, so leave it on. On a merge master it bypasses nothing, despite its warning: the team check and file cleanup still run.
 
-**Reclaiming files after `super_delete`.** The files and their tracking rows remain. Run the step that was skipped:
+**Reclaiming files after `super_delete`.** The files and their tracking rows remain. What to do depends on what was deleted:
+
+- **A computed row**, such as `TrodesPosV1`: its `AnalysisNwbfile` row is still there and still claims the file, so the snippet below won't list it. Remove the orphaned `AnalysisNwbfile` row first, with the first cleanup in the next section.
+- **A `Nwbfile` or `AnalysisNwbfile` row**: the file is now unused. Run the step that was skipped:
 
 ```python
+from spyglass.common.common_nwbfile import schema as nwb_schema
+
 ext = nwb_schema.external["analysis"]      # "raw" if Nwbfile rows were deleted
 unused = ext.unused().fetch_external_paths()
 print(len(unused), [str(p) for _, p in unused[:20]])
@@ -140,7 +168,7 @@ print(len(unused), [str(p) for _, p in unused[:20]])
 # ext.delete(delete_external_files=True)
 ```
 
-`AnalysisNwbfile().cleanup()` does not reclaim these: it still counts them as tracked files.
+`AnalysisNwbfile().cleanup()` does not reclaim the second kind: it still counts them as tracked files.
 
 ## File and orphan cleanup
 
@@ -148,8 +176,8 @@ These act on the whole lab, not on one user's data, so treat them as admin opera
 
 | Call | Removes | Preview |
 | --- | --- | --- |
-| `AnalysisNwbfile().cleanup(dry_run=False)` (the default) | `AnalysisNwbfile` rows nothing references, and `.nwb` files with no tracking row. Blocks analysis inserts database-wide while it runs. | `dry_run=True` logs the plan and returns `None` |
-| `DecodingOutput().cleanup(dry_run=False)` (the default) | **Every** `.nc` and `.pkl` under the analysis directory that decoding tables don't register, including other tools' files | `dry_run=True` logs each path; review all of them |
+| `AnalysisNwbfile().cleanup(dry_run=False)` (the default) | `AnalysisNwbfile` rows nothing references, and `.nwb` files with no tracking row. Includes every team's custom `AnalysisNwbfile` table. Blocks analysis inserts database-wide while it runs. | `dry_run=True` logs counts and sizes, not file names. List the rows with `AnalysisNwbfile().get_orphans()` |
+| `DecodingOutput().cleanup(dry_run=False)` (the default) | **Every** `.nc` and `.pkl` under the analysis directory that has no `DecodingOutput` entry. That includes other tools' files and the results of decoding rows whose merge entry was deleted | `dry_run=True` logs each path. Compare them with `results_path` and `classifier_path` in `ClusterlessDecodingV1` and `SortedSpikesDecodingV1` |
 | `Nwbfile.cleanup(delete_files=...)` | Unused raw tracking rows, plus the files if `True` | None. See below |
 | `Table().delete_orphans(dry_run=False)` | Rows with no children; no team check, no record | `dry_run=True` (the default) returns them |
 
@@ -158,6 +186,8 @@ Deleting a computed row leaves its `AnalysisNwbfile` row and file behind; those 
 `Nwbfile.cleanup` is destructive with either argument. Preview the store, then make **one** call:
 
 ```python
+from spyglass.common.common_nwbfile import schema as nwb_schema
+
 print(nwb_schema.external["raw"].unused().fetch_external_paths())
 # Show, confirm, then:
 # Nwbfile.cleanup(delete_files=True)
@@ -172,7 +202,7 @@ For "what changes if I re-run with new params?", "what cascades if I delete X?",
 1. **The changed row.** Swapping a parameter set means a *new* row under a *new* name; old results stay under the old name. If the branch ends in a merge table, re-populating adds an entry with a new `merge_id`. For a delete: which rows go. For an in-place edit: the key is unchanged, so existing downstream rows now have wrong provenance.
 2. **What must be redone.** For each affected branch, name the selection table to insert into, the computed table to populate, and the merge table that gains an entry, if there is one (ripple and MUA have none). Name tables, not "downstream pipelines".
 3. **What is unaffected.** List sibling and upstream results the user can keep. For a `RippleParameters` swap: `LFPV1`, `LFPBandV1`, position, and spike sorting.
-4. **How to verify the scope.** `Table.descendants()` in a session, or:
+4. **How to verify the scope.** For a delete, `preview_delete` from [step 1](#required-workflow). For structure, use the commands below. They follow foreign keys, so they stop at a merge table's part; run them again from the merge master to see what lies beyond it.
 
    ```bash
    python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" path --down <Class>              # live database
@@ -202,13 +232,9 @@ if new_keys:
 `update1()` is acceptable only when nothing downstream uses the row. Check first; any nonzero count means insert a new row:
 
 ```python
-params = RippleParameters()
-params.load_shared_schemas()
-for child in params.descendants(as_objects=True):
-    if child.full_table_name == params.full_table_name:
-        continue
-    if "ripple_param_name" in child.heading.names:
-        print(child.full_table_name, len(child & {"ripple_param_name": "default_trodes"}))
+# preview_delete is defined in "Required workflow". It only reads.
+preview_delete(RippleParameters() & {"ripple_param_name": "default_trodes"})
+# only the RippleParameters row itself: nothing uses it
 ```
 
 **If a row was already edited in place**, first establish the old values, from a notebook, a colleague, or the source defaults if the row was never customized.

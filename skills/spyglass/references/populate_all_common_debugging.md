@@ -18,17 +18,7 @@ nwb_copy = "my_session_.nwb"       # copy name: "_" before .nwb
 
 ## 2. Get the traceback
 
-The session is already registered, so call the driver directly with the **copy** name:
-
-```python
-from spyglass.common import populate_all_common
-
-populate_all_common(nwb_copy, raise_err=True)
-```
-
-For a first ingest, `insert_sessions(..., raise_err=True)` does the same. Neither rolls back: rows inserted before the failure stay.
-
-To isolate one table, call the method the driver uses:
+Run only the table that `InsertError` names, with the **copy** name:
 
 ```python
 from spyglass.common import PositionSource
@@ -39,6 +29,9 @@ PositionSource().insert_from_nwbfile(nwb_copy, config={})
 - `config` is the merged `{TableName: [rows]}` mapping from the lab's `entries.yaml` and the file's `_spyglass_config.yaml`, with the file's own values winning. Pass the real mapping if either affects this table.
 - Don't use `.make()`: several ingestion tables raise `NotImplementedError` and point to `insert_from_nwbfile`.
 - `PositionSource` also fills `RawPosition`.
+- Once the cause is fixed, the same call fills in the missing rows.
+
+Don't rerun the whole driver (`populate_all_common(nwb_copy, raise_err=True)`) on a partly ingested session. It stops with a duplicate-key error at the first table that already has rows, usually `Session`. For a first ingest, `insert_sessions(..., raise_err=True)` stops at the real error; rows inserted before it stay.
 
 ## 3. Fix the cause
 

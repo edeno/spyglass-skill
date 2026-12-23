@@ -78,7 +78,7 @@ insert_sessions(
 By default errors are logged and ingestion carries on with the next table. A call that returns normally can therefore leave a partial session. Always [inspect afterwards](#inspecting-after-ingestion); [populate_all_common_debugging.md](populate_all_common_debugging.md) covers reading the logged errors.
 
 - `raise_err=True` gives a full traceback, which is best for debugging. It takes priority: no rollback happens.
-- `rollback_on_fail=True` suits a first ingestion, where nothing else depends on the session yet. It skips the permission check and leaves the file's tracking entry behind (see "A different version" under [Common Errors](#common-errors)).
+- `rollback_on_fail=True` suits a first ingestion, where nothing else depends on the session yet. It skips the permission check, still asks `Commit deletes?` (answering "no" leaves the partial session), and leaves the file's tracking entry behind (see "A different version" under [Common Errors](#common-errors)).
 
 ## Inspecting After Ingestion
 
@@ -100,11 +100,7 @@ Compare the counts with what the file should contain. `Session.Experimenter` mat
 
 `reinsert=True` deletes the `Nwbfile` row **without asking**, then ingests again. The delete cascades to everything computed from the session, in every pipeline and for every user, and removes unused tracked files from disk. Treat it as a session-wide delete:
 
-1. **Inspect.** If the file was corrected, check that the correction is in the original file, not the `_` copy, which gets overwritten. [Import the merge masters](merge_methods.md#import-merge-masters-before-cascade-deleting-upstream-keys) so the cascade can follow them, and stay in that Python session. Then count what depends on the session, as in [destructive_operations.md § Required workflow](destructive_operations.md#required-workflow), with `Nwbfile() & {"nwb_file_name": nwb_copy_file_name}` as the target. That workflow also lists the files that would be removed. For the table structure alone:
-
-    ```bash
-    python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" path --down Session
-    ```
+1. **Inspect.** If the file was corrected, check that the correction is in the original file, not the `_` copy, which gets overwritten. [Import the merge masters](merge_methods.md#import-merge-masters-before-cascade-deleting-upstream-keys) so the permission check can run, and stay in that Python session. Then count what depends on the session, as in [destructive_operations.md § Required workflow](destructive_operations.md#required-workflow), with `Nwbfile() & {"nwb_file_name": nwb_copy_file_name}` as the target. That workflow also lists the files that would be removed.
 
 2. **Show** the user the counts and files, and say that sorting, curation, and decoding results for the session will be lost.
 3. **Wait for a clear yes** to this specific call.
@@ -127,10 +123,10 @@ What to expect:
 
 - **`FileNotFoundError: File not found`**: the file isn't in the raw directory, or a wildcard matched none or several. The message lists the matches. Check the directory with `python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py" --check base_dir_resolved --check subdirs_exist_writable`.
 - **"... is already in Nwbfile table"** (warning): nothing was done. If the session is complete, carry on. If it needs replacing, follow [Re-ingesting a File](#re-ingesting-a-file).
-- **Partial ingestion**: calling `insert_sessions` again skips the file, so it won't fill the gaps. Find out what is missing and why, fix the cause, then follow [Re-ingesting a File](#re-ingesting-a-file). It is low-risk only if the counts show nothing computed from the session.
+- **Partial ingestion**: calling `insert_sessions` again skips the file, so it won't fill the gaps. Find out what is missing and why. If the cause was in the database, such as a missing `ProbeType`, fix it and [insert each failed table by itself](populate_all_common_debugging.md#2-get-the-traceback), parents first; that deletes nothing. If the file has to change, follow [Re-ingesting a File](#re-ingesting-a-file).
 - **`DuplicateError: Attempted entry in <Table> already exists with different values for ...`** or **`Data acquisition device properties ... do not match`**: the file describes a shared device, probe, or similar row differently from the database. Interactive sessions first ask whether to accept the difference; accepting keeps the database's version. If they are the same item, correct the file or accept. If they are different items, give the new one its own name. Don't delete the existing row, because other sessions use it.
 - **"A different version of X.nwb has already been placed"**, when inserting: DataJoint still has a tracking entry for an earlier file of that name. Usually the session was removed with `super_delete` or `rollback_on_fail`, which leave that entry. If `Nwbfile` has no row for the file, clear the entry as described in [File and orphan cleanup](destructive_operations.md#file-and-orphan-cleanup), then ingest again.
-- **"downloaded but did not pass checksum"**, when fetching: a tracked file was changed on disk. Restore the original if you can; otherwise follow [Re-ingesting a File](#re-ingesting-a-file). Never edit a registered file or remove it with `rm`.
+- **"downloaded but did not pass checksum"**, when fetching: a tracked file was changed on disk. Restore the original if you can. If not, it depends on the file: for the raw `_` copy, follow [Re-ingesting a File](#re-ingesting-a-file). For an analysis file, delete and recompute only the row that owns it, through the [delete workflow](destructive_operations.md#required-workflow); don't re-ingest the session. Never edit a registered file or remove it with `rm`.
 - **`ValueError: Name has unsupported format`**: experimenter names must be `First Last` or `Last, First`. Write three-part names with a comma: `Lee, Kyu Hyun`, not `Kyu Hyun Lee`.
 - **`ValueError: ElementIdentifiers must contain integers`**, when saving a table to an analysis file: the DataFrame's index isn't integer, often because time was made the index. Use `df.reset_index()`.
 - **An `ndx-*` extension can't be imported**: see [Env drift](setup_install.md#env-drift-and-upstream-breakages).

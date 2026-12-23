@@ -126,7 +126,7 @@ id                              # this user's groups
 
 If others can write and this user can't, the directory's group is probably missing from `id`; an admin has to add it.
 
-Subdirectories under `analysis/` and `recording/` belong to whoever first populated them, so others get `EACCES` unless the directory is group-writable. The owner can run `chmod -R g+w <dir>`. If it keeps happening, ask the admin for a lasting fix, such as a scheduled job that resets group permissions. No Spyglass helper repairs permission bits; `Nwbfile().cleanup()` in particular deletes files.
+Subdirectories under `analysis/` and `recording/` belong to whoever first populated them, so others get `EACCES` unless the directory is group-writable. The owner can run `chmod -R g+w <dir>`. If it keeps happening, ask the admin for a lasting fix, such as a scheduled job that resets group permissions. No Spyglass helper repairs permission bits; `Nwbfile.cleanup()` in particular removes file-tracking rows, and files if asked.
 
 **3. `LabMember.LabMemberInfo` onboarding.** Deletes need the DataJoint user to be linked to a lab member:
 
