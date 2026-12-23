@@ -1139,6 +1139,36 @@ def _singular_plural_near_miss(key: str, fields: set) -> str | None:
     return None
 
 
+def _changes_after_assignment(name, tree):
+    """True if ``name`` can hold something other than its last ``= {...}``.
+
+    That is the case when it is also a loop target or a function parameter,
+    or is changed in place.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.For, ast.comprehension)):
+            if any(isinstance(t, ast.Name) and t.id == name for t in ast.walk(node.target)):
+                return True
+        elif isinstance(node, ast.arg):
+            if node.arg == name:
+                return True
+        elif isinstance(node, ast.Attribute):
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == name
+                and node.attr in ("pop", "popitem", "update", "setdefault", "clear")
+            ):
+                return True
+        elif isinstance(node, ast.Subscript):
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == name
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+            ):
+                return True
+    return False
+
+
 def _spread_keys(dict_node, tree, before_line, alias_map, idx, version):
     """Field names carried by the ``**`` spreads in ``dict_node``.
 
@@ -1163,7 +1193,7 @@ def _spread_keys(dict_node, tree, before_line, alias_map, idx, version):
                     for t in n.targets
                 )
             ]
-            if not assigns:
+            if not assigns or _changes_after_assignment(value.id, tree):
                 return None
             source, returned_by = max(assigns, key=lambda n: n.lineno).value, None
             # Unwrap a one-argument helper such as `_one(...)`.
@@ -1242,11 +1272,22 @@ def check_merge_session_filters(src_root, results):
                 args = node.args[:1] + [
                     k.value for k in node.keywords if k.arg == "restriction"
                 ]
-                if not args or not isinstance(args[0], ast.Dict):
+                if not args:
                     continue
-                fields = {
-                    k.value for k in args[0].keys if isinstance(k, ast.Constant)
-                } & _SESSION_FIELDS
+                if isinstance(args[0], ast.Name):
+                    keys = _spread_keys(
+                        ast.Dict(keys=[None], values=[args[0]]),
+                        tree, node.lineno, alias_map, idx, None,
+                    ) or set()
+                elif isinstance(args[0], ast.Dict):
+                    keys = {
+                        k.value for k in args[0].keys if isinstance(k, ast.Constant)
+                    }
+                else:
+                    continue
+                if keys - _SESSION_FIELDS:
+                    continue  # narrowed to one pipeline on purpose
+                fields = keys
                 master = resolved[0]
                 skipped = []
                 for rec in idx.schema_records(master):
@@ -1298,7 +1339,11 @@ def check_insert_key_shape(src_root, results):
                     continue
                 if not node.args:
                     continue
-                if any(k.arg == "ignore_extra_fields" for k in node.keywords):
+                if any(
+                    k.arg == "ignore_extra_fields"
+                    and not (isinstance(k.value, ast.Constant) and k.value.value is False)
+                    for k in node.keywords
+                ):
                     continue
                 resolved = resolve_receiver(node, alias_map)
                 if resolved is None:

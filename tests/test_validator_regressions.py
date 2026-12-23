@@ -1179,6 +1179,46 @@ def fixture_insert1_spread_kwargs(src_root):
     return False
 
 
+def fixture_insert_key_changed_after_assignment(src_root):
+    """A name that is rebound or changed in place is not followed."""
+    cases = {
+        "popped": """
+            key = {"pos_merge_id": m, "nwb_file_name": f}
+            key.pop("nwb_file_name")
+            LinearizationSelection.insert1(key)
+            """,
+        "loop target": """
+            key = {"nwb_file_name": f}
+            for key in rows:
+                LinearizationSelection.insert1(key)
+            """,
+        "parameter": """
+            key = {"nwb_file_name": f}
+            def add(key):
+                LinearizationSelection.insert1(key)
+            """,
+    }
+    control = """
+            key = {"nwb_file_name": f}
+            LinearizationSelection.insert1(key, ignore_extra_fields=False)
+            """
+    for label, body in {**cases, "control": control}.items():
+        md = _write_md(
+            "<!-- pipeline-version: v1 -->\n# Test\n\n```python\n"
+            "from spyglass.linearization.v1.main import LinearizationSelection\n"
+            + textwrap.dedent(body) + "```\n"
+        )
+        with _with_md_files(md):
+            results = v.ValidationResult()
+            v.check_insert_key_shape(src_root, results)
+        warned = any("LinearizationSelection" in w for w in results.warnings)
+        if warned != (label == "control"):
+            print(f"  [FAIL] {label}: warned={warned}: {results.warnings}")
+            return False
+    print("  [ok] key-shape: rebound or changed variables are not followed")
+    return True
+
+
 def fixture_insert1_diamond_projection(src_root):
     """Diamond inheritance where sibling parents project the same ancestor
     must correctly apply BOTH renames.
@@ -3165,6 +3205,19 @@ def fixture_merge_session_filter_skips_sources(src_root):
     )
 
 
+def fixture_merge_session_filter_in_a_variable(src_root):
+    """The usual form in the references: the key is built first."""
+    results = _warnings_for("""
+    from spyglass.spikesorting.spikesorting_merge import SpikeSortingOutput
+    key = {"nwb_file_name": nwb_file}
+    SpikeSortingOutput.merge_restrict(key)
+""", v.check_merge_session_filters, src_root)
+    return _assert_warn_contains(
+        results, "silently skips ['CurationV1']",
+        "merge filter: a key held in a variable is followed",
+    )
+
+
 def fixture_merge_session_filter_ok_when_all_parts_have_field(src_root):
     """Every PositionOutput part carries `nwb_file_name`."""
     results = _warnings_for("""
@@ -3199,6 +3252,7 @@ FIXTURES = [
     fixture_spread_carries_foreign_fields,
     fixture_explicit_selection_key_ok,
     fixture_merge_session_filter_skips_sources,
+    fixture_merge_session_filter_in_a_variable,
     fixture_merge_session_filter_ok_when_all_parts_have_field,
     fixture_lazy_module_exports,
     fixture_folded_description_measured_in_full,
@@ -3256,6 +3310,7 @@ FIXTURES = [
     fixture_insert1_extraneous_field,
     fixture_insert1_proj_renamed_ok,
     fixture_insert1_spread_kwargs,
+    fixture_insert_key_changed_after_assignment,
     fixture_insert1_unknown_class,
     fixture_insert1_diamond_projection,
     fixture_singular_plural_hint_added,

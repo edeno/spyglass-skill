@@ -17,6 +17,8 @@ parity with the sibling test file but not consumed by every fixture
 (synthetic trees stand in for real Spyglass for most assertions).
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import subprocess
@@ -3123,6 +3125,11 @@ def fixture_index_child_inherits_only_parent_primary_key(src_root: Path) -> bool
                     -> Parent
                     -> Grand.proj(other_grand='grand_id')
                     """
+                class RenamesSecondary:
+                    definition = """
+                    -> Parent.proj(old_note='parent_note')
+                    ---
+                    """
             ''',
         })
         idx = _import_index().scan(tmp)
@@ -3130,6 +3137,7 @@ def fixture_index_child_inherits_only_parent_primary_key(src_root: Path) -> bool
             "Parent": {"parent_id", "grand_id", "parent_note"},
             "AboveDivider": {"parent_id", "child_id", "child_note"},
             "BelowDivider": {"child_id", "parent_id", "other_grand"},
+            "RenamesSecondary": {"parent_id"},
         }
         for name, want in expected.items():
             for method in (idx.fields_for, idx.insert_fields_for):

@@ -401,7 +401,8 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
         """Fields ``edge`` adds to ``child``: the parent's primary key, renamed.
 
         ``renames`` is {new: old} per the FKEdge contract, so ``old`` is
-        dropped and ``new`` added.
+        dropped and ``new`` added. A projection can also name secondary
+        attributes; those never reach the child, so they are left out.
         """
         parent = self._parent_record(child, edge, version)
         if parent is None:
@@ -409,7 +410,9 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
         parent_pk = self._primary_key(parent, version, seen)
         if parent_pk is None:
             return None
-        renames = edge.renames_dict()
+        renames = {
+            new: old for new, old in edge.renames_dict().items() if old in parent_pk
+        }
         return (parent_pk - set(renames.values())) | set(renames)
 
     def fields_for(
