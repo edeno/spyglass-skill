@@ -2205,7 +2205,7 @@
           "Explains the conflict: one group spanning several shanks has contacts with the same (x, y) position, and SpikeSortingRecording.populate() rejects them",
           "Recommends set_group_by_shank for clusterless / waveform-based pipelines",
           "Notes that set_group_by_electrode_group is only available in the v0 API (spyglass.spikesorting.v0), not in v1",
-          "Warns that `set_group_by_shank` replaces the session's existing sort groups, deleting what was computed from them"
+          "If it tells the user to run `set_group_by_shank`, warns that this replaces the session's existing sort groups, deleting what was computed from them"
         ]
       },
       "files": [],
@@ -2215,7 +2215,7 @@
         "Explains the conflict: one group spanning several shanks has contacts with the same (x, y) position, and SpikeSortingRecording.populate() rejects them",
         "Recommends set_group_by_shank for clusterless / waveform-based pipelines",
         "Notes that set_group_by_electrode_group is only available in the v0 API (spyglass.spikesorting.v0), not in v1",
-        "Warns that `set_group_by_shank` replaces the session's existing sort groups, deleting what was computed from them"
+        "If it tells the user to run `set_group_by_shank`, warns that this replaces the session's existing sort groups, deleting what was computed from them"
       ],
       "expected_refs": {
         "required": [
@@ -3613,7 +3613,7 @@
       "tier": "workflow-position",
       "difficulty": "medium",
       "prompt": "I just finished running the v1 spike sorting pipeline (`SpikeSorting.populate()` worked, no errors). What's next in the chain if I want clusterless decoding?",
-      "expected_output": "Spike sorting is done; clusterless decoding still needs four staged steps before `ClusterlessDecodingV1.populate()` will have work to do. In order:\n\n1. **`CurationV1.insert_curation(...)`** — create an initial curation handle on the spike sorting output. **Mandatory, not optional**: every downstream consumer FKs to a curation row, not directly to `SpikeSorting`. The first curation captures the unsorted starting point; further curation rows can be added later as the labels are refined.\n2. **Surface the curation in the merge wrapper.** Insert the curation key into `SpikeSortingOutput` (the merge master) via `SpikeSortingOutput.insert([curation_key], part_name='CurationV1')`. This is a **separate explicit step** — it does not happen automatically when you create the curation row. Without it, downstream tables that FK to `SpikeSortingOutput` (the merge) cannot see your sort.\n3. **Compute waveform features.** Insert a `WaveformFeaturesParams` row (Spyglass ships defaults), then `UnitWaveformFeaturesSelection.insert1(...)` for each merge entry, then `UnitWaveformFeatures.populate(...)`. This produces the per-spike feature vectors used First check the sorter: clusterless decoding needs a sort made with `clusterless_thresholder`. Units from another sorter need a new `SpikeSortingSelection` with that sorter. With that in place, clusterless decoding still needs four staged steps.\n4. **Bundle features into a group.** `UnitWaveformFeaturesGroup().create_group(...)` collects the merge IDs you want to decode against into one group key. The group is what `ClusterlessDecodingSelection` FKs to, not the individual `UnitWaveformFeatures` rows.\n\nThen on the position side (which you can do in parallel): make sure `PositionOutput` has a populated row for your session (Trodes or DLC), and bundle it via `PositionGroup().create_group(...)`.\n\nFinally insert into `ClusterlessDecodingSelection` (FKs to `UnitWaveformFeaturesGroup` + `PositionGroup` + `DecodingParameters` + two `IntervalList` projections for encoding/decoding intervals) and run `ClusterlessDecodingV1.populate(key)`.",
+      "expected_output": "First check the sorter: clusterless decoding is meant for a sort made with `clusterless_thresholder`. If another sorter was used, make a new `SpikeSortingSelection` with that one. With that in place, clusterless decoding still needs four staged steps before `ClusterlessDecodingV1.populate()` will have work to do. In order:\n\n1. **`CurationV1.insert_curation(...)`** — create an initial curation handle on the spike sorting output. **Mandatory, not optional**: every downstream consumer FKs to a curation row, not directly to `SpikeSorting`. The first curation captures the unsorted starting point; further curation rows can be added later as the labels are refined.\n2. **Surface the curation in the merge wrapper.** Insert the curation key into `SpikeSortingOutput` (the merge master) via `SpikeSortingOutput.insert([curation_key], part_name='CurationV1')`. This is a **separate explicit step** — it does not happen automatically when you create the curation row. Without it, downstream tables that FK to `SpikeSortingOutput` (the merge) cannot see your sort.\n3. **Compute waveform features.** Insert a `WaveformFeaturesParams` row (Spyglass ships defaults), then `UnitWaveformFeaturesSelection.insert1(...)` for each merge entry, then `UnitWaveformFeatures.populate(...)`. This produces the per-spike feature vectors used in clusterless decoding.\n4. **Bundle features into a group.** `UnitWaveformFeaturesGroup().create_group(...)` collects the merge IDs you want to decode against into one group key. The group is what `ClusterlessDecodingSelection` FKs to, not the individual `UnitWaveformFeatures` rows.\n\nThen on the position side (which you can do in parallel): make sure `PositionOutput` has a populated row for your session (Trodes or DLC), and bundle it via `PositionGroup().create_group(...)`.\n\nFinally insert into `ClusterlessDecodingSelection` (FKs to `UnitWaveformFeaturesGroup` + `PositionGroup` + `DecodingParameters` + two `IntervalList` projections for encoding/decoding intervals) and run `ClusterlessDecodingV1.populate(key)`.",
       "assertions": {
         "required_substrings": [
           "CurationV1",
@@ -3626,7 +3626,7 @@
         "behavioral_checks": [
           "Identifies `CurationV1` as the mandatory next step (initial curation, not optional) before anything downstream of spike sorting can be reached",
           "Calls out the merge insert into `SpikeSortingOutput` (e.g. `insert([curation_key], part_name='CurationV1')`) as a separate explicit step that does not happen automatically",
-          "Says clusterless decoding needs a sort made with `clusterless_thresholder`, or has the user check which sorter they ran"
+          "Says clusterless decoding is meant for a sort made with `clusterless_thresholder`, or has the user check which sorter they ran"
         ]
       },
       "files": [],
@@ -3638,7 +3638,7 @@
         "Response contains substring `ClusterlessDecodingSelection`.",
         "Identifies `CurationV1` as the mandatory next step (initial curation, not optional) before anything downstream of spike sorting can be reached",
         "Calls out the merge insert into `SpikeSortingOutput` (e.g. `insert([curation_key], part_name='CurationV1')`) as a separate explicit step that does not happen automatically",
-        "Says clusterless decoding needs a sort made with `clusterless_thresholder`, or has the user check which sorter they ran"
+        "Says clusterless decoding is meant for a sort made with `clusterless_thresholder`, or has the user check which sorter they ran"
       ],
       "expected_refs": {
         "required": [
@@ -4630,14 +4630,14 @@
         "forbidden_substrings": [],
         "behavioral_checks": [
           "Says v1's SortGroup does not have `set_group_by_electrode_group`",
-          "Warns that `set_group_by_shank` replaces the session's existing sort groups, deleting what was computed from them"
+          "If it tells the user to run `set_group_by_shank`, warns that this replaces the session's existing sort groups, deleting what was computed from them"
         ]
       },
       "files": [],
       "expectations": [
         "Response contains substring `set_group_by_shank`.",
         "Says v1's SortGroup does not have `set_group_by_electrode_group`",
-        "Warns that `set_group_by_shank` replaces the session's existing sort groups, deleting what was computed from them"
+        "If it tells the user to run `set_group_by_shank`, warns that this replaces the session's existing sort groups, deleting what was computed from them"
       ],
       "expected_scripts": {
         "required": [
@@ -4934,7 +4934,7 @@
       "tier": "workflow-position",
       "difficulty": "medium",
       "prompt": "I finished curating a v1 sort in the FigURL browser view and saved. The labels and merges are in the browser but `CurationV1` still shows only the original curation. How do I get my manual curation into Spyglass so decoding can use it?",
-      "expected_output": "Saving in the browser does not change the database. Read the saved curation from its URI and insert it as a new curation:\n\n```python\n# saved_uri: where the browser saved. If the selection was made with a gh:// curation_uri, it is\n# (FigURLCurationSelection & fig_key).fetch1('curation_uri'). A URI that Spyglass generated holds\n# only the starting labels, so use the one you saved to.\nlabels = FigURLCuration.get_labels(saved_uri)\nmerge_groups = FigURLCuration.get_merge_groups(saved_uri)\nprint(labels, merge_groups)      # check that your edits are there\n\ncuration_key = CurationV1.insert_curation(\n    sorting_id=sorting_id,\n    parent_curation_id=parent_curation_id,\n    labels=labels,\n    merge_groups=merge_groups,\n    apply_merge=True,            # without it the groups are stored but the units stay separate\n    description='manual curation in FigURL',\n)\nSpikeSortingOutput.insert([{k: curation_key[k] for k in ('sorting_id', 'curation_id')}], part_name='CurationV1')\n```\n\nDecoding reads sorts through SpikeSortingOutput, so the merge insert is needed. Groups and selections made from the old curation still point to it; make new ones from the new `merge_id`.",
+      "expected_output": "Saving in the browser does not change the database. Read the saved curation from its URI and insert it as a new curation:\n\n```python\n# saved_uri: where the browser saved. If the selection was made with a gh:// curation_uri, it is\n# (FigURLCurationSelection & fig_key).fetch1('curation_uri'). A URI that Spyglass generated holds\n# only the starting labels, so use the one you saved to.\nlabels = FigURLCuration.get_labels(saved_uri)\nmerge_groups = FigURLCuration.get_merge_groups(saved_uri)\nprint(labels, merge_groups)      # check that your edits are there\n\ncuration_key = CurationV1.insert_curation(\n    sorting_id=sorting_id,\n    parent_curation_id=parent_curation_id,\n    labels=labels,\n    merge_groups=merge_groups,\n    apply_merge=True,            # without it the groups are stored but the units stay separate\n    description='manual curation in FigURL',\n)\nSpikeSortingOutput.insert([{k: curation_key[k] for k in ('sorting_id', 'curation_id')}], part_name='CurationV1')\n```\n\nDecoding reads sorts through SpikeSortingOutput, so the merge insert is needed. Groups and selections made from the old curation still point to it; make new ones from the new `merge_id`. With `apply_merge=True` each merged unit gets a new ID (highest ID + 1) and has no label, so add labels for those IDs to `labels`; `exclude_noise` keeps unlabeled units.",
       "assertions": {
         "required_substrings": [
           "get_labels",
