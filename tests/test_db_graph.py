@@ -1638,49 +1638,211 @@ def fixture_find_instance_fakes_safe_serialization_envelopes(
     return True
 
 
-def fixture_find_instance_fakes_nan_restriction_refused(
-    args: argparse.Namespace,
-) -> bool:
-    """``--key x=nan`` is refused at parse time (not echoed into restriction).
-
-    DataJoint cannot generate a NaN comparison anyway, and ``json.dumps``
-    emits ``NaN`` as a non-strict literal — both reasons to refuse at
-    the parser. Pure parser test, no live DB needed.
-    """
-    rc, out, _ = _run_db_graph(
-        [
-            "find-instance",
-            "--class",
-            "json:JSONDecoder",
-            "--key",
-            "x=nan",
+def _setup_typed_sandbox(tmp: Path) -> None:
+    """``Typed``: text columns that hold number-like values, and number columns."""
+    _setup_fakes_sandbox(
+        tmp,
+        module_name="typedlab",
+        class_name="Typed",
+        primary_key=("name",),
+        names=("name", "bad_channel", "n", "ratio", "is_on"),
+        attributes={
+            "name": "varchar(80)",
+            "bad_channel": "enum('True','False')",
+            "n": "int unsigned",
+            "ratio": "float",
+            "is_on": "tinyint(1)",
+        },
+        rows=[
+            {"name": "0", "bad_channel": "False", "n": 7, "ratio": 0.5, "is_on": 1},
+            {"name": "007", "bad_channel": "False", "n": 7, "ratio": 2.0, "is_on": 0},
+            {"name": "1_2", "bad_channel": "True", "n": 12, "ratio": 1e5, "is_on": 0},
+            {"name": "1e5", "bad_channel": "False", "n": 1, "ratio": 2.0, "is_on": 0},
+            {"name": "nan", "bad_channel": "False", "n": 1, "ratio": 2.0, "is_on": 0},
+            {"name": "none", "bad_channel": "False", "n": 1, "ratio": 2.0, "is_on": 0},
         ],
+    )
+
+
+def _count_typed(
+    args: argparse.Namespace, tmp: Path, *key: str
+) -> tuple[int, dict | None]:
+    rc, out, _ = _run_db_graph(
+        ["find-instance", "--import", "typedlab", "--class", "typedlab:Typed",
+         *key, "--count"],
         python_env=args.python_env,
+        extra_env={"PYTHONPATH": str(tmp)},
     )
-    if rc != 2:
-        print(f"  [FAIL] expected rc=2, got {rc}")
-        return False
-    payload = _parse_json_or_fail(out, "nan-restriction payload")
-    if payload is None:
-        return False
-    error = payload.get("error", {})
-    if error.get("kind") != "non_finite_restriction":
-        print(
-            f"  [FAIL] error.kind != 'non_finite_restriction': "
-            f"{error!r}"
+    return rc, _parse_json_or_fail(out, " ".join(key))
+
+
+def fixture_key_values_follow_the_column_type(args: argparse.Namespace) -> bool:
+    """A value is a number only when the column is one.
+
+    MySQL compares text with a number by converting the text, so
+    ``name = 0`` also matches ``CA1``, and ``bad_channel = 0`` matches nothing.
+    """
+    counts = [
+        ("--key", "bad_channel=False", 5),
+        ("--key", "bad_channel=True", 1),
+        ("--key", "name=0", 1),
+        ("--key", "name=007", 1),
+        ("--key", "name=1_2", 1),
+        ("--key", "name=1e5", 1),
+        ("--key", "name=nan", 1),
+        ("--key", "n=7", 2),
+        ("--key", "n=007", 2),
+        ("--key", "ratio=0.5", 1),
+        ("--key", "ratio=1e5", 1),
+        ("--key", "is_on=true", 1),
+        ("--key", "is_on=False", 5),
+        ("--key-json", 'name="none"', 1),
+        ("--key-json", 'n="7"', 2),
+    ]
+    refusals = [
+        ("--key", "n=1_2", "not_a_number"),
+        ("--key", "n=abc", "not_a_number"),
+        ("--key", "ratio=nan", "non_finite_restriction"),
+        ("--key", "ratio=1e999", "non_finite_restriction"),
+        ("--key-json", "name=0", "text_column_needs_text"),
+        ("--key-json", "bad_channel=false", "text_column_needs_text"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _setup_typed_sandbox(tmp)
+        for flag, item, want in counts:
+            rc, payload = _count_typed(args, tmp, flag, item)
+            got = None if payload is None else payload.get("count")
+            if (rc, got) != (0, want):
+                print(f"  [FAIL] {flag} {item}: rc={rc} count={got}, expected {want}")
+                return False
+        for flag, item, want in refusals:
+            rc, payload = _count_typed(args, tmp, flag, item)
+            got = None if payload is None else payload.get("error", {}).get("kind")
+            if (rc, got) != (2, want):
+                print(f"  [FAIL] {flag} {item}: rc={rc} error={got}, expected {want}")
+                return False
+        rc, payload = _count_typed(args, tmp, "--key", "name=none")
+        message = "" if payload is None else payload["error"]["message"]
+        if rc != 2 or "--key-json 'name=\"none\"'" not in message:
+            print(f"  [FAIL] name=none: rc={rc}, no way out given: {message!r}")
+            return False
+    print("  [ok] --key values are converted by column type, not by appearance")
+    return True
+
+
+def fixture_key_types_apply_in_every_mode(args: argparse.Namespace) -> bool:
+    """Merge, set-op and grouped lookups convert ``--key`` values too."""
+    cases = [
+        (["--merge-master", "fakemerge:MasterMerge", "--part", "fakemerge:PartA",
+          "--key", "epoch=01"], 2),
+        (["--class", "fakesetop:Left", "--intersect", "fakesetop:Right",
+          "--key", "id=2"], 1),
+        (["--class", "fakesetop:Left", "--join", "fakesetop:Right",
+          "--key", "right_only=2"], 0),
+        (["--class", "fakegroup:Electrode", "--key", "electrode_id=0",
+          "--group-by", "nwb_file_name", "--count-distinct", "electrode_id"], 3),
+    ]
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _setup_setop_sandbox(tmp)
+        _write_fake_merge_module(tmp)
+        _write_fake_grouping_module(tmp)
+        for extra, want in cases:
+            module = next(a for a in extra if ":" in a).split(":")[0]
+            rc, out, _ = _run_db_graph(
+                ["find-instance", "--import", module, *extra],
+                python_env=args.python_env,
+                extra_env={"PYTHONPATH": str(tmp)},
+            )
+            payload = _parse_json_or_fail(out, " ".join(extra))
+            got = None if payload is None else payload.get("count")
+            if (rc, got) != (0, want):
+                print(f"  [FAIL] {extra}: rc={rc} count={got}, expected {want}")
+                return False
+    print("  [ok] --key conversion covers merge, set-op and grouped lookups")
+    return True
+
+
+def fixture_merge_mode_refuses_flags_it_ignores(args: argparse.Namespace) -> bool:
+    """A merge lookup must not drop a requested set operation or grouping."""
+    merge = ["find-instance", "--merge-master", "M", "--part", "P"]
+    for extra in (
+        ["--intersect", "X"],
+        ["--except", "X"],
+        ["--join", "X"],
+        ["--group-by", "f", "--count-distinct", "g"],
+        ["--group-by-table", "X", "--count-distinct", "g"],
+    ):
+        rc, out, err = _run_db_graph([*merge, *extra], python_env=args.python_env)
+        if rc != 2 or "--merge-master" not in err or extra[0] not in err:
+            print(f"  [FAIL] {extra}: rc={rc} {out[:80]!r} {err[-160:]!r}")
+            return False
+    print("  [ok] --merge-master refuses set operations and grouping (exit 2)")
+    return True
+
+
+def fixture_group_by_table_needs_a_shared_field(args: argparse.Namespace) -> bool:
+    """An unrelated grouping table would give every group the full total."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _setup_setop_sandbox(tmp)
+        module = tmp / "fakesetop.py"
+        module.write_text(
+            module.read_text().replace(
+                "    _rows = []", "    _rows = [{'foreign_key': 'x'}]"
+            )
         )
+        rc, out, _ = _run_db_graph(
+            ["find-instance", "--import", "fakesetop", "--class", "fakesetop:Left",
+             "--group-by-table", "fakesetop:Disjoint", "--count-distinct", "label"],
+            python_env=args.python_env,
+            extra_env={"PYTHONPATH": str(tmp)},
+        )
+    payload = _parse_json_or_fail(out, "unrelated grouping table")
+    kind = None if payload is None else payload.get("error", {}).get("kind")
+    if (rc, kind) != (2, "no_shared_attributes"):
+        print(f"  [FAIL] rc={rc} error.kind={kind!r}: {out[:200]!r}")
         return False
-    # Strict-JSON round-trip the payload itself — the rejection path
-    # must not leak NaN into its own response.
-    try:
-        json.loads(json.dumps(payload, allow_nan=False))
-    except ValueError as exc:
-        print(f"  [FAIL] rejection payload is not strict-JSON: {exc}")
-        return False
-    print(
-        "  [ok] --key field=nan refused at parse time with kind="
-        "'non_finite_restriction'; rejection payload is strict-JSON"
-    )
+    print("  [ok] --group-by-table refuses a table with no shared field")
+    return True
+
+
+def fixture_truncated_results_report_the_full_count(args: argparse.Namespace) -> bool:
+    """``--limit 1`` cuts the rows, never the count."""
+    cases = [
+        ("fakesetop", ["--class", "fakesetop:Left", "--except", "fakesetop:Right"], 3),
+        ("fakegroup", ["--class", "fakegroup:Electrode", "--group-by",
+                       "nwb_file_name", "--count-distinct", "electrode_id"], 3),
+    ]
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _setup_setop_sandbox(tmp)
+        _write_fake_grouping_module(tmp)
+        # One more left row, so the total differs from the limit + 1 fetched.
+        module = tmp / "fakesetop.py"
+        module.write_text(
+            module.read_text().replace(
+                "        {'id': 3, 'label': 'c', 'left_only': 'l3'},",
+                "        {'id': 3, 'label': 'c', 'left_only': 'l3'},\n"
+                "        {'id': 5, 'label': 'e', 'left_only': 'l5'},",
+            )
+        )
+        for module_name, extra, want in cases:
+            rc, out, _ = _run_db_graph(
+                ["find-instance", "--import", module_name, *extra, "--limit", "1"],
+                python_env=args.python_env,
+                extra_env={"PYTHONPATH": str(tmp)},
+            )
+            payload = _parse_json_or_fail(out, " ".join(extra))
+            if payload is None:
+                return False
+            shown = len(payload.get("rows") or payload.get("groups") or [])
+            got = (rc, payload.get("count"), shown, payload.get("truncated"))
+            if got != (0, want, 1, True):
+                print(f"  [FAIL] {extra}: {got}, expected (0, {want}, 1, True)")
+                return False
+    print("  [ok] truncated set-op and grouped results still report the full count")
     return True
 
 
@@ -5940,7 +6102,11 @@ FIXTURES = [
     fixture_find_instance_fakes_unknown_field_validation,
     fixture_find_instance_fakes_blob_restriction_refused,
     fixture_find_instance_fakes_safe_serialization_envelopes,
-    fixture_find_instance_fakes_nan_restriction_refused,
+    fixture_key_values_follow_the_column_type,
+    fixture_key_types_apply_in_every_mode,
+    fixture_merge_mode_refuses_flags_it_ignores,
+    fixture_group_by_table_needs_a_shared_field,
+    fixture_truncated_results_report_the_full_count,
     fixture_find_instance_fakes_db_error_classification,
     fixture_merge_fakes_routes_part_only_field_to_part,
     fixture_merge_fakes_count_unbounded_by_limit,

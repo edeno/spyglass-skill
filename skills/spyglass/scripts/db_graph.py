@@ -1273,8 +1273,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FIELD=VALUE",
         help=(
-            "Equality restriction (repeatable). Scalar literals only "
-            "(string, int, float, bool); `null` is refused in MVP."
+            "Equality restriction (repeatable). VALUE is read as a number "
+            "for numeric columns and as text for the others. `null` and "
+            "`none` are refused."
         ),
     )
     p_fi.add_argument(
@@ -1283,8 +1284,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FIELD=JSON",
         help=(
-            "JSON-typed restriction (repeatable). For DataJoint `json` "
-            "attribute types only; blob restrictions are refused."
+            "Restriction given as JSON (repeatable). For DataJoint `json` "
+            "attributes, and for text that --key refuses, such as "
+            "'name=\"none\"'. Blob restrictions are refused."
         ),
     )
     p_fi.add_argument(
@@ -1455,8 +1457,14 @@ def cmd_info(args: argparse.Namespace) -> int:
             "hints": [
                 "Default --limit is 100; hard max is 1000.",
                 "Empty result is exit 0 with count: 0; opt into exit 7 via --fail-on-empty.",
-                "--key field=null is refused in MVP (DataJoint silently drops it).",
-                "--merge-master requires --part; either alone exits 2.",
+                (
+                    "--key values are read as numbers for numeric columns and as "
+                    "text for the others. `null` and `none` are refused."
+                ),
+                (
+                    "--merge-master requires --part, and exits 2 with set "
+                    "operations, grouping or --count-distinct."
+                ),
                 (
                     "Source resolution order: --src > installed `spyglass` "
                     "package parent > $SPYGLASS_SRC."
@@ -1547,8 +1555,10 @@ def cmd_info(args: argparse.Namespace) -> int:
                 (
                     "ALWAYS check `incomplete` before concluding `--to` "
                     "found no path: `hops: []` with `incomplete: false` "
+                    "and `truncated: false` "
                     "means the BFS finished and no parent→child chain "
-                    "exists, but `hops: []` with `incomplete: true` "
+                    "exists. With `truncated: true` a longer chain may exist "
+                    "beyond --max-depth. `hops: []` with `incomplete: true` "
                     "means the traversal hit failures and the answer "
                     "is unknown. The `errors` array lists which nodes' "
                     "neighbor lookups raised."
@@ -1628,14 +1638,14 @@ def cmd_info(args: argparse.Namespace) -> int:
     payload["null_policy"] = {
         "key_null_refused": True,
         "reason": (
-            "`{field: None}` is silently dropped by DataJoint — it does not "
-            "generate `field IS NULL`. Refusing it in MVP avoids the silent-"
-            "no-op footgun. Workaround: filter NULLs in a follow-up step."
+            "`null` and `none` could mean NULL or the text itself, so --key "
+            "refuses both. This tool doesn't filter on NULL: fetch the rows and "
+            "filter them. For the text, use --key-json 'field=\"none\"'."
         ),
         "blob_restriction_refused": True,
         "blob_reason": (
             "DataJoint cannot restrict on blob/longblob attributes server-"
-            "side. --key-json is for `json` attribute types only."
+            "side."
         ),
     }
     payload["comparison"] = {
@@ -1920,56 +1930,80 @@ class _InvalidQuery(Exception):
         self.extra = extra
 
 
-def _parse_scalar_value(raw: str) -> str | int | float | bool:
-    """Parse a ``--key field=VALUE`` value into a Python scalar.
+_NUMERIC_TYPE_RE = re.compile(
+    r"(tiny|small|medium|big)?int|integer|bool|float|double|real|decimal|numeric|year",
+    re.IGNORECASE,
+)
+_TEXT_TYPE_RE = re.compile(
+    r"(var)?char|enum|set\b|(tiny|medium|long)?text|uuid", re.IGNORECASE
+)
 
-    Order of attempts: bool, int, float, string. ``null`` / ``None`` is
-    intentionally rejected at the parser level (DataJoint silently drops
-    ``{f: None}`` from a restriction; emitting SQL ``IS NULL`` is out of
-    MVP scope). Strings are the catch-all so ``--key
-    nwb_file_name=j1620210710_.nwb`` parses without quoting.
+
+def _coerce_key_values(
+    restriction: dict[str, object], heading_attributes: dict
+) -> dict[str, object]:
+    """Convert each key value to its column's type.
+
+    ``--key`` values arrive as text. MySQL compares text with a number by
+    converting the text, so ``name = 0`` matches every name that doesn't start
+    with a digit, and ``bad_channel = 0`` matches nothing. A number therefore
+    goes only to a numeric column, and text only to the others. Columns of an
+    unknown type are left alone.
     """
-    if raw == "":
-        return ""
+    out: dict[str, object] = {}
+    for field, value in restriction.items():
+        attr = heading_attributes.get(field)
+        column_type = str(getattr(attr, "type", "") or "")
+        if isinstance(value, str) and _NUMERIC_TYPE_RE.match(column_type):
+            value = _parse_number(field, value, column_type)
+        elif isinstance(value, (bool, int, float)) and _TEXT_TYPE_RE.match(
+            column_type
+        ):
+            raise _InvalidQuery(
+                "text_column_needs_text",
+                (
+                    f"{field!r} is a {column_type} column, and {value!r} is not "
+                    "text. MySQL would convert the column to numbers and match "
+                    f"the wrong rows. Pass --key {field}=VALUE instead."
+                ),
+                field=field,
+            )
+        out[field] = value
+    return out
+
+
+def _parse_number(field: str, raw: str, column_type: str) -> int | float:
+    """Read ``raw`` as a number for the numeric column ``field``."""
     lowered = raw.lower()
-    if lowered in ("null", "none"):
-        raise _InvalidQuery(
-            "null_restriction_refused",
-            (
-                "--key field=null is refused in MVP. DataJoint silently "
-                "drops {field: None} from a restriction; supporting NULL "
-                "filtering correctly requires a SQL string restriction "
-                "which expands the surface this MVP keeps small. Filter "
-                "NULLs in a follow-up step."
-            ),
-        )
     if lowered in ("true", "false"):
-        return lowered == "true"
-    try:
+        return int(lowered == "true")
+    if re.fullmatch(r"[+-]?[0-9]+", raw):
         return int(raw)
-    except ValueError:
-        pass
     try:
-        parsed_float = float(raw)
+        number = None if "_" in raw else float(raw)
     except ValueError:
-        return raw
-    # Reject non-finite floats. NaN / Inf are not valid SQL restriction
-    # operands (DataJoint can't generate the right comparison) AND
-    # ``json.dumps`` emits them as the non-strict literals ``NaN`` /
-    # ``Infinity``, which break LLM consumers that pipe through
-    # strict JSON parsers. Refuse them here so the contract stays
-    # ``allow_nan=False``-compatible end-to-end.
-    if not math.isfinite(parsed_float):
+        number = None
+    if number is None:
+        raise _InvalidQuery(
+            "not_a_number",
+            f"{field!r} is a {column_type} column, but {raw!r} is not a number.",
+            field=field,
+            received=raw,
+        )
+    # NaN / Inf can't be compared in SQL, and ``json.dumps`` would echo them
+    # as literals that strict JSON parsers reject.
+    if not math.isfinite(number):
         raise _InvalidQuery(
             "non_finite_restriction",
             (
                 f"--key value {raw!r} parses to a non-finite float "
-                f"({parsed_float}); DataJoint cannot restrict on NaN / "
+                f"({number}); DataJoint cannot restrict on NaN / "
                 "Inf and the value would emit non-strict JSON."
             ),
+            field=field,
             received=raw,
         )
-    return parsed_float
+    return number
 
 
 def _parse_key_args(
@@ -1978,9 +2012,11 @@ def _parse_key_args(
     """Parse ``--key`` and ``--key-json`` flags into a single restriction dict.
 
     Each flag value is ``FIELD=VALUE``; the FIELD before ``=`` is the
-    DataJoint attribute name and VALUE is parsed as a scalar (``--key``)
-    or as JSON (``--key-json``). Duplicate FIELDs across both flag types
-    are rejected because the restriction would be ambiguous.
+    DataJoint attribute name. A ``--key`` VALUE stays text here, because its
+    type depends on the column; ``_coerce_key_values`` converts it once the
+    heading is loaded. A ``--key-json`` VALUE is parsed as JSON. Duplicate
+    FIELDs across both flag types are rejected because the restriction would
+    be ambiguous.
     """
     out: dict[str, object] = {}
     for flag, items in (("--key", key_args), ("--key-json", key_json_args)):
@@ -2044,19 +2080,13 @@ def _parse_key_args(
                         field=field,
                         received=value,
                     ) from exc
-                # JSON ``null`` would degenerate to the same DataJoint
-                # silent-drop footgun that ``--key field=null`` is
-                # refused for: DataJoint discards the restriction and
-                # returns the unrestricted relation, which an LLM
-                # would mis-cite as "filter applied, no rows match."
                 if parsed is None:
                     raise _InvalidQuery(
                         "null_restriction_refused",
                         (
-                            "--key-json field=null is refused. DataJoint "
-                            "silently drops null restrictions; the tool "
-                            "refuses them so an LLM cannot mistake an "
-                            "unrestricted relation for a filtered one."
+                            "--key-json field=null is refused: this tool "
+                            "doesn't filter on NULL. Fetch the rows and "
+                            "filter them instead."
                         ),
                         field=field,
                         received=value,
@@ -2069,7 +2099,19 @@ def _parse_key_args(
                 _refuse_non_finite(parsed, field=field, received=value)
                 out[field] = parsed
             else:
-                out[field] = _parse_scalar_value(value)
+                if value.lower() in ("null", "none"):
+                    raise _InvalidQuery(
+                        "null_restriction_refused",
+                        (
+                            f"--key {field}={value} could mean NULL, which this "
+                            "tool doesn't filter on: fetch the rows and filter "
+                            f"them instead. For the text {value!r}, pass "
+                            f"--key-json '{field}=\"{value}\"'."
+                        ),
+                        field=field,
+                        received=value,
+                    )
+                out[field] = value
     return out
 
 
@@ -2187,8 +2229,7 @@ def _validate_blob_restrictions(
             "blob_restriction_refused",
             (
                 f"fields {bad!r} are blob/longblob types; DataJoint cannot "
-                "restrict on blob attributes server-side. Use --key-json for "
-                "DataJoint json-typed attributes only."
+                "restrict on blob attributes server-side."
             ),
             blob_fields=bad,
         )
@@ -2637,6 +2678,7 @@ def _cmd_find_instance_merge(
     try:
         _validate_restriction_fields(restriction, part_heading_names)
         _validate_blob_restrictions(restriction, part_heading_attrs)
+        restriction = _coerce_key_values(restriction, part_heading_attrs)
         _validate_fetch_fields(
             fetch_fields,
             tuple(master_heading.names),
@@ -2986,6 +3028,9 @@ def _cmd_find_instance_setop(
     try:
         _validate_blob_restrictions(base_keys, base_heading_attrs)
         _validate_blob_restrictions(partner_keys, partner_heading_attrs)
+        base_keys = _coerce_key_values(base_keys, base_heading_attrs)
+        partner_keys = _coerce_key_values(partner_keys, partner_heading_attrs)
+        restriction = {**restriction, **partner_keys, **base_keys}
     except _InvalidQuery as exc:
         return _emit_invalid_query(
             args=args, timer=timer, resolved=base, exc=exc,
@@ -3184,6 +3229,26 @@ def _cmd_find_instance_grouped_count(
             src_root=src_root_used,
         )
 
+    # DataJoint accepts a join with nothing in common and returns every
+    # combination, which would give each group the full total.
+    if grouping is not None and not set(grouping_pk) & set(base_heading_names):
+        return _emit_invalid_query(
+            args=args,
+            timer=timer,
+            resolved=base,
+            exc=_InvalidQuery(
+                "no_shared_attributes",
+                (
+                    f"--group-by-table {args.group_by_table!r} has no primary-key "
+                    f"field that {args.class_name!r} also has, so its rows can't "
+                    "group the counted ones."
+                ),
+                base_heading=list(base_heading_names),
+                grouping_primary_key=list(grouping_pk),
+            ),
+            src_root=src_root_used,
+        )
+
     # Validate explicit-group-by fields against the counted heading.
     explicit_group_fields: list[str] = []
     if args.group_by:
@@ -3211,6 +3276,7 @@ def _cmd_find_instance_grouped_count(
     try:
         _validate_restriction_fields(restriction, base_heading_names)
         _validate_blob_restrictions(restriction, base_heading_attrs)
+        restriction = _coerce_key_values(restriction, base_heading_attrs)
     except _InvalidQuery as exc:
         return _emit_invalid_query(
             args=args, timer=timer, resolved=base, exc=exc,
@@ -3979,6 +4045,7 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
     try:
         _validate_restriction_fields(restriction, heading_names)
         _validate_blob_restrictions(restriction, heading_attributes)
+        restriction = _coerce_key_values(restriction, heading_attributes)
         _validate_fetch_fields(fetch_fields, heading_names, heading_attributes)
     except _InvalidQuery as exc:
         return _emit_invalid_query(
@@ -4164,6 +4231,23 @@ def _dispatch(
                 "--class is required (or use --merge-master MASTER --part PART "
                 "for merge-aware lookup)"
             )
+        if args.merge_master:
+            ignored = [
+                flag
+                for flag, value in (
+                    ("--intersect", args.intersect),
+                    ("--except", args.except_class),
+                    ("--join", args.join),
+                    ("--group-by", args.group_by),
+                    ("--group-by-table", args.group_by_table),
+                    ("--count-distinct", args.count_distinct),
+                )
+                if value
+            ]
+            if ignored:
+                parser.error(
+                    f"--merge-master cannot be combined with {', '.join(ignored)}"
+                )
         # In merge mode, ``args.class_name`` is what shared emitters
         # print as ``query.class``. Default it to merge_master so error
         # payloads always carry a non-null class identifier even when

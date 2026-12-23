@@ -151,13 +151,11 @@ class FakeRelation:
             shared = sorted(
                 set(self.heading.names) & set(restriction.heading.names)
             )
+            # DataJoint doesn't refuse this: with nothing shared, any
+            # non-empty relation matches every row.
             if not shared:
-                from datajoint.errors import DataJointError  # ty: ignore[unresolved-import]
-
-                raise DataJointError(
-                    "Cannot apply relational restriction: no shared "
-                    "attributes between operands"
-                )
+                kept = self._rows if restriction._rows else []
+                return FakeRelation(heading=self.heading, rows=kept)
             other_keys = {
                 tuple(r.get(f) for f in shared) for r in restriction._rows
             }
@@ -237,18 +235,10 @@ class FakeRelation:
     def __mul__(self, other: FakeRelation) -> FakeRelation:
         """Natural join: rows where every shared attribute matches.
 
-        Raises a ``DataJointError``-shaped exception when no shared
-        attributes exist (the canonical "Cannot join query
-        expressions" error DataJoint raises in the live server).
+        With no shared attribute this is every combination of rows, as in
+        DataJoint, which doesn't refuse it.
         """
-        from datajoint.errors import DataJointError  # ty: ignore[unresolved-import]
-
         shared = sorted(set(self.heading.names) & set(other.heading.names))
-        if not shared:
-            raise DataJointError(
-                "Cannot join query expressions: no shared attributes "
-                "between left and right operands"
-            )
         out_rows: list[dict] = []
         for r1 in self._rows:
             for r2 in other._rows:
@@ -274,15 +264,11 @@ class FakeRelation:
         return FakeRelation(heading=new_heading, rows=out_rows)
 
     def __sub__(self, other: FakeRelation) -> FakeRelation:
-        """Antijoin: rows in self whose shared-attr tuple is not in other."""
-        from datajoint.errors import DataJointError  # ty: ignore[unresolved-import]
+        """Antijoin: rows in self whose shared-attr tuple is not in other.
 
+        With no shared attribute, a non-empty ``other`` removes every row.
+        """
         shared = sorted(set(self.heading.names) & set(other.heading.names))
-        if not shared:
-            raise DataJointError(
-                "Cannot antijoin: no shared attributes between left "
-                "and right operands"
-            )
         other_keys = {
             tuple(r.get(f) for f in shared) for r in other._rows
         }
