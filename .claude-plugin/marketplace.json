@@ -1,0 +1,14 @@
+{
+  "name": "spyglass-skill",
+  "description": "Claude Code skill for the LorenFrankLab Spyglass neurophysiology framework",
+  "owner": {
+    "name": "Eric Denovellis",
+    "url": "https://github.com/edeno"
+  },
+  "plugins": [
+    {
+      "name": "spyglass-skill",
+      "source": "./"
+    }
+  ]
+}

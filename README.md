@@ -49,8 +49,18 @@ the install location differs per tool.
 ### Claude Code
 
 ```text
-/plugin install edeno/spyglass-skill
+/plugin install spyglass-skill --marketplace edeno/spyglass-skill
 ```
+
+On Claude Code older than 2.1.275, use two steps:
+
+```text
+/plugin marketplace add edeno/spyglass-skill
+/plugin install spyglass-skill@spyglass-skill
+```
+
+Updates aren't automatic. Turn on auto-update for this marketplace in
+the `/plugin` menu, or run `claude plugin update spyglass-skill@spyglass-skill`.
 
 Or manually:
 
