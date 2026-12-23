@@ -51,7 +51,9 @@ ClusterlessDecodingV1 ────────→ DecodingOutput ←────
 - **`PositionGroup`**, pointing to one or more `PositionOutput` entries.
 - **A `DecodingParameters` row**.
 - **`encoding_interval` and `decoding_interval`**, two `IntervalList` names. They
-  can be the same.
+  can be the same. Every sample in `encoding_interval` with a position trains the
+  model; there is no speed threshold. A whole epoch therefore includes rest and
+  sharp-wave ripples. For replay analysis, consider an interval of running periods.
 - **`estimate_decoding_params`**: 0 uses the parameters as given; 1 (the table
   default) also fits the initial conditions and the discrete state transitions to
   the data. It is part of the key, so always set it.
@@ -115,8 +117,8 @@ if not (UnitWaveformFeaturesGroup & features_group_key):
     UnitWaveformFeaturesGroup().create_group(
         nwb_file_name=nwb_file, group_name="CA1_run1", keys=feature_keys)
 members = UnitWaveformFeaturesGroup.UnitFeatures & features_group_key
-if set(members.fetch("spikesorting_merge_id")) != set(merge_ids):
-    raise ValueError("this group name is taken by a different set of sorts")
+if (len(members), len(members & feature_keys)) != (len(feature_keys),) * 2:
+    raise ValueError("this group name is taken by other sorts or features")
 
 # 4. Group the position. position_key is the full key of one source.
 part = PositionOutput.merge_get_part(position_key)
@@ -287,7 +289,9 @@ of `PositionOutput` rows in the session, and several members in a group are fine
 - `acausal_posterior` `(time, state_bins)`: smoothed posterior, uses all data.
 - `acausal_state_probabilities` `(time, states)`: probability of each state. There is no
   causal posterior in the results.
-- `interval_labels` `(time,)`: 0, 1, 2, ... for each decoding interval. -1 marks
+- `interval_labels` `(time,)`: 0, 1, 2, ... for each decoding interval with position
+  samples. Empty intervals are skipped, so a label can differ from the row in
+  `valid_times`. -1 marks
   times outside every interval, and occurs only with `estimate_decoding_params=1`.
 - `states`: state names. `initial_conditions` and `discrete_state_transitions` are
   the model values used.
@@ -338,8 +342,8 @@ normalized.plot(x="time", y="position", robust=True)     # 1D models only
 ```
 
 For 2D, plot one time point (`normalized.isel(time=i)`), or use the interactive
-view: `DecodingOutput.create_decoding_view(merge_key)` returns its URL as a string and
-handles both cases (see [figurl.md](figurl.md)).
+view: `DecodingOutput.create_decoding_view(merge_key).url(label="Decoding")` returns
+its link and handles both cases (see [figurl.md](figurl.md)).
 
 ## DecodingOutput Merge Table
 
@@ -355,13 +359,16 @@ partial key:
 | `fetch_position_info(key)` | (dataframe, position column names) |
 | `fetch_linear_position_info(key)` | dataframe with 1D position; needs a model with a track graph |
 | `fetch_spike_data(key, filter_by_interval=True)` | spike times, plus features for clusterless |
-| `create_decoding_view(key)` | FigURL link (string) |
+| `create_decoding_view(key)` | view object; `.url(label="...")` gives the link |
 
 To list a session's decodings: `DecodingOutput.merge_restrict({"nwb_file_name":
 nwb_file})`, which is `None` when there are none.
 
 `(ClusterlessDecodingV1 & selection_key).get_ahead_behind_distance()` gives the
-decoded position relative to the animal.
+decoded position relative to the animal. **Use it only with `contfrag_*` models.**
+For `nonlocal_*` models it counts the `Local` and `No-Spike` probability at the last
+position bin, so the animal looks far from its decoded position exactly when `Local`
+is likely. There, compare `decoded` with the animal's position as in the section above.
 
 ## JAX / XLA OOM on long sessions
 

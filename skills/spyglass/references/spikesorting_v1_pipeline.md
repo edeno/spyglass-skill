@@ -93,6 +93,8 @@ assert len(LabTeam & {"team_name": team_name}) == 1
 #    set_group_by_shank deletes them, and that cascades to their sorts.
 if not (SortGroup & {"nwb_file_name": nwb_file}):
     SortGroup.set_group_by_shank(nwb_file_name=nwb_file)
+print((SortGroup & {"nwb_file_name": nwb_file}).fetch(
+    "sort_group_id", "sort_reference_electrode_id"))     # -1 = no reference; see Step 1
 
 # 2. Filter and reference the recording
 recording_key = select_one(SpikeSortingRecordingSelection, {
@@ -253,6 +255,11 @@ affects clusterless sorting and every other waveform-based sorter.
   method uses the electrode group's name as the ID; `set_group_by_shank` counts up
   from 0. It also skips groups with one good electrode unless you pass
   `omit_unitrode=False`. Check the mapping with the query below.
+- **Check `sort_reference_electrode_id` before sorting**: -1 means no reference, -2
+  the median of the group's channels, and 0 or more that electrode. The default comes
+  from the NWB file ([how to set it](ingestion.md#original_reference_electrode-is--1)). If a shank's electrodes disagree there, it can silently get the
+  previous shank's reference. To set it, pass
+  `references={electrode_group_name: electrode_id}` with every group.
 - To inspect existing groups, list the shanks in each one. A `sort_group_id` that
   appears on more than one line spans several shanks and needs regrouping:
 
@@ -271,8 +278,8 @@ affects clusterless sorting and every other waveform-based sorter.
   `set_group_by_shank` on a session that already has groups.
 
 **SpikeSortingPreprocessingParameters** (Lookup; key `preproc_param_name`)
-ships `"default"`: `frequency_min` 300, `frequency_max` 6000, `margin_ms`,
-`seed`, `min_segment_length`.
+ships `"default"`: `frequency_min` 300, `frequency_max` 6000 and
+`min_segment_length`. Its `margin_ms` and `seed` have no effect.
 
 **SpikeSortingRecording** (Computed) applies the bandpass filter and
 referencing only. **Whitening happens later**, and is set in two places:
@@ -307,8 +314,10 @@ merge IDs.
 ship by default include:
 
 - `mountainsort4` / `franklab_tetrode_hippocampus_30KHz`
-- `mountainsort4` / `franklab_probe_ctx_30KHz`. The two differ only in `freq_min`:
-  600 Hz for tetrodes, 300 Hz for probes
+- `mountainsort4` / `franklab_probe_ctx_30KHz`. They give the same
+  sort: they differ only in `freq_min`, which is ignored because `filter` is `False`.
+  The band comes from `SpikeSortingPreprocessingParameters`, 300-6000 Hz by default;
+  insert a row there for 600 Hz
 - `clusterless_thresholder` / `default_clusterless`
 
 Parameters belong to one sorter and cannot be reused for another. List what is
@@ -337,6 +346,10 @@ merge_groups=None, apply_merge=False, metrics=None, description="")`
   but filters and viewers ignore them.
 - `merge_groups`: `[[unit_a, unit_b], ...]`. They are recorded as suggestions
   unless `apply_merge=True`, which gives each merged unit a new ID (highest ID + 1).
+  Suggestions can't be read back reliably, so keep the list yourself.
+- **Merged units have spike times out of order.** Use `np.sort` on each train from
+  `fetch_spike_data`, `get_spike_times` or the unit table before computing intervals
+  or using `np.searchsorted`.
 - **A child inherits nothing from its parent.** It starts from the original sort's
   units, so labels and earlier merges are lost unless you pass them again, including
   a label for each new merged ID. `exclude_noise` keeps every unit that has no label.
@@ -402,9 +415,9 @@ SpikeSortingOutput.insert([labeled_key], part_name="CurationV1")
 - Metrics available to `MetricParameters`: `snr`, `isi_violation`,
   `nn_isolation`, `nn_noise_overlap`, `peak_offset`, `peak_channel`,
   `num_spikes` (`MetricParameters().show_available_metrics()`).
-- In a custom `MetricParameters` row, settings take effect only for `snr`,
-  `peak_offset` and `peak_channel`. Others, such as `isi_threshold_ms`, are ignored
-  without a warning. Keep `nn_isolation` in the row; without it `populate` raises
+- `MetricParameters` settings take effect only for `snr`, `peak_offset` and
+  `peak_channel`. Others are ignored without a warning, also in the shipped row: it
+  says `isi_threshold_ms` 1.5, but `isi_violation` always uses 2.0. Keep `nn_isolation` in the row; without it `populate` raises
   `KeyError`.
 
 **Error `The sorting object has spikes exceeding the recording duration`.**
@@ -416,7 +429,8 @@ raises it, look for `spike_times_to_valid_samples` in the installed
 
 `BurstPair` scores unit pairs that may be one neuron split in two, using waveform
 similarity, ISI violations and cross-correlogram asymmetry. It only suggests; you
-decide which pairs to merge. Tutorial: `12_Burst_Merge_Curation.ipynb`.
+decide which pairs to merge. Run it on a curation without applied merges: it needs
+unit IDs 1 to N with no gaps. Tutorial: `12_Burst_Merge_Curation.ipynb`.
 
 ```python
 from spyglass.spikesorting.v1.burst_curation import BurstPairSelection, BurstPair

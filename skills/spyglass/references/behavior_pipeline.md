@@ -87,7 +87,7 @@ MoseqModelParams().insert1({
         "posterior_bodyparts": ["tailBase"],
         "target_variance": 0.9,
     },
-}, skip_duplicates=True)
+}, skip_duplicates=True)         # keeps the old values if the name exists
 
 # 4. Train
 model_key = {**group_key, **params_key}
@@ -111,6 +111,10 @@ syllable_df = (MoseqSyllable & label_key).fetch1_dataframe()
 `kappa` and the number of epochs need tuning for your data. Compare the syllable
 durations and the grid movies before using the labels.
 
+**Use a new `model_params_name` for every change.** With the old name, the insert
+keeps the stored values, `populate` finds nothing to do, and you read the old model's
+syllables. Check with `(MoseqModelParams & params_key).fetch1("model_params")`.
+
 ## Key Tables
 
 **PoseGroup** (Manual; key `pose_group_name`; part `PoseGroup.Pose` with
@@ -133,7 +137,8 @@ params row that starts from the trained model.
 
 **MoseqSyllableSelection** (Manual; key `pose_merge_id` plus the model key;
 `num_iters`, default 500). The tutorial uses `num_iters=3` to run fast. Keep the
-default for real labels. The insert raises `ValueError` when the pose lacks a body
+default for real labels. `num_iters` is not in the key, so an existing row keeps its
+value; check `(MoseqSyllableSelection & label_key).fetch1("num_iters")`. The insert raises `ValueError` when the pose lacks a body
 part the model was trained on.
 
 **MoseqSyllable** (Computed). `fetch1_dataframe()`.

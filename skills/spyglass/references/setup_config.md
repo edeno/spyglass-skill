@@ -266,7 +266,7 @@ AnalysisNwbfile().share_file(analysis_file_name, scope="private")
 ```
 
 - `populate=False` records the choice without uploading. `SharedRawFile.populate()` or `SharedAnalysisFile.populate()` (from `spyglass.sharing`) uploads later.
-- Calling `share_file` again replaces the scope and teams. For an uploaded file, only its owner can do this.
+- Calling `share_file` again replaces the scope and teams. For an uploaded file, only its owner can do this. **It also changes the analysis files that inherited their scope from this file**, uploaded ones included, so making a raw file public can make its results public. Files whose scope was set by hand keep it.
 - With `auto_upload` set to `true`, analysis files made from a shared raw file are uploaded automatically.
 - Narrowing the scope does not recall copies already downloaded.
 

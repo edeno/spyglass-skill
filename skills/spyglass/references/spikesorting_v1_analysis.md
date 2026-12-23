@@ -159,7 +159,10 @@ labels or numbers per unit, such as a cell type.
 - Key: `spikesorting_merge_id`, `unit_id`. Part `UnitAnnotation.Annotation` adds
   `annotation` (the kind), with `label` and `quantification`.
 - `unit_id` is the unit's position in that sort's units table, the same number
-  `fetch_spike_data(..., return_unit_ids=True)` returns.
+  `fetch_spike_data(..., return_unit_ids=True)` returns. **It is not the unit ID**
+  that `labels`, `get_metrics` and `get_sorting` use: those can start at 1 and have
+  gaps. Look the ID up in the index of `CurationV1.get_sorting(curation_key,
+  as_dataframe=True)`.
 
 ```python
 from spyglass.spikesorting.analysis.v1.unit_annotation import UnitAnnotation

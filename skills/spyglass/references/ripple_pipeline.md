@@ -45,7 +45,8 @@ entry in the database. Use the full key from step 5 below.
 Follow [lfp_pipeline.md § Band Analysis](lfp_pipeline.md#band-analysis-phasepower)
 with `filter_name="Ripple 150-250 Hz"` and `band_edges=[140, 150, 250, 260]`. The
 name must contain "ripple"; otherwise `RippleLFPSelection` raises `ValueError:
-Please use a ripple filter`.
+Please use a ripple filter`. Set `band_electrode_ids` to every CA1 electrode you
+want; that example keeps only the first four of the group.
 
 **Use a long interval.** Thresholds are in standard deviations of the ripple signal
 over the interval that was analyzed. A short or unusual segment gives a poor
@@ -76,8 +77,9 @@ electrode_ids = sorted(set((
     * (Electrode & "probe_electrode = 0")
     * (BrainRegion & "region_name LIKE '%CA1%'")
 ).fetch("electrode_id")))
-if not electrode_ids:
-    raise ValueError("no CA1 electrodes in this band")
+# n_ca1_tetrodes: how many you expect. On polymer probes, choose the channels yourself.
+if len(electrode_ids) != n_ca1_tetrodes:
+    raise ValueError(f"expected one per tetrode, got {electrode_ids}")
 RippleLFPSelection.set_lfp_electrodes(
     band_key, electrode_list=electrode_ids, group_name="CA1"
 )

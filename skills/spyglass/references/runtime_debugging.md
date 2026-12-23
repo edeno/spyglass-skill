@@ -32,6 +32,9 @@ Spyglass passes DataJoint exceptions through unchanged, so the last frame is usu
 | Duplicate contact positions at `SpikeSortingRecording.populate` | [spikesorting_v1_pipeline.md](spikesorting_v1_pipeline.md#step-1-recording-preprocessing): one sort group per shank |
 | `IndexError` from `convert_epoch_interval_name_to_position_interval_name` | [position_dlc_v1_pipeline.md](position_dlc_v1_pipeline.md#gotcha--empty-positionintervalmap-on-old-ingestions-or-dlc-only-sessions) (empty `PositionIntervalMap`) |
 | `Could not find exactly 1 datajoint user` | [setup_troubleshooting.md](setup_troubleshooting.md) |
+| `downloaded but did not pass checksum` | [ingestion.md](ingestion.md#common-errors). Don't edit or `rm` the file |
+| `NetworkXError: The node ... is not in the digraph`, `not found in graph. Please import this table` | [merge_methods.md](merge_methods.md#import-merge-masters-before-cascade-deleting-upstream-keys) |
+| `unexpected keyword argument 'force_parts'` | [destructive_operations.md](destructive_operations.md#merge-table-deletes) |
 | `.delete()` raises `PermissionError` or `IntegrityError` | [destructive_operations.md](destructive_operations.md#when-a-delete-is-refused) |
 
 `The truth value of an array ... is ambiguous` inside `make()` is ordinary NumPy/pandas code: some key produced an array where a scalar was expected. Find that key with [One key fails](populate_debugging.md#one-key-fails).

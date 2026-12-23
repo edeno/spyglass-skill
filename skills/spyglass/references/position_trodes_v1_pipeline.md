@@ -76,8 +76,8 @@ keys, read `TrodesPosParams().default_params` or fetch an existing row with
 
 | Key | Default | Effect |
 | --- | --- | --- |
-| `max_LED_separation` | 9.0 cm | drop samples with LEDs farther apart |
-| `max_plausible_speed` | 300.0 cm/s | drop samples that imply a faster jump |
+| `max_LED_separation` | 9.0 cm | replace samples with LEDs farther apart, by linear interpolation |
+| `max_plausible_speed` | 300.0 cm/s | the same for samples that imply a faster jump. Long gaps become straight lines |
 | `position_smoothing_duration` | 0.125 s | moving average of LED positions, before position and speed are computed |
 | `speed_smoothing_std_dev` | 0.100 s | Gaussian smoothing of velocity and speed |
 | `orient_smoothing_std_dev` | 0.001 | smoothing of heading |

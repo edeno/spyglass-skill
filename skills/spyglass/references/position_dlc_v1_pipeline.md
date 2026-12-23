@@ -169,6 +169,10 @@ DLCCentroidParams().insert1(
 )
 ```
 
+In `DLCOrientationParams`, `red_green_orientation` points from `bodypart2` to
+`bodypart1`, so `bodypart1` must be the front one (here `nose`). Swapped, the heading
+is off by 180° with no error.
+
 `DLCSmoothInterpParams.get_nan_params()` provides `"just_nan"`, which removes
 low-likelihood samples but leaves smoothing to the centroid step.
 

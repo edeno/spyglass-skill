@@ -194,6 +194,10 @@ phase_df = band.compute_signal_phase(electrode_list=band_electrode_ids)   # 0 to
 power_df = band.compute_signal_power(electrode_list=band_electrode_ids)   # |analytic|²
 ```
 
+- **Values are raw recording counts, not microvolts**, in `LFPV1` and `LFPBandV1`
+  alike. Multiply by `Raw().nwb_object({"nwb_file_name": nwb_file}).conversion` for
+  volts, and by its square for power. Do this before reporting amplitudes or comparing
+  recording systems. `default_difference` artifact thresholds are in counts too.
 - **Pass `electrode_list` as a sorted list** to `compute_signal_phase`,
   `compute_signal_power` and `compute_analytic_signal`. The data come back in
   ascending electrode order, but the columns are named in the order you gave, so an

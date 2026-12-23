@@ -48,7 +48,8 @@ After the user has curated and saved, read the result and store it as a new cura
 
 ```python
 labels = FigURLCuration.get_labels(curation_uri)              # {unit_id: [labels]}
-merge_groups = FigURLCuration.get_merge_groups(curation_uri)
+merge_groups = [[int(unit) for unit in group]                 # IDs may be text
+                for group in FigURLCuration.get_merge_groups(curation_uri)]
 print(labels, merge_groups)                                   # check before inserting
 
 CurationV1.insert_curation(
@@ -60,7 +61,7 @@ CurationV1.insert_curation(
 )
 ```
 
-Pass the URI string itself; the methods load it. This records merge groups without applying them; see [spikesorting_v1_pipeline.md](spikesorting_v1_pipeline.md) for `apply_merge` and for registering the curation in `SpikeSortingOutput`.
+Pass the URI string itself; the methods load it. This records merge groups without applying them, and Spyglass can't read them back: a link generated from that curation drops pairs and fails on larger groups. Keep the printed list, or apply the merges; see [spikesorting_v1_pipeline.md](spikesorting_v1_pipeline.md) for `apply_merge` and for registering the curation in `SpikeSortingOutput`.
 
 ### `Sorting object must have a 'curation_label' column`
 
@@ -82,17 +83,17 @@ Keep `parent_curation_id`. Without it, the new row is recorded as another first 
 ```python
 from spyglass.decoding import DecodingOutput
 
-url = DecodingOutput.create_decoding_view(
+view = DecodingOutput.create_decoding_view(
     key,                                     # must match one decoding result
     head_direction_name="head_orientation",  # position column, 2D views only
     interval_idx=None,                       # or an int for one interval
 )
-print(url)
+print(view.url(label="Decoding"))            # uploads the data and returns the link
 ```
 
 It picks a 1D or 2D view from the decoder. If the orientation column isn't found, it tries to detect one, and otherwise leaves head direction out; both log a warning.
 
-**This returns a URL string, so don't call `.url()` on it.** Ripple and MUA figure methods do too. Only `sortingview` view objects you build yourself need `.url(label="...")`, and they need a label.
+**This returns a view, not a link**, so call `.url(label="...")`; the label is required. The ripple and MUA figure methods differ: they return the URL string itself.
 
 For MUA events, see [mua_pipeline.md](mua_pipeline.md).
 
