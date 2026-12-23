@@ -464,7 +464,9 @@ The rebuild can fail or differ if the environment has changed, so test it
 3. `RecordingRecompute.populate(...)` rebuilds a copy and compares it with the
    original. `matched=1` means they agree, **or that the file was logged when it was
    created and never tested** (`logged_at_creation` in `RecordingRecomputeSelection`).
-   Test those with `RecordingRecompute().recheck(key)`.
+   Test those with `RecordingRecompute().recheck(key)`: `True` means they agree. It
+   doesn't update the row, so `delete_files` still lists files that returned `False`
+   or `None`. Restrict it to the keys that returned `True`.
 4. `RecordingRecompute().delete_files(restriction, dry_run=True)` lists the
    originals it would remove: matched rows only, older than 7 days by default. It
    prints only the first 10 names, so also show the number of rows.

@@ -29,7 +29,7 @@ PositionSource().insert_from_nwbfile(nwb_copy, config={})
 - `config` is the merged `{TableName: [rows]}` mapping from the lab's `entries.yaml` and the file's `_spyglass_config.yaml`, with the file's own values winning. Pass the real mapping if either affects this table.
 - Don't use `.make()`: several ingestion tables raise `NotImplementedError` and point to `insert_from_nwbfile`.
 - `PositionSource` also fills `RawPosition`.
-- Once the cause is fixed, the same call fills in the missing rows.
+- Once the cause is fixed, the same call fills in the missing rows. If it stops with a duplicate-key error instead, the first attempt left some rows behind, often in `IntervalList`. Find out which before going on; the duplicate is not the original cause.
 
 Don't rerun the whole driver (`populate_all_common(nwb_copy, raise_err=True)`) on a partly ingested session. It stops with a duplicate-key error at the first table that already has rows, usually `Session`. For a first ingest, `insert_sessions(..., raise_err=True)` stops at the real error; rows inserted before it stay.
 

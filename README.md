@@ -68,10 +68,11 @@ To check that it is installed, run `claude plugin list`. To remove it, run
 Or manually. The same commands update an existing copy:
 
 ```bash
-git clone https://github.com/edeno/spyglass-skill.git
+rm -rf /tmp/spyglass-skill
+git clone https://github.com/edeno/spyglass-skill.git /tmp/spyglass-skill
 mkdir -p ~/.claude/skills
 rm -rf ~/.claude/skills/spyglass
-cp -r spyglass-skill/skills/spyglass ~/.claude/skills/spyglass
+cp -r /tmp/spyglass-skill/skills/spyglass ~/.claude/skills/spyglass
 ```
 
 Use one method, not both. If you switch to the plugin, remove the manual copy
@@ -80,10 +81,11 @@ Use one method, not both. If you switch to the plugin, remove the manual copy
 ### OpenAI Codex CLI
 
 ```bash
-git clone https://github.com/edeno/spyglass-skill.git
+rm -rf /tmp/spyglass-skill
+git clone https://github.com/edeno/spyglass-skill.git /tmp/spyglass-skill
 mkdir -p ~/.agents/skills
 rm -rf ~/.agents/skills/spyglass
-cp -r spyglass-skill/skills/spyglass ~/.agents/skills/spyglass
+cp -r /tmp/spyglass-skill/skills/spyglass ~/.agents/skills/spyglass
 ```
 
 Or scope the skill to a single project by copying into

@@ -176,7 +176,7 @@ These act on the whole lab, not on one user's data, so treat them as admin opera
 
 | Call | Removes | Preview |
 | --- | --- | --- |
-| `AnalysisNwbfile().cleanup(dry_run=False)` (the default) | `AnalysisNwbfile` rows nothing references, and `.nwb` files with no tracking row. Includes every team's custom `AnalysisNwbfile` table. Blocks analysis inserts database-wide while it runs. | `dry_run=True` logs counts and sizes, not file names. List the rows with `AnalysisNwbfile().get_orphans()` |
+| `AnalysisNwbfile().cleanup(dry_run=False)` (the default) | `AnalysisNwbfile` rows nothing references, and `.nwb` files with no tracking row. Includes every team's custom `AnalysisNwbfile` table. Blocks analysis inserts database-wide while it runs. | `dry_run=True` logs counts and sizes, not file names. List the rows with `AnalysisNwbfile().get_orphans()`, and with `t.get_orphans()` for each `t` in `AnalysisRegistry().all_classes` (both in `spyglass.common.common_nwbfile`). Files without a row are only counted |
 | `DecodingOutput().cleanup(dry_run=False)` (the default) | **Every** `.nc` and `.pkl` under the analysis directory that has no `DecodingOutput` entry. That includes other tools' files and the results of decoding rows whose merge entry was deleted | `dry_run=True` logs each path. Compare them with `results_path` and `classifier_path` in `ClusterlessDecodingV1` and `SortedSpikesDecodingV1` |
 | `Nwbfile.cleanup(delete_files=...)` | Unused raw tracking rows, plus the files if `True` | None. See below |
 | `Table().delete_orphans(dry_run=False)` | Rows with no children; no team check, no record | `dry_run=True` (the default) returns them |
