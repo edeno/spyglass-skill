@@ -67,6 +67,9 @@ print(inspect.signature(dj.Part.delete))    # no force_parts
 | 22 | same method | Compares `band_electrodes`, which are row numbers in the NWB electrode table, with electrode IDs. The two differ when IDs aren't 0 to N-1 | Read | none |
 | 23 | `position/v1/dlc_utils.py`, `infer_output_dir` | `all([file_name, dlc_model_name, epoch])` rejects epoch 0 as missing | Read | none |
 | 24 | `ripple/v1/ripple.py`, `RippleLFPSelection.set_lfp_electrodes` | The docstring says it removes existing electrodes first, but it only inserts with `replace=True`. A second call with a shorter list keeps the old electrodes | Read | `ripple_pipeline.md` |
+| 26 | `spikesorting/v1/curation.py`, `CurationV1.get_merged_sorting` | Treats the merge groups read from the file as a dict: `AttributeError: 'list' object has no attribute 'items'` on any curation with stored merge groups | Read | `spikesorting_v1_pipeline.md` |
+| 27 | `lfp/v1/lfp_artifact.py`, preset `none` | Sets every value to `None`. Detection computes `local_window_ms / 2` before it checks whether the threshold is `None`: `TypeError`. The preset can't be used | Read | `lfp_pipeline.md` |
+| 28 | `spikesorting/v1/metric_curation.py`, `MetricCuration._compute_metric` | Passes custom parameters on only for the metrics that take `peak_sign`. Settings for the others, such as `isi_threshold_ms`, are ignored without a warning | Read | `spikesorting_v1_pipeline.md` |
 
 ## Outdated documentation
 

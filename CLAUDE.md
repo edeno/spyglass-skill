@@ -15,7 +15,7 @@ and is a different audience — do not merge the two.
 - [evals/](evals/) — behavioral and trigger eval cases.
 - [docs/](docs/) — maintainer notes and the list of upstream Spyglass bugs.
 
-`skills/spyglass/` ships to users, and Claude searches it at runtime. Keep it to `SKILL.md`, `references/` and the helper scripts. Eval answer keys, tests and maintainer docs belong at the repo root.
+Claude searches `skills/spyglass/` at runtime. Keep it to `SKILL.md`, `references/` and the helper scripts. Eval answer keys, tests and maintainer docs belong at the repo root, where the skill doesn't point to them. A plugin install still copies the whole repo to the user's machine, so don't put anything private there.
 
 ## Editing workflow
 
@@ -93,7 +93,7 @@ cap — the caps exist because context bloat hurts triggering quality.
 
 ## What not to do
 
-- Don't `cat` or `Read` a user's `dj_local_conf.json` / `~/.datajoint_config.json` — they hold DB passwords. Canonical safe-read is `python skills/spyglass/scripts/scrub_dj_config.py` (SKILL.md Core Directive #6); this repo's Claude should follow it too.
+- Don't `cat` or `Read` a user's `dj_local_conf.json` / `~/.datajoint_config.json` — they hold DB passwords. Canonical safe-read is `python skills/spyglass/scripts/scrub_dj_config.py` (the "DataJoint config files" directive in SKILL.md); this repo's Claude should follow it too.
 - Don't hand-write HTML for eval reviews; use skill-creator's `generate_review.py`.
 - Don't commit a personal `$SPYGLASS_SRC` path. Eval sweep artifacts live in a separate repo: [edeno/spyglass-skill-workspace](https://github.com/edeno/spyglass-skill-workspace). Clone it as a sibling of this repo to run the analysis scripts (per-run sweeps under `runs/<run-id>/`). The `skills/spyglass-workspace/` path here is gitignored.
 - Don't bypass hooks (`--no-verify`) on commits. If the validator fails, fix the drift — that's the point of the gate.

@@ -62,18 +62,28 @@ On Claude Code older than 2.1.275, use two steps:
 Updates aren't automatic. Turn on auto-update for this marketplace in
 the `/plugin` menu, or run `claude plugin update spyglass-skill@spyglass-skill`.
 
-Or manually:
+To check that it is installed, run `claude plugin list`. To remove it, run
+`claude plugin uninstall spyglass-skill@spyglass-skill`.
+
+Or manually. The same commands update an existing copy:
 
 ```bash
-git clone https://github.com/edeno/spyglass-skill.git /tmp/spyglass-skill
-cp -r /tmp/spyglass-skill/skills/spyglass ~/.claude/skills/spyglass
+git clone https://github.com/edeno/spyglass-skill.git
+mkdir -p ~/.claude/skills
+rm -rf ~/.claude/skills/spyglass
+cp -r spyglass-skill/skills/spyglass ~/.claude/skills/spyglass
 ```
+
+Use one method, not both. If you switch to the plugin, remove the manual copy
+(`~/.claude/skills/spyglass`), or the old version stays active beside the new one.
 
 ### OpenAI Codex CLI
 
 ```bash
-git clone https://github.com/edeno/spyglass-skill.git /tmp/spyglass-skill
-cp -r /tmp/spyglass-skill/skills/spyglass ~/.codex/skills/spyglass
+git clone https://github.com/edeno/spyglass-skill.git
+mkdir -p ~/.agents/skills
+rm -rf ~/.agents/skills/spyglass
+cp -r spyglass-skill/skills/spyglass ~/.agents/skills/spyglass
 ```
 
 Or scope the skill to a single project by copying into
@@ -82,10 +92,13 @@ from the working directory.
 
 ### Gemini CLI
 
-Consult the
-[Gemini CLI skills docs](https://geminicli.com/docs/cli/skills/)
-for the current install path; the `skills/spyglass/` directory is
-format-compatible.
+```bash
+gemini skills install https://github.com/edeno/spyglass-skill.git --path skills/spyglass
+```
+
+The Codex and Gemini steps follow each tool's documentation
+([Gemini](https://geminicli.com/docs/cli/skills/)); only the Claude Code
+install has been tested.
 
 ### After install
 
@@ -98,7 +111,7 @@ activation rules.
 ## What's in here
 
 ```text
-.claude-plugin/plugin.json        # Claude Code plugin manifest
+.claude-plugin/                   # plugin manifest + marketplace file
 skills/spyglass/                  # the skill itself (SKILL.md + references)
   SKILL.md                        # entry point, loaded into context on match
   references/                     # progressive-disclosure topic files
@@ -179,8 +192,8 @@ ruff check .
   Config: [ruff.toml](ruff.toml). Runs on commit (via pre-commit) and in CI.
 - **pre-commit** — runs `ruff check --fix` plus the skill validator (scoped
   to content files, skipped gracefully when no Spyglass checkout is available).
-  Config: [.pre-commit-config.yaml](.pre-commit-config.yaml). Bypass with
-  `git commit --no-verify` in emergencies; CI still gates.
+  Config: [.pre-commit-config.yaml](.pre-commit-config.yaml). Don't bypass
+  it with `--no-verify`; fix what it reports.
 - **GitHub Actions** — validates the skill against live LorenFrankLab/spyglass
   master on push, PR, and weekly on Mondays. Workflow:
   [.github/workflows/validate.yml](.github/workflows/validate.yml).
