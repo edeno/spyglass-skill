@@ -525,10 +525,10 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
 
 
 def _edge_parent_name(child: ClassRecord, edge: FKEdge) -> str:
-    """Name of the table ``edge`` points at, with ``master`` expanded."""
+    """Real name of the table ``edge`` points at: no ``master``, no import alias."""
     if edge.parent == "master" and child.master is not None:
         return child.master
-    return edge.parent
+    return edge.qualname_target
 
 
 def resolve_src_root(arg_src: str | None) -> Path:
@@ -950,6 +950,7 @@ def scan(src_root: Path) -> ClassIndex:
         )
         sys.exit(2)
     building: dict[str, list[ClassRecord]] = {}
+    aliases: dict[str, dict[str, str]] = {}
     for py_file in sorted(pkg.rglob("*.py")):
         # Skip __pycache__ and hidden dirs (rglob already skips dotfiles
         # at top level but not nested .pyc directories).
@@ -960,15 +961,30 @@ def scan(src_root: Path) -> ClassIndex:
         except (SyntaxError, UnicodeDecodeError, OSError):
             continue
         rel_path = str(py_file.relative_to(src_root))
+        aliases[rel_path] = _import_aliases(tree)
         for record in _walk_class_defs(tree, rel_path):
             building.setdefault(record.name, []).append(record)
-    _finalize_fk_kinds(building)
+    _finalize_fk_kinds(building, aliases)
     return ClassIndex(_by_name=MappingProxyType({
         name: tuple(records) for name, records in building.items()
     }))
 
 
-def _finalize_fk_kinds(index: dict[str, list[ClassRecord]]) -> None:
+def _import_aliases(tree: ast.Module) -> dict[str, str]:
+    """Map ``B`` to ``A`` for each top-level ``from x import A as B``."""
+    return {
+        alias.asname: alias.name
+        for stmt in tree.body
+        if isinstance(stmt, ast.ImportFrom)
+        for alias in stmt.names
+        if alias.asname and alias.asname != alias.name
+    }
+
+
+def _finalize_fk_kinds(
+    index: dict[str, list[ClassRecord]],
+    aliases: Mapping[str, Mapping[str, str]],
+) -> None:
     """Upgrade FK ``kind`` from ``"fk"`` to ``"nested_part"`` / ``"merge_part"``.
 
     A second pass once the index is built. For each FK edge whose target is
@@ -976,7 +992,8 @@ def _finalize_fk_kinds(index: dict[str, list[ClassRecord]]) -> None:
     ``"nested_part"``. If the master class inherits from ``_Merge``, upgrade
     further to ``"merge_part"``. Plain ``-> Foo`` references where Foo is a
     top-level class stay ``"fk"``; ``-> Foo.proj(...)`` references stay
-    ``"proj"``.
+    ``"proj"``. A target imported under another name (``aliases``, per file)
+    gets the real class name as its ``qualname_target``.
     """
     # Build lookup: which qualnames are nested parts, and which masters are
     # merge masters. A merge master is a class whose bases include `_Merge`
@@ -1001,6 +1018,11 @@ def _finalize_fk_kinds(index: dict[str, list[ClassRecord]]) -> None:
                 continue
             new_edges = []
             for edge in rec.fk_edges:
+                head, dot, rest = edge.parent.partition(".")
+                real = aliases.get(rec.file, {}).get(head)
+                if real is not None:
+                    edge = replace(edge, qualname_target=f"{real}{dot}{rest}")
+                target = edge.qualname_target
                 if edge.kind == "fk" and edge.parent == "master" and rec.master is not None:
                     new_edges.append(replace(
                         edge,
@@ -1008,11 +1030,10 @@ def _finalize_fk_kinds(index: dict[str, list[ClassRecord]]) -> None:
                         qualname_target=rec.master,
                         kind="merge_part" if rec.master in merge_masters else "nested_part",
                     ))
-                elif edge.kind == "fk" and "." in edge.parent and edge.parent in parts_set:
-                    master = edge.parent.rsplit(".", 1)[0]
+                elif edge.kind == "fk" and "." in target and target in parts_set:
+                    master = target.rsplit(".", 1)[0]
                     new_edges.append(replace(
                         edge,
-                        qualname_target=edge.parent,
                         kind="merge_part" if master in merge_masters else "nested_part",
                     ))
                 else:

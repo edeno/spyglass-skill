@@ -78,8 +78,9 @@ What ``path`` does NOT catch
    FKs) are invisible — ``_extract_definition`` returns ``None``.
 7. **Expression-form refs.** DataJoint resolves ``->`` ref-tables via
    Python ``eval()`` against the import namespace; static parse handles
-   ``Name`` / ``Name.Name`` / ``Name.proj(...)`` only. Aliased imports
-   and module-qualified refs are unresolvable from source alone.
+   ``Name`` / ``Name.Name`` / ``Name.proj(...)`` only, plus names from a
+   top-level ``from x import A as B``. Module-qualified refs are not
+   resolved.
 8. **Custom tables outside ``$SPYGLASS_SRC``.** Lab-member-defined or
    external-package-defined tables that subclass Spyglass tables (or
    register parts on Spyglass merge masters) are invisible to this
@@ -1184,9 +1185,15 @@ def _records_for_qualname(
     share a qualname (e.g. v0 and v1 ``LFPBandSelection`` both have
     qualname == 'LFPBandSelection'); the FK edge of interest may live
     on only one of them. Callers that pick the first record via
-    ``by_qualname`` will miss the edge."""
+    ``by_qualname`` will miss the edge.
+
+    A placeholder is left out when a real class has the same name, so it
+    can't take over that class's foreign keys. It stays when it is the only
+    match: some classes simply have no literal ``definition``."""
     short = qualname.rsplit(".", 1)[-1]
-    return tuple(r for r in idx.get(short, ()) if r.qualname == qualname)
+    records = tuple(r for r in idx.get(short, ()) if r.qualname == qualname)
+    real = tuple(r for r in records if not _index.is_placeholder(r))
+    return real or records
 
 
 def _edge_meta(

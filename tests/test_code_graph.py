@@ -3298,6 +3298,124 @@ _TWO_VERSION_PIPE = {
 }
 
 
+def _down_qualnames(src: Path, name: str) -> set[str] | None:
+    """Qualnames ``path --down name`` reaches, or None after a [FAIL] line."""
+    rc, out, err = _run_code_graph(["--src", str(src), "path", "--down", name, "--json"])
+    if rc != 0:
+        print(f"  [FAIL] --down {name} rc={rc}: {err[:300]!r}")
+        return None
+    payload = _parse_json_or_fail(out, f"--down {name}")
+    return None if payload is None else {n["qualname"] for n in payload["nodes"]}
+
+
+def fixture_path_ignores_placeholder_class(src_root: Path) -> bool:
+    """A stub sharing a real table's name must not take over its children.
+
+    ``zz_stub.py`` sorts after the real table, so it wins the same-package tie.
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "common/real_file.py": '''
+                class DataFile(Base):
+                    definition = """
+                    file_name: varchar(64)
+                    """
+            ''',
+            "common/zz_stub.py": '''
+                class DataFile(Base):
+                    definition = """This definition is managed by SpyglassAnalysis"""
+            ''',
+            "pipe/v1/result.py": '''
+                class Result(Base):
+                    definition = """
+                    result_id: int
+                    ---
+                    -> DataFile
+                    """
+            ''',
+        })
+        down = _down_qualnames(tmp, "DataFile")
+        if down is None:
+            return False
+        if not _check_equal("--down DataFile", "Result" in down, True):
+            return False
+        rc, out, _ = _run_code_graph(
+            ["--src", str(tmp), "path", "--to", "DataFile", "Result", "--json"]
+        )
+        payload = _parse_json_or_fail(out, "--to DataFile Result")
+        if payload is None or not _check_equal(
+            "--to DataFile Result", (rc, payload["kind"]), (0, "path")
+        ):
+            return False
+        files = [h.get("file") for h in payload["hops"]]
+        if any("zz_stub" in str(f) for f in files):
+            print(f"  [FAIL] a hop cites the stub: {files}")
+            return False
+    print("  [ok] path skips placeholder classes when resolving a foreign key")
+    return True
+
+
+def fixture_path_follows_import_alias(src_root: Path) -> bool:
+    """``from x import A as B`` then ``-> B`` is a foreign key to ``A``."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "common/ephys.py": '''
+                class Old(Base):
+                    definition = """
+                    old_id: int
+                    """
+            ''',
+            "pipe/merge.py": '''
+                from spyglass.common.ephys import Old as CommonOld
+                class Output(_Merge):
+                    definition = """
+                    merge_id: uuid
+                    ---
+                    source: varchar(32)
+                    """
+                    class CommonOld(Base, dj.Part):
+                        definition = """
+                        -> master
+                        ---
+                        -> CommonOld
+                        """
+            ''',
+        })
+        down = _down_qualnames(tmp, "Old")
+        if down is None:
+            return False
+        if not _check_equal(
+            "--down Old", {"Output", "Output.CommonOld"} <= down, True
+        ):
+            return False
+        index = _import_index().scan(tmp)
+        if not _check_equal(
+            "fields_for", index.fields_for("Output.CommonOld"), {"merge_id", "old_id"}
+        ):
+            return False
+    print("  [ok] foreign keys to an import alias resolve to the imported table")
+    return True
+
+
+def fixture_real_spyglass_placeholder_and_alias_targets(src_root: Path) -> bool:
+    """Real Spyglass: AnalysisNwbfile has children, and LFP reaches LFPOutput."""
+    if not _real_spyglass_available(src_root):
+        print(f"  [skip] real Spyglass not at {src_root!r}")
+        return True
+    for parent, wanted in (
+        ("AnalysisNwbfile", {"CurationV1", "LFPV1", "TrodesPosV1"}),
+        ("LFP", {"LFPOutput.CommonLFP", "LFPOutput"}),
+        ("IntervalPositionInfo", {"PositionOutput.CommonPos", "PositionOutput"}),
+    ):
+        down = _down_qualnames(src_root, parent)
+        if down is None:
+            return False
+        if not _check_equal(f"--down {parent} missing", wanted - down, set()):
+            return False
+    print("  [ok] real Spyglass: placeholder and aliased parents keep their children")
+    return True
+
+
 def _tree_edges(text: str) -> set[tuple[str, str]]:
     """Parse the ``--up`` / ``--down`` text tree into (parent line, child line) pairs.
 
@@ -3497,6 +3615,9 @@ def fixture_scripts_postpone_annotations(src_root: Path) -> bool:
 
 
 FIXTURES = [
+    fixture_path_ignores_placeholder_class,
+    fixture_path_follows_import_alias,
+    fixture_real_spyglass_placeholder_and_alias_targets,
     fixture_path_walk_text_keeps_versions_apart,
     fixture_path_walk_text_reports_truncation,
     fixture_path_walk_summary,
