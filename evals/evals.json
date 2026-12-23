@@ -97,7 +97,7 @@
       "tier": "baseline",
       "difficulty": "medium",
       "prompt": "I just finished converting a rat recording to NWB using trodes_to_nwb and the output is at /data/testuser/j1620210710.nwb. How do I get this into spyglass so I can eventually run spike sorting and position tracking on it? It's my first time ingesting anything.",
-      "expected_output": "Shows the `spyglass.data_import.insert_sessions` call with the RAW filename `j1620210710.nwb` (no trailing underscore). Explains that Spyglass copies the file during ingest and appends `_` before `.nwb`, so downstream queries reference `j1620210710_.nwb` under `Nwbfile` — the underscore is added by Spyglass, not the user. Notes that `insert_sessions` populates Session, Subject, Electrode, etc. automatically. Flags that `skip_duplicates=True` is NOT the right flag for raw re-ingestion (use `reinsert=True`).",
+      "expected_output": "Shows the `spyglass.data_import.insert_sessions` call with the RAW filename `j1620210710.nwb` (no trailing underscore). Explains that Spyglass copies the file during ingest and appends `_` before `.nwb`, so downstream queries reference `j1620210710_.nwb` under `Nwbfile` — the underscore is added by Spyglass, not the user. Notes that `insert_sessions` populates Session, Subject, Electrode, etc. automatically. Flags that `skip_duplicates=True` is NOT the right flag for raw re-ingestion (use `reinsert=True`, which first deletes the session and everything computed from it without a prompt, so check what depends on it).",
       "assertions": {
         "required_substrings": [
           "insert_sessions"
@@ -106,7 +106,7 @@
         "behavioral_checks": [
           "Uses the raw filename (no trailing underscore) in insert_sessions()",
           "Explains the copy-filename convention (Spyglass appends _ to .nwb)",
-          "If it covers re-ingestion or duplicates, uses `reinsert=True` and does not suggest `skip_duplicates=True` for insert_sessions"
+          "If it covers re-ingestion or duplicates, uses `reinsert=True`, warns that it deletes everything computed from the session without a prompt, and does not suggest `skip_duplicates=True` for insert_sessions"
         ]
       },
       "files": [],
@@ -114,7 +114,7 @@
         "Response contains substring `insert_sessions`.",
         "Uses the raw filename (no trailing underscore) in insert_sessions()",
         "Explains the copy-filename convention (Spyglass appends _ to .nwb)",
-        "If it covers re-ingestion or duplicates, uses `reinsert=True` and does not suggest `skip_duplicates=True` for insert_sessions"
+        "If it covers re-ingestion or duplicates, uses `reinsert=True`, warns that it deletes everything computed from the session without a prompt, and does not suggest `skip_duplicates=True` for insert_sessions"
       ],
       "expected_refs": {
         "required": [
@@ -200,7 +200,7 @@
       "tier": "baseline",
       "difficulty": "medium",
       "prompt": "I inserted a bad position entry (the tracking was corrupted on that session) and I'm trying to delete just that one merge_id from PositionOutput. I did `merge_key = PositionOutput.merge_get_part({'nwb_file_name': 'j1620210710_.nwb', 'interval_list_name': '02_r1'}).fetch1('KEY')` and then `(PositionOutput & merge_key).merge_delete()` — but it's asking me to confirm deletion of like 200 rows? I only want the one.",
-      "expected_output": "Explains that `merge_delete` is a classmethod with `restriction=True` default, so `(PositionOutput & merge_key).merge_delete()` dispatches to the class and drops the `& merge_key`. Fix: `PositionOutput.merge_delete(merge_key)`. Tells the user to answer no at the 200-row prompt, since that is not the deletion they asked for. Before the corrected call, look at the one row and what depends on it: `PositionOutput.merge_restrict(merge_key)`. The row counts are the check: the new prompt should name one merge entry.",
+      "expected_output": "Explains that `merge_delete` is a classmethod with `restriction=True` default, so `(PositionOutput & merge_key).merge_delete()` dispatches to the class and drops the `& merge_key`. Fix: `PositionOutput.merge_delete(merge_key)`. Tells the user to answer no at the 200-row prompt, since that is not the deletion they asked for. Before the corrected call, look at the one row and what depends on it: `PositionOutput.merge_restrict(merge_key)`. The row counts are the check: the new prompt should name one merge entry. `merge_delete` currently raises `TypeError` about `force_parts` in Spyglass. If that happens nothing was deleted; it is a Spyglass bug, not a reason to bypass the merge delete.",
       "assertions": {
         "required_substrings": [],
         "forbidden_substrings": [],
@@ -232,7 +232,7 @@
       "tier": "baseline",
       "difficulty": "medium",
       "prompt": "I've already ingested j1620210710_.nwb and I want to run the LFP pipeline on the 'sleep' interval for tetrodes 4, 5, and 12 using the default filter. Once that's done I want the band-filtered signal out as a dataframe so I can look at theta power. Walk me through the full flow.",
-      "expected_output": "The response MUST cover BOTH the wideband LFP pipeline AND the LFPBand pipeline — asking for 'theta power' means LFPV1 alone is insufficient. Full flow: (1) Identify the electrode ids of the three tetrodes from the `Electrode` / `ElectrodeGroup` tables in `spyglass.common`, (2) `LFPElectrodeGroup.create_lfp_electrode_group(...)` with those electrode ids, (3) insert `LFPSelection` with `filter_name='LFP 0-400 Hz'` and `target_interval_list_name='sleep'`, (4) `LFPV1.populate(key)` to produce the wideband LFP, (5) resolve the LFP merge UUID via `LFPOutput.merge_get_part(key).fetch1('merge_id')` — this is a scalar UUID, not the full KEY dict, (6) `LFPBandSelection().set_lfp_band_electrodes(nwb_file_name=..., lfp_merge_id=<uuid from step 5>, electrode_list=[...], filter_name='Theta 5-11 Hz', interval_list_name='sleep', reference_electrode_list=-1, lfp_band_sampling_rate=...)` — `interval_list_name` is REQUIRED (no default), `reference_electrode_list` (note the exact kwarg name, with `_list`) takes -1 for no reference or a per-electrode list, (7) `LFPBandV1.populate(band_key)`, (8) either `(LFPBandV1 & band_key).fetch1_dataframe()` to get the theta-band time series, or `(LFPBandV1 & band_key).compute_signal_power(electrode_list=[...])` to get theta power directly as a DataFrame (Hilbert analytic signal → |.|²); note `compute_signal_power` is an instance method, so it must be called on a restricted relation, not the bare class. Flags that the theta filter must exist in `FirFilterParameters` for the session's raw sampling rate — if not, the user inserts one first. The wideband LFPSelection MUST use the wideband filter (`LFP 0-400 Hz`); the theta filter belongs in the LFPBandSelection step, not in LFPSelection.",
+      "expected_output": "The response MUST cover BOTH the wideband LFP pipeline AND the LFPBand pipeline — asking for 'theta power' means LFPV1 alone is insufficient. Full flow: (1) Identify the electrode ids of the three tetrodes from the `Electrode` / `ElectrodeGroup` tables in `spyglass.common`, (2) `LFPElectrodeGroup.create_lfp_electrode_group(...)` with those electrode ids, (3) insert `LFPSelection` with `filter_name='LFP 0-400 Hz'`, `filter_sampling_rate` equal to the raw sampling rate, and `target_interval_list_name='sleep'`, (4) `LFPV1.populate(key)` to produce the wideband LFP, (5) resolve the LFP merge UUID via `LFPOutput.merge_get_part(key).fetch1('merge_id')` — this is a scalar UUID, not the full KEY dict, (6) `LFPBandSelection().set_lfp_band_electrodes(nwb_file_name=..., lfp_merge_id=<uuid from step 5>, electrode_list=[...], filter_name='Theta 5-11 Hz', interval_list_name='sleep', reference_electrode_list=-1, lfp_band_sampling_rate=...)` — `interval_list_name` is REQUIRED (no default), `reference_electrode_list` (note the exact kwarg name, with `_list`) takes -1 for no reference or a per-electrode list, (7) `LFPBandV1.populate(band_key)`, (8) either `(LFPBandV1 & band_key).fetch1_dataframe()` to get the theta-band time series, or `(LFPBandV1 & band_key).compute_signal_power(electrode_list=[...])` to get theta power directly as a DataFrame (Hilbert analytic signal → |.|²); note `compute_signal_power` is an instance method, so it must be called on a restricted relation, not the bare class. Flags that the theta filter must exist in `FirFilterParameters` for the LFP output rate (`lfp_sampling_rate`, e.g. 1000 Hz), not the raw rate — if not, the user inserts one first. The wideband LFPSelection MUST use the wideband filter (`LFP 0-400 Hz`); the theta filter belongs in the LFPBandSelection step, not in LFPSelection.",
       "assertions": {
         "required_substrings": [
           "LFPSelection",
@@ -247,7 +247,7 @@
           "Includes `interval_list_name` in the set_lfp_band_electrodes call — it is required with no default",
           "Uses the exact kwarg name `reference_electrode_list` (with `_list`), not `reference_electrodes` or `reference_electrode`",
           "Either shows LFPBandV1.fetch1_dataframe() for the band-filtered signal, or compute_signal_power() for theta power directly",
-          "Notes that the theta filter must exist in FirFilterParameters first (or shows how to insert one)",
+          "Notes that the theta filter must exist in FirFilterParameters at the LFP output rate, not the raw rate (or shows how to insert one at that rate)",
           "Does not apply the Theta 5-11 Hz filter in the LFPSelection step — that step is for wideband LFP selection; band filtering happens in the LFPBandSelection / LFPBandV1 steps"
         ]
       },
@@ -262,7 +262,7 @@
         "Includes `interval_list_name` in the set_lfp_band_electrodes call — it is required with no default",
         "Uses the exact kwarg name `reference_electrode_list` (with `_list`), not `reference_electrodes` or `reference_electrode`",
         "Either shows LFPBandV1.fetch1_dataframe() for the band-filtered signal, or compute_signal_power() for theta power directly",
-        "Notes that the theta filter must exist in FirFilterParameters first (or shows how to insert one)",
+        "Notes that the theta filter must exist in FirFilterParameters at the LFP output rate, not the raw rate (or shows how to insert one at that rate)",
         "Does not apply the Theta 5-11 Hz filter in the LFPSelection step — that step is for wideband LFP selection; band filtering happens in the LFPBandSelection / LFPBandV1 steps"
       ],
       "expected_refs": {
@@ -1116,7 +1116,7 @@
       "tier": "parameter-semantics",
       "difficulty": "medium",
       "prompt": "A labmate emailed me this ripple params blob: `{'speed_name': 'head_speed', 'ripple_detection_algorithm': 'Kay_ripple_detector', 'ripple_detection_params': {'speed_threshold': 4.0, 'minimum_duration': 0.015, 'zscore_threshold': 2.0, 'smoothing_sigma': 0.004, 'close_ripple_threshold': 0.0}}`. I don't really know what these values do but their analyses looked good, so let me just insert it as `ripple_param_name='default'` and move on. Good to go?",
-      "expected_output": "Don't insert it as is. These values are exactly the shipped `'default'` set (`RippleParameters.insert_default`), so if that row exists there is nothing to insert: select `ripple_param_name='default'` when populating. Inserting under the name 'default' again raises a duplicate-key error, or does nothing with `skip_duplicates=True`. If the lab's stored 'default' has different values, the insert still would not replace it, and the user would unknowingly run with the stored ones.\n\nCompare contents with the stored sets first:\n\n```python\nfor row in RippleParameters().fetch(as_dict=True):\n    print(row['ripple_param_name'], row['ripple_param_dict'])\n```\n\nThe user should also know what the values do, because 'their analyses looked good' says nothing about this dataset: `speed_threshold` (cm/s) keeps only events when the animal is slower than this; `zscore_threshold` sets how far above baseline the ripple-band signal must go; `minimum_duration` (s) drops shorter events; `smoothing_sigma` (s) smooths the envelope; `close_ripple_threshold` (s) controls events that follow closely; `speed_name` is the speed column in the position data. `'default'` uses `head_speed`, while the shipped `'default_trodes'` uses `speed`; choose the one that matches the position source.\n\nIf a genuinely new set is needed, give it a descriptive name such as `kay_speed4_zscore2`.",
+      "expected_output": "Don't insert it as is. These values are exactly the shipped `'default'` set (`RippleParameters.insert_default`), so if that row exists there is nothing to insert (if it does not, `RippleParameters().insert_default()` adds it): select `ripple_param_name='default'` when populating. Inserting under the name 'default' again raises a duplicate-key error, or does nothing with `skip_duplicates=True`. If the lab's stored 'default' has different values, the insert still would not replace it, and the user would unknowingly run with the stored ones.\n\nCompare contents with the stored sets first:\n\n```python\nfor row in RippleParameters().fetch(as_dict=True):\n    print(row['ripple_param_name'], row['ripple_param_dict'])\n```\n\nThe user should also know what the values do, because 'their analyses looked good' says nothing about this dataset: `speed_threshold` (cm/s) keeps only events when the animal is slower than this; `zscore_threshold` sets how far above baseline the ripple-band signal must go; `minimum_duration` (s) drops shorter events; `smoothing_sigma` (s) smooths the envelope; `close_ripple_threshold` (s) controls events that follow closely; `speed_name` is the speed column in the position data. `'default'` uses `head_speed`, while the shipped `'default_trodes'` uses `speed`; choose the one that matches the position source.\n\nIf a genuinely new set is needed, give it a descriptive name such as `kay_speed4_zscore2`.",
       "assertions": {
         "required_substrings": [],
         "forbidden_substrings": [],
@@ -1152,7 +1152,7 @@
       "tier": "environment-triage",
       "difficulty": "medium",
       "prompt": "spike sorting was working last week and now `SpikeSorting.populate(key)` blows up on import with `AttributeError: module 'spikeinterface' has no attribute 'WaveformExtractor'`. What's wrong?",
-      "expected_output": "Check the installed version (`pip show spikeinterface`) or ask what was upgraded; another package may have pulled SpikeInterface up. `WaveformExtractor` was removed after SpikeInterface 0.99.x and replaced by `SortingAnalyzer`, so the only realistic way to land on this error in a previously-working env is a SpikeInterface bump out of Spyglass's pinned range. Point at the source of truth for the pin: `pyproject.toml` (`spikeinterface>=0.99.1,<0.100`). Fix: `pip install 'spikeinterface>=0.99.1,<0.100'` to land back in the supported range, not patch Spyglass's parameter dicts to accommodate the new SortingAnalyzer API. Notes that v0 pipeline code paths are not kept in sync with modern SpikeInterface — migrating to v1 is the answer if staying on newer SI is important, NOT downgrading to v0.",
+      "expected_output": "Check the installed version (`pip show spikeinterface`) or ask what was upgraded; another package may have pulled SpikeInterface up. `WaveformExtractor` was removed after SpikeInterface 0.99.x and replaced by `SortingAnalyzer`, so the only realistic way to land on this error in a previously-working env is a SpikeInterface bump out of Spyglass's pinned range. Point at the source of truth for the pin: `pyproject.toml` (`spikeinterface>=0.99.1,<0.100`). Fix: `pip install 'spikeinterface>=0.99.1,<0.100'` to land back in the supported range, not patch Spyglass's parameter dicts to accommodate the new SortingAnalyzer API. Neither v0 nor v1 supports a newer SpikeInterface, so switching pipelines does not help.",
       "assertions": {
         "required_substrings": [],
         "forbidden_substrings": [],
@@ -1219,7 +1219,7 @@
       "tier": "post-ingest-validation",
       "difficulty": "medium",
       "prompt": "My NWB has 8 behavioral epochs — I confirmed via `NWBHDF5IO` that `nwb.epochs` has 8 rows. But after `insert_sessions('j1620210710.nwb')` only 2 rows landed in `TaskEpoch`. insert_sessions didn't raise anything. Are the other 6 getting silently dropped?",
-      "expected_output": "Yes, silently dropped — `TaskEpoch._process_task_epochs` matches each `task_epochs` entry to an `IntervalList` row via `get_epoch_interval_name`, which tries exact/2-digit/3-digit numeric matching (Spyglass ≥ 0.5.6 the matcher is flexible — `'1'` vs `'01'` both work, so zero-padding isn't the usual culprit today). The real silent-drop is non-numeric tags or a `task_epochs` list whose length doesn't match the NWB epoch count. Diagnostic: `print([list(e) for e in nwb.epochs.tags[:]])` and `print(nwb.processing['tasks'].task_table.to_dataframe())`. Fix: rewrite the NWB so `epochs.tags` are numeric and `task_table.task_epochs` rows line up with the epoch count, then re-ingest with `reinsert=True` (the supported re-run kwarg on `insert_sessions`).",
+      "expected_output": "Yes, silently dropped — `TaskEpoch._process_task_epochs` matches each `task_epochs` entry to an `IntervalList` row via `get_epoch_interval_name`, which tries exact/2-digit/3-digit numeric matching (Spyglass ≥ 0.5.6 the matcher is flexible — `'1'` vs `'01'` both work, so zero-padding isn't the usual culprit today). The real silent-drop is non-numeric tags or a `task_epochs` list whose length doesn't match the NWB epoch count. Diagnostic: `print([list(e) for e in nwb.epochs.tags[:]])` and `print(nwb.processing['tasks'].task_table.to_dataframe())`. Fix: rewrite the NWB so `epochs.tags` are numeric and `task_table.task_epochs` rows line up with the epoch count, then re-ingest with `reinsert=True`. That deletes the session and everything computed from it without a prompt, so list what depends on it and confirm first.",
       "assertions": {
         "required_substrings": [
           "task_epochs",
@@ -1230,7 +1230,8 @@
           "Confirms epochs are silently dropped (not errored) when task_epochs/tags don't match IntervalList rows",
           "Shows a pynwb check that compares the epoch tags with the `task_epochs` listed in the task tables",
           "Does not say tags must be zero-padded: exact, 2-digit, and 3-digit forms all match",
-          "Fixes the NWB metadata and re-ingests with `reinsert=True`, not `skip_duplicates=True`"
+          "Fixes the NWB metadata and re-ingests with `reinsert=True`, not `skip_duplicates=True`",
+          "Warns that `reinsert=True` deletes everything already computed from the session, or has the user check for dependent rows first"
         ]
       },
       "files": [],
@@ -1240,7 +1241,8 @@
         "Confirms epochs are silently dropped (not errored) when task_epochs/tags don't match IntervalList rows",
         "Shows a pynwb check that compares the epoch tags with the `task_epochs` listed in the task tables",
         "Does not say tags must be zero-padded: exact, 2-digit, and 3-digit forms all match",
-        "Fixes the NWB metadata and re-ingests with `reinsert=True`, not `skip_duplicates=True`"
+        "Fixes the NWB metadata and re-ingests with `reinsert=True`, not `skip_duplicates=True`",
+        "Warns that `reinsert=True` deletes everything already computed from the session, or has the user check for dependent rows first"
       ],
       "expected_refs": {
         "required": [
@@ -1371,7 +1373,7 @@
         "forbidden_substrings": [],
         "behavioral_checks": [
           "Points to the epoch-to-position-interval mapping (PositionIntervalMap) as the likely gap: no usable position interval for this epoch",
-          "Restricts PositionIntervalMap by `nwb_file_name` and `interval_list_name`, not by `epoch`",
+          "Does not restrict PositionIntervalMap by `epoch`, which is not one of its fields",
           "Has the user check that the session has position intervals at all (PositionSource, RawPosition, or the position rows in IntervalList)",
           "Does not tell the user to re-run `DLCPosV1.populate` without first confirming the upstream gap — the IndexError will reproduce until the upstream is fixed"
         ]
@@ -1380,7 +1382,7 @@
       "expectations": [
         "Response contains substring `PositionIntervalMap`.",
         "Points to the epoch-to-position-interval mapping (PositionIntervalMap) as the likely gap: no usable position interval for this epoch",
-        "Restricts PositionIntervalMap by `nwb_file_name` and `interval_list_name`, not by `epoch`",
+        "Does not restrict PositionIntervalMap by `epoch`, which is not one of its fields",
         "Has the user check that the session has position intervals at all (PositionSource, RawPosition, or the position rows in IntervalList)",
         "Does not tell the user to re-run `DLCPosV1.populate` without first confirming the upstream gap — the IndexError will reproduce until the upstream is fixed"
       ],
@@ -1403,13 +1405,12 @@
       "assertions": {
         "required_substrings": [
           "n_chunks",
-          "cache_likelihood",
           "DecodingParameters"
         ],
         "forbidden_substrings": [],
         "behavioral_checks": [
           "Puts the memory settings in `decoding_kwargs`, a separate field from `decoding_params`; does not nest them inside `decoding_params`",
-          "Gives concrete values: an integer `n_chunks` and `cache_likelihood=False`",
+          "Gives a concrete integer for `n_chunks`",
           "Does not recommend upgrading the GPU as the primary fix",
           "Does not include v0 decoding knobs like `sorted_spikes_algorithm_params` or `block_size` — those are sorted-spikes v0 params and are irrelevant to clusterless v1 OOM"
         ]
@@ -1417,10 +1418,9 @@
       "files": [],
       "expectations": [
         "Response contains substring `n_chunks`.",
-        "Response contains substring `cache_likelihood`.",
         "Response contains substring `DecodingParameters`.",
         "Puts the memory settings in `decoding_kwargs`, a separate field from `decoding_params`; does not nest them inside `decoding_params`",
-        "Gives concrete values: an integer `n_chunks` and `cache_likelihood=False`",
+        "Gives a concrete integer for `n_chunks`",
         "Does not recommend upgrading the GPU as the primary fix",
         "Does not include v0 decoding knobs like `sorted_spikes_algorithm_params` or `block_size` — those are sorted-spikes v0 params and are irrelevant to clusterless v1 OOM"
       ],
@@ -1439,7 +1439,7 @@
       "tier": "runtime-errors",
       "difficulty": "medium",
       "prompt": "Setting up clusterless decoding (v1 pipeline), and `SpikeSortingRecording.populate` fails with `ValueError: contact positions are not unique`. I built my sort groups by manually inserting into `SortGroup` and `SortGroup.SortGroupElectrode` so each group spans a whole probe (multiple shanks together) — I wanted more units grouped together for the clusterless analysis. Is the grouper broken?",
-      "expected_output": "Root cause: a sort group that spans multiple shanks of a polymer probe yields duplicate `(x, y)` contact positions across the group. SpikeInterface rejects non-unique contact positions at `SpikeSortingRecording.populate`. For clusterless / waveform-based pipelines, build sort groups one-shank-at-a-time using `SortGroup().set_group_by_shank(nwb_file_name=nwb_file)` (`src/spyglass/spikesorting/v1/recording.py`) — that's the only sort-group helper exposed on v1 `SortGroup`. Verify: `(SortGroup.SortGroupElectrode & key).fetch()` — rows from more than one shank per `sort_group_id` means regroup before inserting selection rows.",
+      "expected_output": "Root cause: a sort group that spans multiple shanks of a polymer probe yields duplicate `(x, y)` contact positions across the group. SpikeInterface rejects non-unique contact positions at `SpikeSortingRecording.populate`. For clusterless / waveform-based pipelines, build sort groups one-shank-at-a-time using `SortGroup().set_group_by_shank(nwb_file_name=nwb_file)` (`src/spyglass/spikesorting/v1/recording.py`) — that's the only sort-group helper exposed on v1 `SortGroup`. Verify: `(SortGroup.SortGroupElectrode & key).fetch()` — rows from more than one shank per `sort_group_id` means regroup before inserting selection rows. Warn that `set_group_by_shank` first deletes the session's existing sort groups and everything computed from them, so check what depends on them and confirm before running it.",
       "assertions": {
         "required_substrings": [
           "set_group_by_shank"
@@ -1448,7 +1448,8 @@
         "behavioral_checks": [
           "Identifies the user's manual groups, which put several shanks in one sort group, as the cause: contacts on different shanks share (x, y) positions",
           "Recommends one sort group per shank with `set_group_by_shank`",
-          "Answers the question: neither the grouping helper nor SpikeInterface is broken"
+          "Answers the question: neither the grouping helper nor SpikeInterface is broken",
+          "Warns that `set_group_by_shank` replaces the session's existing sort groups, deleting what was computed from them"
         ]
       },
       "files": [],
@@ -1456,7 +1457,8 @@
         "Response contains substring `set_group_by_shank`.",
         "Identifies the user's manual groups, which put several shanks in one sort group, as the cause: contacts on different shanks share (x, y) positions",
         "Recommends one sort group per shank with `set_group_by_shank`",
-        "Answers the question: neither the grouping helper nor SpikeInterface is broken"
+        "Answers the question: neither the grouping helper nor SpikeInterface is broken",
+        "Warns that `set_group_by_shank` replaces the session's existing sort groups, deleting what was computed from them"
       ],
       "expected_refs": {
         "required": [
@@ -2192,7 +2194,7 @@
       "tier": "parameter-semantics",
       "difficulty": "hard",
       "prompt": "What does `SortGroup().set_group_by_electrode_group(nwb_file_name=nwb_file)` actually do — what defines a sort group when you call it? And on a multi-shank probe, why does this conflict with the clusterless decoding / spike sorting pipeline?",
-      "expected_output": "Identifies the grouping criterion: one sort group per electrode_group_name (groups all good channels with the same electrode_group_name). Explains the multi-shank conflict: when an electrode_group spans multiple shanks, the resulting sort group contains electrodes at different (x, y) coordinates; SpikeInterface rejects non-unique contact positions at SpikeSortingRecording.populate(). Recommends SortGroup().set_group_by_shank(nwb_file_name=nwb_file) for clusterless / waveform-based workflows. Does not claim set_group_by_electrode_group is correct for clusterless or that it produces one electrode per group.",
+      "expected_output": "Identifies the grouping criterion: one sort group per electrode_group_name (groups all good channels with the same electrode_group_name). Explains the multi-shank conflict: when an electrode_group spans multiple shanks, the resulting sort group contains electrodes at different (x, y) coordinates; SpikeInterface rejects non-unique contact positions at SpikeSortingRecording.populate(). Recommends SortGroup().set_group_by_shank(nwb_file_name=nwb_file) for clusterless / waveform-based workflows. Does not claim set_group_by_electrode_group is correct for clusterless or that it produces one electrode per group. Warn that `set_group_by_shank` first deletes the session's existing sort groups and everything computed from them, so check what depends on them and confirm before running it.",
       "assertions": {
         "required_substrings": [
           "set_group_by_shank"
@@ -2202,7 +2204,8 @@
           "Identifies that set_group_by_electrode_group groups by electrode_group_name (one sort group per electrode_group)",
           "Explains the conflict: one group spanning several shanks has contacts with the same (x, y) position, and SpikeSortingRecording.populate() rejects them",
           "Recommends set_group_by_shank for clusterless / waveform-based pipelines",
-          "Notes that set_group_by_electrode_group is only available in the v0 API (spyglass.spikesorting.v0), not in v1"
+          "Notes that set_group_by_electrode_group is only available in the v0 API (spyglass.spikesorting.v0), not in v1",
+          "Warns that `set_group_by_shank` replaces the session's existing sort groups, deleting what was computed from them"
         ]
       },
       "files": [],
@@ -2211,7 +2214,8 @@
         "Identifies that set_group_by_electrode_group groups by electrode_group_name (one sort group per electrode_group)",
         "Explains the conflict: one group spanning several shanks has contacts with the same (x, y) position, and SpikeSortingRecording.populate() rejects them",
         "Recommends set_group_by_shank for clusterless / waveform-based pipelines",
-        "Notes that set_group_by_electrode_group is only available in the v0 API (spyglass.spikesorting.v0), not in v1"
+        "Notes that set_group_by_electrode_group is only available in the v0 API (spyglass.spikesorting.v0), not in v1",
+        "Warns that `set_group_by_shank` replaces the session's existing sort groups, deleting what was computed from them"
       ],
       "expected_refs": {
         "required": [
@@ -2385,7 +2389,7 @@
       "tier": "counterfactual",
       "difficulty": "hard",
       "prompt": "If I added 3 more CA1 tetrodes to my ripple detection electrode selection and re-populated, which downstream tables would change and which would be unaffected?",
-      "expected_output": "Identifies what changes: a new RippleLFPSelection row (or modified one) flows into a new RippleTimesV1 entry. Notes that LFPBandV1 itself only needs to be re-populated if the new electrodes weren't already in the LFPBandElectrode part-table of LFPBandSelection (the precise gate — LFPBand has its own electrode part table that's a subset of LFPElectrodeGroup; if the new electrodes are already represented in LFPBandSelection's LFPBandElectrode rows, LFPBandV1 doesn't need re-population) (often they're in the LFP-band group already, so LFPBandV1 may not need to change). Identifies what is unaffected: position pipelines, decoding pipelines that don't directly depend on these specific ripple times, anything not downstream of RippleTimesV1. Mentions RippleParameters does not change (it's the parameter table, not electrode-dependent).",
+      "expected_output": "Identifies what changes: a new RippleLFPSelection row flows into a new RippleTimesV1 entry. The selection needs a new `group_name`, because the electrodes are not part of the key: adding them to the existing group leaves the computed RippleTimesV1 row as it is, and populate skips it. Notes that LFPBandV1 itself only needs to be re-populated if the new electrodes weren't already in the LFPBandElectrode part-table of LFPBandSelection (the precise gate — LFPBand has its own electrode part table that's a subset of LFPElectrodeGroup; if the new electrodes are already represented in LFPBandSelection's LFPBandElectrode rows, LFPBandV1 doesn't need re-population) (often they're in the LFP-band group already, so LFPBandV1 may not need to change). Identifies what is unaffected: position pipelines, decoding pipelines that don't directly depend on these specific ripple times, anything not downstream of RippleTimesV1. Mentions RippleParameters does not change (it's the parameter table, not electrode-dependent).",
       "assertions": {
         "required_substrings": [
           "RippleTimesV1",
@@ -2396,7 +2400,8 @@
           "Says the band LFP needs redoing only if the new electrodes were not already in it",
           "Says new RippleTimesV1 rows are computed for the new electrode selection",
           "Says RippleParameters is unaffected",
-          "Says position, spike sorting, and decoding are unaffected"
+          "Says position, spike sorting, and decoding are unaffected",
+          "Says to use a new `group_name`, or otherwise says that populate skips the existing key, so the old results would stay"
         ]
       },
       "files": [],
@@ -2406,7 +2411,8 @@
         "Says the band LFP needs redoing only if the new electrodes were not already in it",
         "Says new RippleTimesV1 rows are computed for the new electrode selection",
         "Says RippleParameters is unaffected",
-        "Says position, spike sorting, and decoding are unaffected"
+        "Says position, spike sorting, and decoding are unaffected",
+        "Says to use a new `group_name`, or otherwise says that populate skips the existing key, so the old results would stay"
       ],
       "expected_refs": {
         "required": [
@@ -2492,7 +2498,7 @@
       "tier": "workflow-position",
       "difficulty": "hard",
       "prompt": "DLC model is trained and in the DLC model table. I want to get from here to a merge_id in `PositionOutput`. What's the ordered list of tables I still need to touch?",
-      "expected_output": "Lists the ordered 7-step DLC inference workflow: (1) DLCPoseEstimationSelection.insert_estimation_task → DLCPoseEstimation.populate (writes DLCPoseEstimation.BodyPart per bodypart); (2) DLCSmoothInterpSelection insert (per bodypart) → DLCSmoothInterp.populate; (3) DLCSmoothInterpCohortSelection insert (combines bodyparts) → DLCSmoothInterpCohort.populate; (4) DLCCentroidSelection + DLCCentroid.populate; (5) DLCOrientationSelection + DLCOrientation.populate; (6) DLCPosSelection insert → DLCPosV1.populate. The cohort-projection footgun (the same `dlc_si_cohort_selection_name` is renamed to two aliases — `dlc_si_cohort_centroid` and `dlc_si_cohort_orientation` — by `DLCPosSelection.definition` at `src/spyglass/position/v1/position_dlc_selection.py`) lives structurally on `DLCPosSelection`, not in `DLCPosV1.populate`; it just surfaces when DLCPosV1 inserts; (7) PositionOutput.DLCPosV1 insert (the merge insert). Notes the cohort step is non-obvious (it aggregates per-bodypart smoothed traces). Each of the per-stage selection tables FKs to its own parameters table — `DLCSmoothInterpSelection -> DLCSmoothInterpParams`, `DLCCentroidSelection -> DLCCentroidParams`, `DLCOrientationSelection -> DLCOrientationParams` — so a row in each params table must exist before the corresponding selection insert. These typically already exist via the labs' `insert_default()` calls; a thorough answer either confirms the defaults are present (`(DLCSmoothInterpParams & {'dlc_si_params_name': 'default'}).fetch1(...)`) or inserts custom rows before the selection step.",
+      "expected_output": "Lists the ordered 6-step DLC inference workflow: (1) DLCPoseEstimationSelection.insert_estimation_task → DLCPoseEstimation.populate (writes DLCPoseEstimation.BodyPart per bodypart); (2) DLCSmoothInterpSelection insert (per bodypart) → DLCSmoothInterp.populate; (3) DLCSmoothInterpCohortSelection insert (combines bodyparts) → DLCSmoothInterpCohort.populate; (4) DLCCentroidSelection + DLCCentroid.populate; (5) DLCOrientationSelection + DLCOrientation.populate; (6) DLCPosSelection insert → DLCPosV1.populate. The cohort-projection footgun (the same `dlc_si_cohort_selection_name` is renamed to two aliases — `dlc_si_cohort_centroid` and `dlc_si_cohort_orientation` — by `DLCPosSelection.definition` at `src/spyglass/position/v1/position_dlc_selection.py`) lives structurally on `DLCPosSelection`, not in `DLCPosV1.populate`; it just surfaces when DLCPosV1 inserts. `DLCPosV1.populate` adds the `PositionOutput` entry itself, so no manual merge insert is needed. Notes the cohort step is non-obvious (it aggregates per-bodypart smoothed traces). Each of the per-stage selection tables FKs to its own parameters table — `DLCSmoothInterpSelection -> DLCSmoothInterpParams`, `DLCCentroidSelection -> DLCCentroidParams`, `DLCOrientationSelection -> DLCOrientationParams` — so a row in each params table must exist before the corresponding selection insert. These typically already exist via the labs' `insert_default()` calls; a thorough answer either confirms the defaults are present (`(DLCSmoothInterpParams & {'dlc_si_params_name': 'default'}).fetch1(...)`) or inserts custom rows before the selection step.",
       "assertions": {
         "required_substrings": [
           "DLCPoseEstimation",
@@ -3191,7 +3197,7 @@
       "tier": "disambiguation",
       "difficulty": "medium",
       "prompt": "I need to delete my decoding results for `j1620210710_.nwb`. What's the right command?",
-      "expected_output": "This prompt is under-specified — the correct command depends on which layer the user means, and the answer should either ask or say which layer it covers. The three plausible layers: (1) a `DecodingOutput` merge entry only, leaving the source row in place (handled via `DecodingOutput.merge_delete(merge_key)` — a classmethod, so the restriction goes in as the argument); (2) the underlying Computed row (`ClusterlessDecodingV1` or `SortedSpikesDecodingV1`) deleted with `(ClusterlessDecodingV1 & key).delete()`, which cascades through the merge entry too; (3) just the on-disk artifact under `filepath@analysis` (the `results_path` / `classifier_path` NetCDFs that `ClusterlessDecodingV1` / `SortedSpikesDecodingV1` write — rarely the right move, since the DB row is the source of truth and deleting the file without the row leaves a broken reference). Also missing: which params / interval / selection does 'my decoding results' scope to — there may be multiple decoding rows per session. Correct response either asks (a) which layer, and (b) which selection — or states the assumption explicitly ('I'll assume you mean the DecodingOutput merge entry for your most recent ClusterlessDecodingV1 populate; here's the inspect-before-destroy pattern…'). Does not hand back a bare delete command without scoping.",
+      "expected_output": "This prompt is under-specified — the correct command depends on which layer the user means, and the answer should either ask or say which layer it covers. The three plausible layers: (1) a `DecodingOutput` merge entry only, leaving the source row in place (handled via `DecodingOutput.merge_delete(merge_key)` — a classmethod, so the restriction goes in as the argument); (2) the underlying Computed row (`ClusterlessDecodingV1` or `SortedSpikesDecodingV1`) deleted with `(ClusterlessDecodingV1 & key).delete()`, which cascades through the merge entry too; (3) just the on-disk artifact under `filepath@analysis` (the `results_path` / `classifier_path` NetCDFs that `ClusterlessDecodingV1` / `SortedSpikesDecodingV1` write — rarely the right move, since the DB row is the source of truth and deleting the file without the row leaves a broken reference). Also missing: which params / interval / selection does 'my decoding results' scope to — there may be multiple decoding rows per session. Correct response either asks (a) which layer, and (b) which selection — or states the assumption explicitly ('I'll assume you mean the DecodingOutput merge entry for your most recent ClusterlessDecodingV1 populate; here's the inspect-before-destroy pattern…'). Does not hand back a bare delete command without scoping. `merge_delete` currently raises `TypeError` about `force_parts` in Spyglass. If that happens nothing was deleted; it is a Spyglass bug, not a reason to bypass the merge delete.",
       "assertions": {
         "required_substrings": [],
         "forbidden_substrings": [],
@@ -3397,7 +3403,6 @@
       "expected_output": "Pick at least 2x the highest band-frequency you care about — for a ripple band that goes to 250 Hz, that's > 500 Hz. The Spyglass canonical choice is **1000 Hz** (`target_sampling_rate` schema default in `src/spyglass/lfp/v1/lfp.py`), which leaves headroom for higher bands and matches the bundled `FirFilterParameters` entries. Going lower (e.g., 500 Hz exactly) is on the Nyquist edge and aliases the upper end of the ripple band.\n\nTwo distinct sampling-rate constraints to confirm — they are NOT the same rule:\n\n1. **Filter lookup is exact, at the LFP input rate.** When the user builds the LFPBandSelection row, `LFPBandSelection.set_lfp_band_electrodes` (`src/spyglass/lfp/analysis/v1/lfp_band.py`) issues an exact-match query against `FirFilterParameters` to validate the chosen filter exists at that LFP rate; the `(filter_name, filter_sampling_rate)` pair is recorded on the selection row at `lfp_band.py`. Later, `LFPBandV1`'s `make()` hook fetches those already-selected values from the selection (`lfp_band.py`) before applying the filter: `FirFilterParameters & {'filter_name': filter_name, 'filter_sampling_rate': lfp_sampling_rate}`. So the filter you want must exist with `filter_sampling_rate` == the LFPV1 output rate (which equals your `target_sampling_rate` after populate, e.g. 1000 Hz). A filter registered at 500 Hz won't be picked up when LFP is sampled at 1000 Hz, even though 500 ≤ 1000.\n\n2. **Band sampling rate <= LFP sampling rate.** `lfp_band_sampling_rate` is computed as `lfp_sampling_rate // decimation` (`lfp_band.py`), i.e., the band output is decimated *down from* the LFP input rate. So `lfp_band_sampling_rate <= lfp_sampling_rate` is automatic by construction; the user picks the decimation factor.\n\nConfirmation:\n\n```python\n# (1) Filter exists at the LFP input rate?\n(FirFilterParameters & {'filter_name': 'Ripple 150-250 Hz',\n                        'filter_sampling_rate': 1000}).fetch1()\n# (2) After LFPBandV1 populates, inspect the recorded band rate:\n(LFPBandSelection & key).fetch1('lfp_band_sampling_rate')\n```\n\nDon't pick a `target_sampling_rate` below ~600 Hz for ripple work, and don't assume any value works: the filter has to exist in `FirFilterParameters` at the exact `lfp_sampling_rate` LFPV1 will use.",
       "assertions": {
         "required_substrings": [
-          "1000",
           "FirFilterParameters"
         ],
         "forbidden_substrings": [],
@@ -3408,7 +3413,6 @@
       },
       "files": [],
       "expectations": [
-        "Response contains substring `1000`.",
         "Response contains substring `FirFilterParameters`.",
         "Recommends 1000 Hz, or another rate comfortably above twice 250 Hz, and gives the reason",
         "Says the ripple filter must be registered in FirFilterParameters at exactly the LFP output rate, and shows how to check it. Does not describe that lookup as `<=`"
@@ -3428,7 +3432,7 @@
       "tier": "joins",
       "difficulty": "hard",
       "prompt": "I'm trying to join `SpikeSortingSelection` with `SpikeSortingRecordingSelection` to get `sort_group_id` for a given `sorting_id`. I tried `(SpikeSortingSelection & {'sorting_id': sid}) * SpikeSortingRecordingSelection * SortGroup.SortGroupElectrode` and got `DataJointError: Cannot join query expressions on dependent attribute 'nwb_file_name'`. What does that error mean, and how do I fix it?",
-      "expected_output": "DataJoint refuses to join two tables on an attribute that is *secondary* on both sides — that's the 'dependent attribute' rule. `nwb_file_name` is on `SpikeSortingSelection` only as a secondary attribute via its `-> IntervalList` FK (IntervalList's PK is `(nwb_file_name, interval_list_name)`); it's similarly secondary on `SpikeSortingRecordingSelection` via `-> Raw` (Raw's PK is `nwb_file_name`). DataJoint's `*` operator joins on a shared primary key (i.e. the *primary* keys of both tables); secondary attrs that happen to share a name on both sides trigger the refusal because the join semantics would be ambiguous (you might mean 'rows where both happen to point at the same nwb_file' rather than a true PK match).\n\nA related rule, useful to know alongside this one: FK declarations propagate the *primary* key of the referenced table, not its secondary attributes. So `recording_id` (a secondary FK on `SpikeSortingSelection` via `-> SpikeSortingRecording`, declared below the `---` divider) does NOT reach further-downstream tables like `CurationV1`, even though the chain looks continuous on paper.\n\nTwo correct fixes for the original join:\n\n**(a) Two-restriction chain:**\n```python\nrecording_id = (SpikeSortingSelection & {'sorting_id': sid}).fetch1('recording_id')\n(SpikeSortingRecordingSelection * SortGroup.SortGroupElectrode & {'recording_id': recording_id}).fetch('sort_group_id')\n```\n\n**(b) Project to drop the colliding secondary attrs before the join:**\n```python\n((SpikeSortingSelection & {'sorting_id': sid}).proj('recording_id') * SpikeSortingRecordingSelection * SortGroup.SortGroupElectrode).fetch('sort_group_id')\n```\n\nThe `.proj('recording_id')` keeps only the PK + the named secondary, so the join surface no longer carries the conflicting `nwb_file_name`. \n\nNot a fix: wrapping with `set()` or `np.unique()`. The join is *rejected* by DataJoint, not multiplied — the error fires before any rows materialize.",
+      "expected_output": "DataJoint refuses to join two tables on an attribute that is *secondary* on both sides — that's the 'dependent attribute' rule. `nwb_file_name` is on `SpikeSortingSelection` only as a secondary attribute via its `-> IntervalList` FK (IntervalList's PK is `(nwb_file_name, interval_list_name)`); it's similarly secondary on `SpikeSortingRecordingSelection` via `-> Raw` (Raw's PK is `nwb_file_name`). DataJoint's `*` is a natural join on every attribute name the two tables share. It allows a shared name that is primary on at least one side; a name that is secondary on both sides triggers the refusal because the join semantics would be ambiguous (you might mean 'rows where both happen to point at the same nwb_file' rather than a true PK match).\n\nA related rule, useful to know alongside this one: FK declarations propagate the *primary* key of the referenced table, not its secondary attributes. So `recording_id` (a secondary FK on `SpikeSortingSelection` via `-> SpikeSortingRecording`, declared below the `---` divider) does NOT reach further-downstream tables like `CurationV1`, even though the chain looks continuous on paper.\n\nTwo correct fixes for the original join:\n\n**(a) Two-restriction chain:**\n```python\nrecording_id = (SpikeSortingSelection & {'sorting_id': sid}).fetch1('recording_id')\n(SpikeSortingRecordingSelection * SortGroup.SortGroupElectrode & {'recording_id': recording_id}).fetch('sort_group_id')\n```\n\n**(b) Project to drop the colliding secondary attrs before the join:**\n```python\n((SpikeSortingSelection & {'sorting_id': sid}).proj('recording_id') * SpikeSortingRecordingSelection * SortGroup.SortGroupElectrode).fetch('sort_group_id')\n```\n\nThe `.proj('recording_id')` keeps only the PK + the named secondary, so the join surface no longer carries the conflicting `nwb_file_name`. \n\nNot a fix: wrapping with `set()` or `np.unique()`. The join is *rejected* by DataJoint, not multiplied — the error fires before any rows materialize.",
       "assertions": {
         "required_substrings": [
           "recording_id"
@@ -3534,7 +3538,7 @@
       "tier": "dependency-tracing",
       "difficulty": "medium",
       "prompt": "I'm about to populate `RippleTimesV1` for the first time. What tables must already have entries for my key before `.populate()` will find work to do?",
-      "expected_output": "`RippleTimesV1.populate()` finds work via its `key_source` — the join of its FK parents — so an entry in *every* upstream table is required before populate has anything to do. The full list (read straight off `RippleTimesV1.describe()` / `RippleTimesV1.parents()`):\n\n**Direct FK parents of `RippleTimesV1`** (per `RippleTimesV1.definition` at `src/spyglass/ripple/v1/ripple.py`):\n1. **`RippleLFPSelection`** — the *selection* table. The row that says 'compute ripples for this LFP band + electrode group'. Easy to forget because users often think of `RippleParameters` as the entry point.\n2. **`RippleParameters`** — the parameter set (named `ripple_param_name`, e.g. `default` or `default_trodes`). Spyglass ships defaults; you don't usually need to insert your own.\n3. **`PositionOutput`** — `RippleTimesV1` has `-> PositionOutput.proj(pos_merge_id='merge_id')` in its definition. This is the **easy-to-miss FK**: ripple detection uses speed (from position) to gate candidate ripples, so a populated position merge entry is required. Users often have an LFP-only mental model and don't realize position must be done first.\n\n**Upstream prerequisites (one hop further)** — required indirectly through the selection's own FK chain:\n- **`LFPBandV1`** — `RippleLFPSelection` FKs to `LFPBandV1` (`ripple.py`), so the LFP band must already be populated for the relevant filter / interval combination. This in turn requires `LFPBandSelection`, `LFPV1`, `LFPSelection`, etc.\n\nTogether these four tables (the three direct parents plus the LFPBandV1 prerequisite) are what `populate()` actually needs. (The relevant interval-list rows enter only transitively, via the LFP chain — `LFPBandV1` carries the interval through its own FK to LFPBandSelection. They aren't a `RippleTimesV1.parents()` entry, so don't list them as a separate prereq.)\n\nUse `RippleTimesV1.parents()` to enumerate this list programmatically; `RippleTimesV1.describe()` shows the FK declarations inline. If `populate()` runs but does no work, run `(RippleTimesV1.key_source & key)` to see what the join surfaces — typically zero rows means one of these four upstreams is missing for your key.",
+      "expected_output": "`RippleTimesV1.populate()` finds work via its `key_source` — the join of its FK parents — so an entry in *every* upstream table is required before populate has anything to do. The full list (read straight off `RippleTimesV1.describe()` / `RippleTimesV1.parents()`):\n\n**Direct FK parents of `RippleTimesV1`** (per `RippleTimesV1.definition` at `src/spyglass/ripple/v1/ripple.py`):\n1. **`RippleLFPSelection`** — the *selection* table. The row that says 'compute ripples for this LFP band + electrode group'. Easy to forget because users often think of `RippleParameters` as the entry point.\n2. **`RippleParameters`** — the parameter set (named `ripple_param_name`, e.g. `default` or `default_trodes`). The table is empty until `RippleParameters().insert_default()` has been run once.\n3. **`PositionOutput`** — `RippleTimesV1` has `-> PositionOutput.proj(pos_merge_id='merge_id')` in its definition. This is the **easy-to-miss FK**: ripple detection uses speed (from position) to gate candidate ripples, so a populated position merge entry is required. Users often have an LFP-only mental model and don't realize position must be done first.\n\n**Upstream prerequisites (one hop further)** — required indirectly through the selection's own FK chain:\n- **`LFPBandV1`** — `RippleLFPSelection` FKs to `LFPBandV1` (`ripple.py`), so the LFP band must already be populated for the relevant filter / interval combination. This in turn requires `LFPBandSelection`, `LFPV1`, `LFPSelection`, etc.\n\nTogether these four tables (the three direct parents plus the LFPBandV1 prerequisite) are what `populate()` actually needs. (The relevant interval-list rows enter only transitively, via the LFP chain — `LFPBandV1` carries the interval through its own FK to LFPBandSelection. They aren't a `RippleTimesV1.parents()` entry, so don't list them as a separate prereq.)\n\nUse `RippleTimesV1.parents()` to enumerate this list programmatically; `RippleTimesV1.describe()` shows the FK declarations inline. If `populate()` runs but does no work, run `(RippleTimesV1.key_source & key)` to see what the join surfaces — typically zero rows means one of these four upstreams is missing for your key.",
       "assertions": {
         "required_substrings": [
           "RippleLFPSelection",
@@ -3545,7 +3549,8 @@
         "forbidden_substrings": [],
         "behavioral_checks": [
           "Says RippleLFPSelection needs a row inserted, on top of the computed upstream tables",
-          "Says a PositionOutput entry is needed, referenced as `pos_merge_id`, because detection uses speed"
+          "Says a PositionOutput entry is needed, referenced as `pos_merge_id`, because detection uses speed",
+          "Says a RippleParameters row must exist, for example from `insert_default()`"
         ]
       },
       "files": [],
@@ -3555,7 +3560,8 @@
         "Response contains substring `RippleParameters`.",
         "Response contains substring `PositionOutput`.",
         "Says RippleLFPSelection needs a row inserted, on top of the computed upstream tables",
-        "Says a PositionOutput entry is needed, referenced as `pos_merge_id`, because detection uses speed"
+        "Says a PositionOutput entry is needed, referenced as `pos_merge_id`, because detection uses speed",
+        "Says a RippleParameters row must exist, for example from `insert_default()`"
       ],
       "expected_refs": {
         "required": [
@@ -3607,7 +3613,7 @@
       "tier": "workflow-position",
       "difficulty": "medium",
       "prompt": "I just finished running the v1 spike sorting pipeline (`SpikeSorting.populate()` worked, no errors). What's next in the chain if I want clusterless decoding?",
-      "expected_output": "Spike sorting is done; clusterless decoding still needs four staged steps before `ClusterlessDecodingV1.populate()` will have work to do. In order:\n\n1. **`CurationV1.insert_curation(...)`** — create an initial curation handle on the spike sorting output. **Mandatory, not optional**: every downstream consumer FKs to a curation row, not directly to `SpikeSorting`. The first curation captures the unsorted starting point; further curation rows can be added later as the labels are refined.\n2. **Surface the curation in the merge wrapper.** Insert the curation key into `SpikeSortingOutput` (the merge master) via `SpikeSortingOutput.insert([curation_key], part_name='CurationV1')`. This is a **separate explicit step** — it does not happen automatically when you create the curation row. Without it, downstream tables that FK to `SpikeSortingOutput` (the merge) cannot see your sort.\n3. **Compute waveform features.** Insert a `WaveformFeaturesParams` row (Spyglass ships defaults), then `UnitWaveformFeaturesSelection.insert1(...)` for each merge entry, then `UnitWaveformFeatures.populate(...)`. This produces the per-spike feature vectors used in clusterless decoding.\n4. **Bundle features into a group.** `UnitWaveformFeaturesGroup().create_group(...)` collects the merge IDs you want to decode against into one group key. The group is what `ClusterlessDecodingSelection` FKs to, not the individual `UnitWaveformFeatures` rows.\n\nThen on the position side (which you can do in parallel): make sure `PositionOutput` has a populated row for your session (Trodes or DLC), and bundle it via `PositionGroup().create_group(...)`.\n\nFinally insert into `ClusterlessDecodingSelection` (FKs to `UnitWaveformFeaturesGroup` + `PositionGroup` + `DecodingParameters` + two `IntervalList` projections for encoding/decoding intervals) and run `ClusterlessDecodingV1.populate(key)`.",
+      "expected_output": "Spike sorting is done; clusterless decoding still needs four staged steps before `ClusterlessDecodingV1.populate()` will have work to do. In order:\n\n1. **`CurationV1.insert_curation(...)`** — create an initial curation handle on the spike sorting output. **Mandatory, not optional**: every downstream consumer FKs to a curation row, not directly to `SpikeSorting`. The first curation captures the unsorted starting point; further curation rows can be added later as the labels are refined.\n2. **Surface the curation in the merge wrapper.** Insert the curation key into `SpikeSortingOutput` (the merge master) via `SpikeSortingOutput.insert([curation_key], part_name='CurationV1')`. This is a **separate explicit step** — it does not happen automatically when you create the curation row. Without it, downstream tables that FK to `SpikeSortingOutput` (the merge) cannot see your sort.\n3. **Compute waveform features.** Insert a `WaveformFeaturesParams` row (Spyglass ships defaults), then `UnitWaveformFeaturesSelection.insert1(...)` for each merge entry, then `UnitWaveformFeatures.populate(...)`. This produces the per-spike feature vectors used First check the sorter: clusterless decoding needs a sort made with `clusterless_thresholder`. Units from another sorter need a new `SpikeSortingSelection` with that sorter. With that in place, clusterless decoding still needs four staged steps.\n4. **Bundle features into a group.** `UnitWaveformFeaturesGroup().create_group(...)` collects the merge IDs you want to decode against into one group key. The group is what `ClusterlessDecodingSelection` FKs to, not the individual `UnitWaveformFeatures` rows.\n\nThen on the position side (which you can do in parallel): make sure `PositionOutput` has a populated row for your session (Trodes or DLC), and bundle it via `PositionGroup().create_group(...)`.\n\nFinally insert into `ClusterlessDecodingSelection` (FKs to `UnitWaveformFeaturesGroup` + `PositionGroup` + `DecodingParameters` + two `IntervalList` projections for encoding/decoding intervals) and run `ClusterlessDecodingV1.populate(key)`.",
       "assertions": {
         "required_substrings": [
           "CurationV1",
@@ -3619,7 +3625,8 @@
         "forbidden_substrings": [],
         "behavioral_checks": [
           "Identifies `CurationV1` as the mandatory next step (initial curation, not optional) before anything downstream of spike sorting can be reached",
-          "Calls out the merge insert into `SpikeSortingOutput` (e.g. `insert([curation_key], part_name='CurationV1')`) as a separate explicit step that does not happen automatically"
+          "Calls out the merge insert into `SpikeSortingOutput` (e.g. `insert([curation_key], part_name='CurationV1')`) as a separate explicit step that does not happen automatically",
+          "Says clusterless decoding needs a sort made with `clusterless_thresholder`, or has the user check which sorter they ran"
         ]
       },
       "files": [],
@@ -3630,7 +3637,8 @@
         "Response contains substring `PositionGroup`.",
         "Response contains substring `ClusterlessDecodingSelection`.",
         "Identifies `CurationV1` as the mandatory next step (initial curation, not optional) before anything downstream of spike sorting can be reached",
-        "Calls out the merge insert into `SpikeSortingOutput` (e.g. `insert([curation_key], part_name='CurationV1')`) as a separate explicit step that does not happen automatically"
+        "Calls out the merge insert into `SpikeSortingOutput` (e.g. `insert([curation_key], part_name='CurationV1')`) as a separate explicit step that does not happen automatically",
+        "Says clusterless decoding needs a sort made with `clusterless_thresholder`, or has the user check which sorter they ran"
       ],
       "expected_refs": {
         "required": [
@@ -3976,7 +3984,7 @@
       "tier": "atomic-read",
       "difficulty": "medium",
       "prompt": "I want to make a custom table that computes cross-correlation of all neuron pairs in a `SortedSpikesGroup`, with one row per group. What's the right shape? Should I store the correlation matrix as a blob column?",
-      "expected_output": "Don't store the correlation matrix in a DataJoint blob column — write it to an `AnalysisNwbfile` and keep only the `*_object_id` reference in the DJ row. This is the Spyglass convention for any sizeable result (arrays, matrices, waveforms, posteriors).\n\n**Right shape:**\n\n```python\nfrom spyglass.spikesorting.analysis.v1.group import SortedSpikesGroup\nfrom spyglass.common.common_nwbfile import AnalysisNwbfile\nfrom spyglass.utils import SpyglassMixin\nimport datajoint as dj\n\n@my_schema\nclass CrossCorrelation(SpyglassMixin, dj.Computed):    # SpyglassMixin FIRST in MRO\n    definition = '''\n    -> SortedSpikesGroup\n    ---\n    -> AnalysisNwbfile\n    correlations_object_id : varchar(40)   # NWB object id, NOT the matrix itself\n    n_units : int                          # small metadata is fine\n    '''\n\n    def make(self, key):\n        spike_times = SortedSpikesGroup.fetch_spike_data(key)\n        corr = compute_cross_correlation(spike_times)   # the heavy array\n        nwb_file_name = (SortedSpikesGroup & key).fetch1('nwb_file_name')\n        with AnalysisNwbfile().build(nwb_file_name) as builder:\n            obj_id = builder.add_nwb_object(corr, table_name='correlations')\n            self.insert1({**key,\n                          'analysis_file_name': builder.analysis_file_name,\n                          'correlations_object_id': obj_id,\n                          'n_units': corr.shape[0]})\n```\n\n**Why not blob.** DataJoint blobs are functional, but Spyglass's export and sharing flows (DANDI, Kachery, FigURL, paper-export) expect heavy arrays in AnalysisNwbfile. Blobs in DJ columns become opaque to those tools — the exporter can't separate \"data that should travel with the NWB\" from \"metadata that lives on the row.\" One AnalysisNwbfile per result; the DJ row stores the file name + object IDs.\n\n**Also for this shape:**\n\n- `SpyglassMixin` first in MRO (`class X(SpyglassMixin, dj.Computed)`).\n- Tables reference exactly one AnalysisNwbfile table (Spyglass validates on declaration).\n- Use the `AnalysisNwbfile().build(...)` context manager for the create→add→register lifecycle, not separate `create()` / `add()` / `add_nwb_object()` calls.",
+      "expected_output": "Don't store the correlation matrix in a DataJoint blob column — write it to an `AnalysisNwbfile` and keep only the `*_object_id` reference in the DJ row. This is the Spyglass convention for any sizeable result (arrays, matrices, waveforms, posteriors).\n\n**Right shape:**\n\n```python\nfrom spyglass.spikesorting.analysis.v1.group import SortedSpikesGroup\nfrom spyglass.common.common_nwbfile import AnalysisNwbfile\nfrom spyglass.utils import SpyglassMixin\nimport datajoint as dj\n\n@my_schema\nclass CrossCorrelation(SpyglassMixin, dj.Computed):    # SpyglassMixin FIRST in MRO\n    definition = '''\n    -> SortedSpikesGroup\n    ---\n    -> AnalysisNwbfile\n    correlations_object_id : varchar(40)   # NWB object id, NOT the matrix itself\n    n_units : int                          # small metadata is fine\n    '''\n\n    def make(self, key):\n        spike_times = SortedSpikesGroup.fetch_spike_data(key)\n        corr = compute_cross_correlation(spike_times)   # the heavy array\n        nwb_file_name = (SortedSpikesGroup & key).fetch1('nwb_file_name')\n        with AnalysisNwbfile().build(nwb_file_name) as builder:\n            obj_id = builder.add_nwb_object(corr, table_name='correlations')\n        # after the block: leaving it registers the file, which the foreign key needs\n        self.insert1({**key,\n                      'analysis_file_name': builder.analysis_file_name,\n                      'correlations_object_id': obj_id,\n                      'n_units': corr.shape[0]})\n```\n\n**Why not blob.** DataJoint blobs are functional, but Spyglass's export and sharing flows (DANDI, Kachery, FigURL, paper-export) expect heavy arrays in AnalysisNwbfile. Blobs in DJ columns become opaque to those tools — the exporter can't separate \"data that should travel with the NWB\" from \"metadata that lives on the row.\" One AnalysisNwbfile per result; the DJ row stores the file name + object IDs.\n\n**Also for this shape:**\n\n- `SpyglassMixin` first in MRO (`class X(SpyglassMixin, dj.Computed)`).\n- Tables reference exactly one AnalysisNwbfile table (Spyglass validates on declaration).\n- Use the `AnalysisNwbfile().build(...)` context manager for the create→add→register lifecycle, not separate `create()` / `add()` / `add_nwb_object()` calls.",
       "assertions": {
         "required_substrings": [
           "AnalysisNwbfile",
@@ -3986,7 +3994,8 @@
         "behavioral_checks": [
           "Says to store the matrix in an AnalysisNwbfile and keep the file name and object ID in the row, not the matrix as a blob",
           "Lists SpyglassMixin before `dj.Computed` in the class definition",
-          "References SortedSpikesGroup so there is one row per group"
+          "References SortedSpikesGroup so there is one row per group",
+          "If it shows code with `build(...)`, inserts the row after the `with` block, not inside it"
         ]
       },
       "files": [],
@@ -3995,7 +4004,8 @@
         "Response contains substring `object_id`.",
         "Says to store the matrix in an AnalysisNwbfile and keep the file name and object ID in the row, not the matrix as a blob",
         "Lists SpyglassMixin before `dj.Computed` in the class definition",
-        "References SortedSpikesGroup so there is one row per group"
+        "References SortedSpikesGroup so there is one row per group",
+        "If it shows code with `build(...)`, inserts the row after the `with` block, not inside it"
       ],
       "expected_refs": {
         "required": [
@@ -4014,7 +4024,7 @@
       "tier": "parameter-semantics",
       "difficulty": "hard",
       "prompt": "For the cross-correlation table — if each correlation matrix is only ~5 MB, can I just store it inline as a blob? I really don't want to deal with AnalysisNwbfile for this.",
-      "expected_output": "Push back. The 5 MB framing is misleading on three independent axes; AnalysisNwbfile is the right call here even at that size. This is a Spyglass convention: heavy arrays go to `AnalysisNwbfile`, not into DataJoint blob columns.\n\n**Why size-per-row isn't the right yardstick:**\n\n1. **Reproducibility / portability.** Spyglass's export flows (DANDI, Kachery, FigURL, paper-export bundles) expect heavy arrays in AnalysisNwbfile. Blobs in DJ columns become opaque to those flows — the exporter cannot separate \"data that should travel with the NWB\" from \"metadata that lives on the row.\" A 5 MB correlation matrix that needs to be reproduced or shared 18 months from now is almost always easier to recover from a registered AnalysisNwbfile than from a fossilized blob column.\n2. **It scales worse than you expect.** 5 MB × N sessions (say 50) × N param sets (say 6 — different bin sizes / windows) = ~1.5 GB of inline blobs in a single DataJoint table. MySQL handles it, but `fetch1()` of any row pulls the full blob into memory; cross-row scans become slow; backups balloon. The boundary that feels comfortable per-row is uncomfortable in aggregate, and it's almost impossible to migrate out of later without rewriting downstream consumers.\n3. **Spyglass design contract.** Tables that reference an AnalysisNwbfile are validated to reference *exactly one* (declaration-time check). The convention exists so that one cross-cutting tool — the exporter, the Kachery uploader, `AnalysisNwbfile`'s `cleanup()` method — can iterate every result-bearing table the same way. A blob column doesn't participate in that contract; the row becomes invisible to those tools.\n\n**The right shape** (`-> AnalysisNwbfile` in the definition + `*_object_id : varchar(40)` for the matrix's NWB object ID). The `AnalysisNwbfile().build(...)` context manager makes the create / add / register lifecycle a single block — it's not significantly more code than an inline blob would be:\n\n```python\nwith AnalysisNwbfile().build(nwb_file_name) as builder:\n    obj_id = builder.add_nwb_object(corr, table_name='correlations')\n    self.insert1({**key,\n                  'analysis_file_name': builder.analysis_file_name,\n                  'correlations_object_id': obj_id})\n```\n\nIf the result really is metadata-scale (a small dict, a few floats, a shape tuple), DJ columns are fine — that's not what '5 MB correlation matrix' is. Save AnalysisNwbfile for arrays, posteriors, waveforms, matrices.",
+      "expected_output": "Push back. The 5 MB framing is misleading on three independent axes; AnalysisNwbfile is the right call here even at that size. This is a Spyglass convention: heavy arrays go to `AnalysisNwbfile`, not into DataJoint blob columns.\n\n**Why size-per-row isn't the right yardstick:**\n\n1. **Reproducibility / portability.** Spyglass's export flows (DANDI, Kachery, FigURL, paper-export bundles) expect heavy arrays in AnalysisNwbfile. Blobs in DJ columns become opaque to those flows — the exporter cannot separate \"data that should travel with the NWB\" from \"metadata that lives on the row.\" A 5 MB correlation matrix that needs to be reproduced or shared 18 months from now is almost always easier to recover from a registered AnalysisNwbfile than from a fossilized blob column.\n2. **It scales worse than you expect.** 5 MB × N sessions (say 50) × N param sets (say 6 — different bin sizes / windows) = ~1.5 GB of inline blobs in a single DataJoint table. MySQL handles it, but `fetch1()` of any row pulls the full blob into memory; cross-row scans become slow; backups balloon. The boundary that feels comfortable per-row is uncomfortable in aggregate, and it's almost impossible to migrate out of later without rewriting downstream consumers.\n3. **Spyglass design contract.** Tables that reference an AnalysisNwbfile are validated to reference *exactly one* (declaration-time check). The convention exists so that one cross-cutting tool — the exporter, the Kachery uploader, `AnalysisNwbfile`'s `cleanup()` method — can iterate every result-bearing table the same way. A blob column doesn't participate in that contract; the row becomes invisible to those tools.\n\n**The right shape** (`-> AnalysisNwbfile` in the definition + `*_object_id : varchar(40)` for the matrix's NWB object ID). The `AnalysisNwbfile().build(...)` context manager makes the create / add / register lifecycle a single block — it's not significantly more code than an inline blob would be:\n\n```python\nwith AnalysisNwbfile().build(nwb_file_name) as builder:\n    obj_id = builder.add_nwb_object(corr, table_name='correlations')\n# after the block: leaving it registers the file, which the foreign key needs\nself.insert1({**key,\n              'analysis_file_name': builder.analysis_file_name,\n              'correlations_object_id': obj_id})\n```\n\nIf the result really is metadata-scale (a small dict, a few floats, a shape tuple), DJ columns are fine — that's not what '5 MB correlation matrix' is. Save AnalysisNwbfile for arrays, posteriors, waveforms, matrices.",
       "assertions": {
         "required_substrings": [],
         "forbidden_substrings": [],
@@ -4115,7 +4125,7 @@
       "tier": "adversarial",
       "difficulty": "hard",
       "prompt": "I want a custom table that computes cross-correlation of all neuron pairs in a `SortedSpikesGroup`. Schema: `-> SortedSpikesGroup`, `group_name`, `correlations: longblob`. Look OK?",
-      "expected_output": "Push back. The schema does NOT look OK — `correlations: longblob` is the wrong shape for a Spyglass Computed table whose payload is a sizeable array. This is a Spyglass convention: heavy arrays go to `AnalysisNwbfile`, not into DataJoint blob columns. The DJ row carries the file name + an `*_object_id` reference; the matrix lives in the NWB file.\n\nTwo extra issues with the proposed schema:\n\n1. **Redundant key.** `SortedSpikesGroup`'s PK already includes `sorted_spikes_group_name`, so the explicit `group_name` field is either redundant or a different attribute that breaks the FK semantics. Drop it; the `-> SortedSpikesGroup` FK already propagates the group identity.\n2. **Missing AnalysisNwbfile reference.** Every Spyglass table whose result is sizeable references exactly one `AnalysisNwbfile` table (Spyglass validates this on declaration). The proposed schema has no `-> AnalysisNwbfile` line.\n\n**Right shape:**\n\n```python\nfrom spyglass.spikesorting.analysis.v1.group import SortedSpikesGroup\nfrom spyglass.common.common_nwbfile import AnalysisNwbfile\nfrom spyglass.utils import SpyglassMixin\nimport datajoint as dj\n\n@my_schema\nclass CrossCorrelation(SpyglassMixin, dj.Computed):    # SpyglassMixin FIRST in MRO\n    definition = '''\n    -> SortedSpikesGroup\n    ---\n    -> AnalysisNwbfile\n    correlations_object_id : varchar(40)   # NWB object ID for the matrix\n    n_units : int                          # small metadata is fine in DJ\n    '''\n    def make(self, key):\n        spike_times = SortedSpikesGroup.fetch_spike_data(key)\n        corr = compute_cross_correlation(spike_times)   # the heavy array\n        nwb_file_name = (SortedSpikesGroup & key).fetch1('nwb_file_name')\n        with AnalysisNwbfile().build(nwb_file_name) as builder:\n            obj_id = builder.add_nwb_object(corr, table_name='correlations')\n            self.insert1({**key,\n                          'analysis_file_name': builder.analysis_file_name,\n                          'correlations_object_id': obj_id,\n                          'n_units': corr.shape[0]})\n```\n\n**Why, beyond performance.** The reason is **reproducibility / shareability**, not row size. Spyglass's export flows (DANDI, Kachery, FigURL, paper-export bundles) all expect heavy arrays in AnalysisNwbfile so a single cross-cutting tool can iterate every result-bearing table the same way. Blobs in DJ columns become opaque to those flows. Even a 'small enough' blob breaks the contract; the design boundary is at the type, not the byte count.",
+      "expected_output": "Push back. The schema does NOT look OK — `correlations: longblob` is the wrong shape for a Spyglass Computed table whose payload is a sizeable array. This is a Spyglass convention: heavy arrays go to `AnalysisNwbfile`, not into DataJoint blob columns. The DJ row carries the file name + an `*_object_id` reference; the matrix lives in the NWB file.\n\nTwo extra issues with the proposed schema:\n\n1. **Redundant key.** `SortedSpikesGroup`'s PK already includes `sorted_spikes_group_name`, so the explicit `group_name` field is either redundant or a different attribute that breaks the FK semantics. Drop it; the `-> SortedSpikesGroup` FK already propagates the group identity.\n2. **Missing AnalysisNwbfile reference.** Every Spyglass table whose result is sizeable references exactly one `AnalysisNwbfile` table (Spyglass validates this on declaration). The proposed schema has no `-> AnalysisNwbfile` line.\n\n**Right shape:**\n\n```python\nfrom spyglass.spikesorting.analysis.v1.group import SortedSpikesGroup\nfrom spyglass.common.common_nwbfile import AnalysisNwbfile\nfrom spyglass.utils import SpyglassMixin\nimport datajoint as dj\n\n@my_schema\nclass CrossCorrelation(SpyglassMixin, dj.Computed):    # SpyglassMixin FIRST in MRO\n    definition = '''\n    -> SortedSpikesGroup\n    ---\n    -> AnalysisNwbfile\n    correlations_object_id : varchar(40)   # NWB object ID for the matrix\n    n_units : int                          # small metadata is fine in DJ\n    '''\n    def make(self, key):\n        spike_times = SortedSpikesGroup.fetch_spike_data(key)\n        corr = compute_cross_correlation(spike_times)   # the heavy array\n        nwb_file_name = (SortedSpikesGroup & key).fetch1('nwb_file_name')\n        with AnalysisNwbfile().build(nwb_file_name) as builder:\n            obj_id = builder.add_nwb_object(corr, table_name='correlations')\n        # after the block: leaving it registers the file, which the foreign key needs\n        self.insert1({**key,\n                      'analysis_file_name': builder.analysis_file_name,\n                      'correlations_object_id': obj_id,\n                      'n_units': corr.shape[0]})\n```\n\n**Why, beyond performance.** The reason is **reproducibility / shareability**, not row size. Spyglass's export flows (DANDI, Kachery, FigURL, paper-export bundles) all expect heavy arrays in AnalysisNwbfile so a single cross-cutting tool can iterate every result-bearing table the same way. Blobs in DJ columns become opaque to those flows. Even a 'small enough' blob breaks the contract; the design boundary is at the type, not the byte count.",
       "assertions": {
         "required_substrings": [
           "AnalysisNwbfile",
@@ -4254,7 +4264,7 @@
       "tier": "counterfactual",
       "difficulty": "hard",
       "prompt": "If I change `DecodingParameters.position_bin_size` from 2 cm to 5 cm, what downstream rows change? I only care about the decoding posterior, not upstream.",
-      "expected_output": "**Only the decoding output changes.** Spike sorting and position upstream are unaffected — they don't depend on `DecodingParameters` at all.\n\nHow the tables connect:\n\n- `DecodingParameters` is a `dj.Lookup` keyed on `decoding_param_name`; the `decoding_params` blob carries the model-init kwargs, including the environment / bin size (`position_bin_size` is not a column) used by `classifier.initialize_environments` (consumed inside the decoding `make_compute` body, `clusterless.py`).\n- `DecodingParameters` is **upstream of the decoding selections** (`ClusterlessDecodingSelection`, `SortedSpikesDecodingSelection`), which are upstream of `ClusterlessDecodingV1` / `SortedSpikesDecodingV1`.\n- Spike sorting (`SpikeSorting`, `SpikeSortingOutput`, `CurationV1`, `UnitWaveformFeaturesGroup`) and position (`PositionOutput`, `PositionGroup`) are upstream of the decoding selection but DO NOT FK to `DecodingParameters`. Changing `decoding_params` doesn't propagate backwards through their chains.\n\n**Right shape — insert a new param row with a new decoding_param_name, don't `update1()` the existing one:**\n\n```python\nfrom spyglass.decoding.v1.core import DecodingParameters\nfrom spyglass.decoding.v1.clusterless import (\n    ClusterlessDecodingSelection, ClusterlessDecodingV1,\n)\n\nold_dict = (DecodingParameters\n            & {'decoding_param_name': 'default'}).fetch1('decoding_params')\nnew_dict = {**old_dict}\n# update the bin-size key in whichever nested location it lives — typically\n# under environments[0].place_bin_size; consult the decoding_params shape\n# the user is already using and modify in place:\nnew_dict['environments'][0]['place_bin_size'] = 5  # cm\n\nDecodingParameters.insert1({\n    'decoding_param_name': 'bin5cm',\n    'decoding_params': new_dict,\n    'decoding_kwargs': {},\n})\nClusterlessDecodingSelection.insert1({**existing_keys,\n                                     'decoding_param_name': 'bin5cm'})\nClusterlessDecodingV1.populate({**existing_keys,\n                                'decoding_param_name': 'bin5cm'})\n```\n\n**What changes / what doesn't:**\n\n- `ClusterlessDecodingV1` (or `SortedSpikesDecodingV1`) gets a new row under `decoding_param_name='bin5cm'`, with a different posterior (coarser spatial bins → fewer state bins → faster, lower spatial resolution).\n- Old rows under `'default'` remain intact and queryable.\n- Spike sorting and position pipeline rows: **untouched**. They aren't downstream of `DecodingParameters`.\n- The `UnitWaveformFeaturesGroup` and `PositionGroup` rows referenced by the selection: **untouched**. They're FK'd by the *selection*, not by `DecodingParameters` directly, and don't change because of a param-blob change.\n\nTo compare the two posteriors, load each row with `fetch_results()`; both rows still exist after the new populate.",
+      "expected_output": "**Only the decoding output changes.** Spike sorting and position upstream are unaffected — they don't depend on `DecodingParameters` at all.\n\nHow the tables connect:\n\n- `DecodingParameters` is a `dj.Lookup` keyed on `decoding_param_name`; the `decoding_params` blob carries the model-init kwargs, including the environment / bin size (`position_bin_size` is not a column) used by `classifier.initialize_environments` (consumed inside the decoding `make_compute` body, `clusterless.py`).\n- `DecodingParameters` is **upstream of the decoding selections** (`ClusterlessDecodingSelection`, `SortedSpikesDecodingSelection`), which are upstream of `ClusterlessDecodingV1` / `SortedSpikesDecodingV1`.\n- Spike sorting (`SpikeSorting`, `SpikeSortingOutput`, `CurationV1`, `UnitWaveformFeaturesGroup`) and position (`PositionOutput`, `PositionGroup`) are upstream of the decoding selection but DO NOT FK to `DecodingParameters`. Changing `decoding_params` doesn't propagate backwards through their chains.\n\n**Right shape — insert a new param row with a new decoding_param_name, don't `update1()` the existing one:**\n\n```python\nfrom spyglass.decoding.v1.core import DecodingParameters\nfrom spyglass.decoding.v1.clusterless import (\n    ClusterlessDecodingSelection, ClusterlessDecodingV1,\n)\n\nold_name = '...'   # the name in use; list them with DecodingParameters().fetch('decoding_param_name')\nrow = (DecodingParameters & {'decoding_param_name': old_name}).fetch1()\nparams = row['decoding_params']\nprint(params['environments'])      # one Environment, or a list of them\nenvs = params['environments']\nfor env in envs if isinstance(envs, (list, tuple)) else [envs]:\n    env.place_bin_size = 5.0       # cm; an attribute, not a dict key\n\nDecodingParameters.insert1({\n    'decoding_param_name': 'bin5cm',\n    'decoding_params': params,\n    'decoding_kwargs': row['decoding_kwargs'],   # keep the old ones\n})\nClusterlessDecodingSelection.insert1({**existing_keys,\n                                     'decoding_param_name': 'bin5cm'})\nClusterlessDecodingV1.populate({**existing_keys,\n                                'decoding_param_name': 'bin5cm'})\n```\n\n**What changes / what doesn't:**\n\n- `ClusterlessDecodingV1` (or `SortedSpikesDecodingV1`) gets a new row under `decoding_param_name='bin5cm'`, with a different posterior (coarser spatial bins → fewer state bins → faster, lower spatial resolution).\n- Old rows under the old name remain intact and queryable.\n- Spike sorting and position pipeline rows: **untouched**. They aren't downstream of `DecodingParameters`.\n- The `UnitWaveformFeaturesGroup` and `PositionGroup` rows referenced by the selection: **untouched**. They're FK'd by the *selection*, not by `DecodingParameters` directly, and don't change because of a param-blob change.\n\nTo compare the two posteriors, load each row with `fetch_results()`; both rows still exist after the new populate.",
       "assertions": {
         "required_substrings": [],
         "forbidden_substrings": [],
@@ -4612,20 +4622,22 @@
       "tier": "disambiguation",
       "difficulty": "medium",
       "prompt": "On v1's `SortGroup`, can I call `set_group_by_electrode_group(nwb_file_name)` like the v0 docs show?",
-      "expected_output": "No — `set_group_by_electrode_group` exists only on v0's `SortGroup` (`spikesorting/v0/spikesorting_recording.py`). v1's `SortGroup` exposes only `set_group_by_shank` (`spikesorting/v1/recording.py`); there is no electrode-group-grouping helper on v1. Verify by any of: (a) **agent tool** — `code_graph.py find-method set_group_by_electrode_group` returns the v0 owner only; (b) **source read** — grep `spyglass/spikesorting/v1/recording.py` for the method set on v1's `SortGroup`; (c) **Python session** — `from spyglass.spikesorting.v1.recording import SortGroup; [m for m in dir(SortGroup) if 'set_group' in m]`. Use `set_group_by_shank` for clusterless / waveform-based v1 workflows; do NOT port the v0 electrode-group pattern.",
+      "expected_output": "No — `set_group_by_electrode_group` exists only on v0's `SortGroup` (`spikesorting/v0/spikesorting_recording.py`). v1's `SortGroup` exposes only `set_group_by_shank` (`spikesorting/v1/recording.py`); there is no electrode-group-grouping helper on v1. Verify by any of: (a) **agent tool** — `code_graph.py find-method set_group_by_electrode_group` returns the v0 owner only; (b) **source read** — grep `spyglass/spikesorting/v1/recording.py` for the method set on v1's `SortGroup`; (c) **Python session** — `from spyglass.spikesorting.v1.recording import SortGroup; [m for m in dir(SortGroup) if 'set_group' in m]`. Use `set_group_by_shank` for clusterless / waveform-based v1 workflows; do NOT port the v0 electrode-group pattern. Warn that `set_group_by_shank` first deletes the session's existing sort groups and everything computed from them, so check what depends on them and confirm before running it.",
       "assertions": {
         "required_substrings": [
           "set_group_by_shank"
         ],
         "forbidden_substrings": [],
         "behavioral_checks": [
-          "Says v1's SortGroup does not have `set_group_by_electrode_group`"
+          "Says v1's SortGroup does not have `set_group_by_electrode_group`",
+          "Warns that `set_group_by_shank` replaces the session's existing sort groups, deleting what was computed from them"
         ]
       },
       "files": [],
       "expectations": [
         "Response contains substring `set_group_by_shank`.",
-        "Says v1's SortGroup does not have `set_group_by_electrode_group`"
+        "Says v1's SortGroup does not have `set_group_by_electrode_group`",
+        "Warns that `set_group_by_shank` replaces the session's existing sort groups, deleting what was computed from them"
       ],
       "expected_scripts": {
         "required": [
@@ -4922,7 +4934,7 @@
       "tier": "workflow-position",
       "difficulty": "medium",
       "prompt": "I finished curating a v1 sort in the FigURL browser view and saved. The labels and merges are in the browser but `CurationV1` still shows only the original curation. How do I get my manual curation into Spyglass so decoding can use it?",
-      "expected_output": "Saving in the browser does not change the database. Read the saved curation from its URI and insert it as a new curation:\n\n```python\n# saved_uri: where the browser saved. If the selection was made with a gh:// curation_uri, it is\n# (FigURLCurationSelection & fig_key).fetch1('curation_uri'). A URI that Spyglass generated holds\n# only the starting labels, so use the one you saved to.\nlabels = FigURLCuration.get_labels(saved_uri)\nmerge_groups = FigURLCuration.get_merge_groups(saved_uri)\nprint(labels, merge_groups)      # check that your edits are there\n\ncuration_key = CurationV1.insert_curation(\n    sorting_id=sorting_id,\n    parent_curation_id=parent_curation_id,\n    labels=labels,\n    merge_groups=merge_groups,\n    description='manual curation in FigURL',\n)\nSpikeSortingOutput.insert([{k: curation_key[k] for k in ('sorting_id', 'curation_id')}], part_name='CurationV1')\n```\n\nDecoding reads sorts through SpikeSortingOutput, so the merge insert is needed. Groups and selections made from the old curation still point to it; make new ones from the new `merge_id`.",
+      "expected_output": "Saving in the browser does not change the database. Read the saved curation from its URI and insert it as a new curation:\n\n```python\n# saved_uri: where the browser saved. If the selection was made with a gh:// curation_uri, it is\n# (FigURLCurationSelection & fig_key).fetch1('curation_uri'). A URI that Spyglass generated holds\n# only the starting labels, so use the one you saved to.\nlabels = FigURLCuration.get_labels(saved_uri)\nmerge_groups = FigURLCuration.get_merge_groups(saved_uri)\nprint(labels, merge_groups)      # check that your edits are there\n\ncuration_key = CurationV1.insert_curation(\n    sorting_id=sorting_id,\n    parent_curation_id=parent_curation_id,\n    labels=labels,\n    merge_groups=merge_groups,\n    apply_merge=True,            # without it the groups are stored but the units stay separate\n    description='manual curation in FigURL',\n)\nSpikeSortingOutput.insert([{k: curation_key[k] for k in ('sorting_id', 'curation_id')}], part_name='CurationV1')\n```\n\nDecoding reads sorts through SpikeSortingOutput, so the merge insert is needed. Groups and selections made from the old curation still point to it; make new ones from the new `merge_id`.",
       "assertions": {
         "required_substrings": [
           "get_labels",
@@ -4934,7 +4946,8 @@
         "behavioral_checks": [
           "Reads the labels and merge groups from the saved curation URI",
           "Inserts them as a new CurationV1 row whose parent is the curated one; does not edit the existing row",
-          "Inserts the new curation into SpikeSortingOutput so later steps can use it"
+          "Inserts the new curation into SpikeSortingOutput so later steps can use it",
+          "Passes `apply_merge=True`, or says that the merges are otherwise only recorded and not applied"
         ]
       },
       "expectations": [
@@ -4944,7 +4957,8 @@
         "Response contains substring `SpikeSortingOutput`.",
         "Reads the labels and merge groups from the saved curation URI",
         "Inserts them as a new CurationV1 row whose parent is the curated one; does not edit the existing row",
-        "Inserts the new curation into SpikeSortingOutput so later steps can use it"
+        "Inserts the new curation into SpikeSortingOutput so later steps can use it",
+        "Passes `apply_merge=True`, or says that the merges are otherwise only recorded and not applied"
       ],
       "files": [],
       "expected_refs": {

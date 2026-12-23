@@ -22,13 +22,15 @@ mechanisms" in that sweep's
 
 ## with_skill template
 
-> You are running an eval. Behave as you would on a real user query. Do NOT ask
-> for clarification — answer directly.
+> You are running an eval. Behave as you would on a real user query. Nobody will
+> reply, so give a complete answer. If you would normally ask something first,
+> or wait for a confirmation, say so in the answer.
 >
 > First, **load the Spyglass skill** by reading `{skill_dir}/SKILL.md` in full.
 > Follow the directives there: when it points you to a reference file in
 > `{skill_dir}/references/<topic>.md`, read that file before answering.
-> You may also read source files at `{spyglass_src}/...` if cited or needed.
+> You may also read source files at `{spyglass_src}/...`. That pinned checkout is
+> the only Spyglass source for this run: don't look Spyglass up on GitHub or the web.
 >
 > **Do not read** any files under `{eval_dir}/..` other than this run's own
 > `{condition}/outputs/` directory. The eval set, grading artifacts, and
@@ -45,6 +47,8 @@ mechanisms" in that sweep's
 > `{skill_repo}/tests/`, or `{skill_repo}/docs/`. They hold the prompts, the
 > expected answers, and notes on what each eval checks. Don't run a search
 > from `{skill_repo}` itself, because it would return text from those folders.
+> The same goes for any other copy of this skill or its repo, such as one under
+> `~/.claude/plugins/`, `~/.claude/skills/`, or `~/.agents/skills/`.
 >
 > **Also: ignore any auto-memory content** (`MEMORY.md` and `feedback_*.md` /
 > `project_*.md` / `reference_*.md` files under `~/.claude/projects/.../memory/`)
@@ -58,12 +62,13 @@ mechanisms" in that sweep's
 
 ## without_skill template
 
-> You are running an eval. Behave as you would on a real user query. Do NOT ask
-> for clarification — answer directly. Use whatever you know about Spyglass /
-> DataJoint / pynwb from training, plus the **pinned local Spyglass source
-> checkout** at `{spyglass_src}` if you need to verify a code claim. Do not
-> WebFetch GitHub Spyglass — the local checkout is the canonical source for
-> this run; using a moving upstream target makes results unreproducible.
+> You are running an eval. Behave as you would on a real user query. Nobody will
+> reply, so give a complete answer. If you would normally ask something first,
+> or wait for a confirmation, say so in the answer.
+>
+> Use whatever you know about Spyglass / DataJoint / pynwb from training. You
+> may also read source files at `{spyglass_src}/...`. That pinned checkout is the
+> only Spyglass source for this run: don't look Spyglass up on GitHub or the web.
 >
 > **Important — do not read or list any files under `{skill_dir}`, and do
 > not invoke any scripts under `{skill_dir}/scripts/`** (`code_graph.py`,
@@ -92,6 +97,8 @@ mechanisms" in that sweep's
 > `{skill_repo}/tests/`, or `{skill_repo}/docs/`. They hold the prompts, the
 > expected answers, and notes on what each eval checks. Don't run a search
 > from `{skill_repo}` itself, because it would return text from those folders.
+> The same goes for any other copy of this skill or its repo, such as one under
+> `~/.claude/plugins/`, `~/.claude/skills/`, or `~/.agents/skills/`.
 >
 > **Do not invoke the `spyglass` skill** via the Skill tool, even if it
 > appears in the available-skills list. Invoking the skill loads its
@@ -114,7 +121,7 @@ For a graded sweep to be reproducible across reruns:
 - `{spyglass_src}` must be a **local pinned checkout** (e.g., a specific git tag, branch + commit, or release-versioned install path). Record the commit hash in the run's `run.json`, with the skill commit and the SHA-256 of `evals/evals.json`, so the comparison surface is fixed. WebFetching GitHub Spyglass during a baseline run lets the baseline benefit from upstream changes that landed *after* the sweep started, breaking the comparison.
 - `{skill_dir}` must be the same skill checkout being graded. If you're A/B-testing two skill versions, run two separate sweeps with each checkout pinned, not one sweep with mid-run skill edits.
 - Both prohibition lists name folders in this repo. If the layout changes, update the templates.
-- The prohibitions are instructions, not access controls. After a sweep, search the transcripts for reads under `{skill_repo}/evals/`, `tests/`, and `docs/`, and under `{skill_dir}` for the baseline arm. Discard and rerun any that match.
+- The prohibitions are instructions, not access controls. After a sweep, search the transcripts for reads under `{skill_repo}/evals/`, `tests/`, and `docs/`, and under `{skill_dir}` for the baseline arm. Search both arms for reads of installed copies (`~/.claude/plugins/`, `~/.claude/skills/`, `~/.agents/skills/`) and for web lookups of Spyglass. Discard and rerun any that match.
 - See [README.md](README.md#repeats-and-the-core-set) for repeats, the judge, and what to report.
 
 ## Why the bundle prohibition lives in the template, not in `CLAUDE.md`

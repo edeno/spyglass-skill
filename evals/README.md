@@ -152,7 +152,7 @@ This suite follows skill-creator's eval lifecycle (a `with_skill` arm and a base
 
 One run per eval is too noisy to compare two versions of the skill: answers to the same prompt change from run to run, and so do the judge's verdicts. For a comparison, run the `core_set` evals at least three times per arm, and keep the full suite for a broad check.
 
-The core set has 40 evals. It covers the main pipelines, deletes, merge tables, setup, and the core directives. Prefer stable membership; if it changes, old and new core scores aren't comparable. To list it:
+The core set has 40 evals. It covers the main pipelines, deletes, merge tables, setup, and the core directives. It has no evals from the `disambiguation`, `schema-introspection`, `table-classification`, `table-usage`, or `resource-selection` tiers, so check those with the full suite. Prefer stable membership; if it changes, old and new core scores aren't comparable. To list it:
 
 ```bash
 python3 -c "import json; d = json.load(open('evals/evals.json')); print([e['eval_name'] for e in d['evals'] if e['id'] in d['core_set']])"
@@ -161,6 +161,7 @@ python3 -c "import json; d = json.load(open('evals/evals.json')); print([e['eval
 For each comparison:
 
 - **Fix the judge.** Use one judge model, prompt, and temperature for both arms and all repeats. A new judge means grading the old responses again.
+- **Leave the skill-file evals out of the comparison.** Evals 65, 66, 82 and 83 ask which of the skill's own files to open, so the baseline can't pass them. Report them for the skill arm only.
 - **Report per-check pass rates.** Give passes out of repeats for each check, with and without the skill. A single all-checks-must-pass score hides which check moved. A check that never passes in either arm needs its rubric reviewed first; one that always passes in both measures nothing.
 - **Count failures to grade separately.** Judge errors, empty responses, and responses cut off by the token limit are not wrong answers. Rerun them or report them.
 - **Record the inputs.** Save the skill commit, Spyglass commit, model, judge, and the hash of the rubric (`shasum -a 256 evals/evals.json`). Don't compare scores across different hashes without regrading.
