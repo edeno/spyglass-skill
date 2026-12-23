@@ -5570,6 +5570,144 @@ def fixture_guard_holds_for_real_datajoint_declaration(
     return True
 
 
+_CROSS_SCHEMA = """
+    import re
+
+    PRIMARY = [("lab", "#lab"), ("other", "b"), ("other", "c"), ("third", "d")]
+    FOREIGN = [
+        ("f1", "`other`.`b`", "`lab`.`#lab`"),
+        ("f2", "`other`.`c`", "`other`.`b`"),
+        ("f3", "`third`.`d`", "`other`.`c`"),
+    ]
+    _execute = Cursor.execute
+
+    def execute(self, query, args=None):
+        _execute(self, query, args)
+        query = " ".join(query.split())
+        if "information_schema.schemata" in query.lower():
+            self.rows = [("found",)]
+        if "key_column_usage" in query:
+            loaded = re.search(r"in \\('([^)]*)'\\)", query).group(1).split("','")
+            if "PRIMARY" in query:
+                self.rows = [
+                    (f"`{s}`.`{t}`", "lab_id") for s, t in PRIMARY if s in loaded
+                ]
+            else:
+                self.rows = [
+                    {
+                        "constraint_name": name, "referencing_table": child,
+                        "referenced_table": parent, "column_name": "lab_id",
+                        "referenced_column_name": "lab_id",
+                    }
+                    for name, child, parent in FOREIGN
+                    if {child.split("`")[1], parent.split("`")[1]} & set(loaded)
+                ]
+
+    Cursor.execute = execute
+"""
+
+
+def fixture_path_down_crosses_unimported_schemas(args: argparse.Namespace) -> bool:
+    """The walk loads each schema it reaches, not only the imported one.
+
+    DataJoint sees one step past the loaded schemas, so without this the
+    result stops at `other`.`b` and is still reported as complete.
+    """
+    if not _require_capability(
+        args, datajoint=True, spyglass=False,
+        why="exercises DataJoint's own dependency loading",
+    ):
+        return True
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        (tmp / "lab_module.py").write_text(
+            textwrap.dedent(_REAL_DATAJOINT_LAB) + textwrap.dedent(_CROSS_SCHEMA)
+        )
+        rc, out, err = _run_db_graph(
+            ["path", "--down", "lab_module:Lab"],
+            python_env=args.python_env,
+            extra_env={
+                "PYTHONPATH": str(tmp), "SQL_LOG": str(tmp / "sql.log"),
+                "HOME": str(tmp), "LAB_SCHEMA": "1", "LAB_TABLE": "1",
+            },
+        )
+    payload = _parse_json_or_fail(out, "path --down across schemas")
+    if payload is None:
+        print(f"         stderr: {err[-500:]!r}")
+        return False
+    names = [n["full_table_name"] for n in payload.get("nodes", [])]
+    want = ["`lab`.`#lab`", "`other`.`b`", "`other`.`c`", "`third`.`d`"]
+    if rc != 0 or names != want or payload["incomplete"]:
+        print(f"  [FAIL] rc={rc}, nodes={names}, errors={payload.get('errors')}")
+        return False
+    print("  [ok] path --down: follows tables in schemas nobody imported")
+    return True
+
+
+def fixture_path_undeclared_table_is_an_error(args: argparse.Namespace) -> bool:
+    """DataJoint names a table that isn't on the server; that isn't "no children"."""
+    source = _LAB_CLASS + """
+    class Undeclared(dj.Manual):
+        full_table_name = "`lab`.`undeclared`"
+        is_declared = False
+    """
+    for argv in (
+        ["path", "--down", "lab_module:Undeclared"],
+        ["path", "--to", "lab_module:Undeclared", "lab_module:Undeclared"],
+    ):
+        result = _run_lab_module(args, source, argv)
+        if _expect_error(
+            argv[1], result, rc=5, payload_kind="db_error", error_kind="schema"
+        ) is None:
+            return False
+    print("  [ok] path: undeclared table exits 5")
+    return True
+
+
+def fixture_write_at_import_hint_names_the_statement(args: argparse.Namespace) -> bool:
+    """Only CREATE DATABASE gets the "schema does not exist" advice."""
+    result = _run_lab_module(args, """
+        import datajoint as dj
+        dj.conn().query("DELETE FROM `lab`.`t`")
+    """)
+    error = _expect_error(
+        "delete at import", result, rc=6, payload_kind="unsafe", error_kind="read_only"
+    )
+    if error is None:
+        return False
+    if "schema does not exist" in str(error) or "imported" not in str(error):
+        print(f"  [FAIL] misleading hint: {error!r}")
+        return False
+    print("  [ok] write at import: hint points at the module")
+    return True
+
+
+def fixture_prepopulate_is_off_for_lab_modules(args: argparse.Namespace) -> bool:
+    """A lab module can import spyglass.common, which loads entries.yaml."""
+    import fakes as _fakes_module
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _fakes_module.prepare_sandbox(Path(tmp_str))
+        package = tmp / "spyglass"
+        package.mkdir(exist_ok=True)
+        (package / "__init__.py").touch()
+        (package / "settings.py").write_text("prepopulate = True\n")
+        (tmp / "lab_module.py").write_text(
+            textwrap.dedent(_LAB_CLASS)
+            + "from spyglass.settings import prepopulate\nassert not prepopulate\n"
+        )
+        rc, out, err = _run_db_graph(
+            ["describe", "lab_module:Lab"],
+            python_env=args.python_env,
+            extra_env={"PYTHONPATH": str(tmp)},
+        )
+    if rc != 0:
+        print(f"  [FAIL] rc={rc}, stdout={out[:300]!r}, stderr={err[-300:]!r}")
+        return False
+    print("  [ok] prepopulate is off before a lab module is imported")
+    return True
+
+
 def fixture_import_error_is_not_class_not_found(args: argparse.Namespace) -> bool:
     """A module that raises on import is exit 5; a missing one is exit 4."""
     raising = {
@@ -5858,6 +5996,10 @@ FIXTURES = [
     fixture_guard_filters_statements_and_skips_import_inserts,
     fixture_guard_missing_target_refuses,
     fixture_guard_holds_for_real_datajoint_declaration,
+    fixture_path_down_crosses_unimported_schemas,
+    fixture_path_undeclared_table_is_an_error,
+    fixture_write_at_import_hint_names_the_statement,
+    fixture_prepopulate_is_off_for_lab_modules,
     fixture_import_error_is_not_class_not_found,
     fixture_missing_spyglass_names_the_interpreter,
     fixture_missing_credentials_do_not_prompt,

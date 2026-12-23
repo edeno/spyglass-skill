@@ -560,11 +560,16 @@ def _import_module(user_name: str, module_name: str) -> object:
     _install_read_only_guard()
     try:
         with _import_phase(module_name):
-            if top_level == "spyglass":
-                # spyglass.common loads entries.yaml when this is true, and
-                # reads back rows whose insert the guard skipped.
-                settings = importlib.import_module("spyglass.settings")
-                settings.prepopulate = False
+            # spyglass.common loads entries.yaml when this is true, and reads
+            # back rows whose insert the guard skipped. A lab module can
+            # import spyglass.common too.
+            if importlib.util.find_spec("spyglass") is not None:
+                try:
+                    settings = importlib.import_module("spyglass.settings")
+                    settings.prepopulate = False
+                except Exception:
+                    if top_level == "spyglass":
+                        raise
             return importlib.import_module(module_name)
     except (Exception, SystemExit) as exc:
         if isinstance(exc, ModuleNotFoundError) and exc.name is not None:
@@ -575,9 +580,10 @@ def _import_module(user_name: str, module_name: str) -> object:
                 raise cause from exc
         kind = _classify_dj_error(exc)
         # Truncated: a failed native library lists every path it tried.
+        # Scrubbed first, so the cut can't split a credential from its "@".
         message = (
             f"importing {module_name!r} failed: {type(exc).__name__}: "
-            f"{str(exc)[:500]}"
+            f"{_scrub_secrets(str(exc))[:500]}"
         )
         hint = ""
         if kind == "read_only":
@@ -588,11 +594,18 @@ def _import_module(user_name: str, module_name: str) -> object:
                 f"importing {module_name!r} would write to the database; "
                 f"refused: {blocked}"
             )
-            hint = (
-                "The schema does not exist on this server yet. Check the host "
-                "and schema name; if creating it is intended, import the "
-                "module from a Python session."
-            )
+            if blocked.lstrip().upper().startswith("CREATE DATABASE"):
+                hint = (
+                    "The schema does not exist on this server yet. Check the "
+                    "host and schema name; if creating it is intended, import "
+                    "the module from a Python session."
+                )
+            else:
+                hint = (
+                    "The module runs this statement when it is imported. Move "
+                    "it into a function, or inspect the table from a Python "
+                    "session."
+                )
         elif kind == "schema" and type(exc).__module__.startswith("datajoint"):
             hint = (
                 "A table this module depends on is not declared on this "
@@ -3311,6 +3324,36 @@ def _full_table_name(cls: object) -> str | None:
     return str(name) if name is not None else None
 
 
+def _declared_table_name(cls: object) -> str | None:
+    """``_full_table_name``, or None if the server has no such table.
+
+    DataJoint computes the name in Python, so having one doesn't mean that
+    the table exists. If the check itself fails, the name is returned and
+    the walk reports the error.
+    """
+    name = _full_table_name(cls)
+    try:
+        declared = getattr(cls(), "is_declared", True)
+    except Exception:
+        return name
+    return name if declared else None
+
+
+def _load_schema_of(dj: object, conn: object, table_name: str) -> None:
+    """Make the foreign keys around ``table_name`` visible to DataJoint.
+
+    ``parents()`` and ``children()`` only see foreign keys that touch a
+    schema registered on the connection, and importing one module registers
+    few of them. Without this the walk ends early and looks complete.
+    """
+    schemas = getattr(conn, "schemas", None)
+    database = table_name.split("`")[1] if table_name.count("`") >= 2 else None
+    if schemas is not None and database is not None and database not in schemas:
+        dj.Schema(  # registers itself on the connection
+            database, connection=conn, create_schema=False, create_tables=False
+        )
+
+
 def _path_neighbors(name: str, *, direction: str) -> tuple[list[str], str | None]:
     """Return (neighbors, error_message) for a single graph step.
 
@@ -3325,7 +3368,9 @@ def _path_neighbors(name: str, *, direction: str) -> tuple[list[str], str | None
     except ImportError as exc:
         return [], f"datajoint not importable: {exc}"
     try:
-        ft = dj.FreeTable(dj.conn(), name)
+        conn = dj.conn()
+        _load_schema_of(dj, conn, name)
+        ft = dj.FreeTable(conn, name)
         result = ft.parents() if direction == "parents" else ft.children()
     except Exception as exc:
         return [], _scrub_secrets(str(exc))
@@ -3537,17 +3582,15 @@ def cmd_path(args: argparse.Namespace) -> int:
         )
         if isinstance(to_resolved, int):
             return to_resolved
-        from_full = _full_table_name(from_resolved.cls)
-        to_full = _full_table_name(to_resolved.cls)
+        from_full = _declared_table_name(from_resolved.cls)
+        to_full = _declared_table_name(to_resolved.cls)
         if not from_full or not to_full:
             return _emit_db_error(
                 args=args,
                 timer=timer,
                 error_kind="schema",
                 message=(
-                    "could not retrieve full_table_name for one or both "
-                    "endpoints; the table may not be declared on the "
-                    "server"
+                    "one or both endpoints are not declared on this server"
                 ),
                 src_root=src_root_used,
                 resolved=from_resolved,
@@ -3602,15 +3645,14 @@ def cmd_path(args: argparse.Namespace) -> int:
     )
     if isinstance(resolved, int):
         return resolved
-    full_name = _full_table_name(resolved.cls)
+    full_name = _declared_table_name(resolved.cls)
     if not full_name:
         return _emit_db_error(
             args=args,
             timer=timer,
             error_kind="schema",
             message=(
-                f"could not retrieve full_table_name for {target_name!r}; "
-                "the table may not be declared on the server"
+                f"{target_name!r} is not declared on this server"
             ),
             src_root=src_root_used,
             resolved=resolved,
@@ -4058,11 +4100,12 @@ def _scrub_secrets(text: str) -> str:
     of the connection string (especially ``OperationalError`` from
     pymysql). Replace anything that looks like ``user:password@host``.
     """
-    # Replace `name:secret@host` with `name:***@host`.
-    text = re.sub(r"([\w\-.]+):[^@\s]+@", r"\1:***@", text)
+    # Replace `name:secret@host` with `name:***@host`. Greedy, because a
+    # password can itself contain "@".
+    text = re.sub(r"([\w\-.]+):(?!//)\S+@", r"\1:***@", text)
     # Replace bare-password mentions.
     text = re.sub(
-        r"(password|secret|token|credential|api_key)[^\s]*[:=]\s*\S+",
+        r"(password|passwd|pwd|passphrase|secret|token|credential|api_key)[^\s]*[:=]\s*\S+",
         r"\1=***",
         text,
         flags=re.IGNORECASE,
