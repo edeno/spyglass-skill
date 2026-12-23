@@ -14,7 +14,7 @@ A group table gives a name to a set of upstream rows so that one downstream anal
 
 A group is a `dj.Manual` master plus a part table with one row per member. Downstream tables reference the master only. **Members don't come along with the foreign key**: read them from the part (`SortedSpikesGroup.Units & group_key`) or with a helper such as `SortedSpikesGroup.fetch_spike_data(group_key)`.
 
-`create_group(...)` inserts the master row and the member rows. It never appends: if the group already exists, its members stay as they were, and most versions of the method don't raise. Check first, then use a new name for different members. To replace a group, delete it, which also deletes the results built on it; see [destructive_operations.md](destructive_operations.md).
+`create_group(...)` inserts the master row and the member rows. It never appends: if the group already exists, its members stay as they were, and most versions of the method don't raise. Check first, then use a new name for different members. To replace a group, delete it, which also deletes the results built on it. Calling `.delete()` on the part table does the same; see [destructive_operations.md](destructive_operations.md).
 
 ## Group tables in Spyglass
 
@@ -25,7 +25,7 @@ A group is a `dj.Manual` master plus a part table with one row per member. Downs
 | `PositionGroup` (`.Position`) | `nwb_file_name`, `position_group_name` | `PositionOutput` merge IDs, as `pos_merge_id` | logs, unchanged | both decoding selections |
 | `PoseGroup` (`.Pose`) | `pose_group_name` only; not tied to a session | `PositionOutput` merge IDs for pose sources, as `pose_merge_id` | warns, unchanged | MoSeq selections |
 
-`unit_filter_params_name` is easy to leave out of a `SortedSpikesGroup` key. It names a row in `UnitSelectionParams`, which filters units by curation label when the group is read. Other tables also group rows, for example `SortGroup` and `LFPElectrodeGroup`; check the heading for their keys.
+`unit_filter_params_name` is easy to leave out of a `SortedSpikesGroup` key. It names a row in `UnitSelectionParams`, which filters units by curation label when the group is read. **Don't reuse a group name within a session, even with another filter**: `fetch_spike_data` looks up members by session and group name only, so it returns the units of both groups. Other tables also group rows, for example `SortGroup` and `LFPElectrodeGroup`; check the heading for their keys.
 
 Full flows: [decoding_pipeline.md](decoding_pipeline.md), [mua_pipeline.md](mua_pipeline.md), [behavior_pipeline.md](behavior_pipeline.md).
 

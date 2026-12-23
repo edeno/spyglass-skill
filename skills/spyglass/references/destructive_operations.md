@@ -34,6 +34,10 @@ def preview_delete(target):
         dj.Schema(name, create_schema=False, create_tables=False)
     conn.dependencies.load(force=True)
     found, todo = {}, [(target.full_table_name, target.fetch("KEY"))]
+    master = get_master(target.full_table_name)
+    if master:                          # Spyglass deletes a part from its master
+        start = dj.FreeTable(conn, master) & target.restriction
+        todo.append((master, start.fetch("KEY")))
     while todo:
         name, keys = todo.pop()
         seen = found.setdefault(name, set())
@@ -69,6 +73,7 @@ for store in ("raw", "analysis"):
 - **An ignored key field** means the restriction is wider than it looks: DataJoint drops dict fields the table doesn't have. Fix the key first.
 - **Zero rows** means the key is wrong. Stop. **More rows than expected** also means stop and ask.
 - **Use `preview_delete`, not `Table.descendants()`.** `descendants()` stops at a merge table's part, but the delete goes on through the merge master to linearization, ripple, decoding and custom tables. It also takes the whole group when one member goes, so another session's results can be in the list.
+- **`.delete()` on a group's part table deletes the group.** `(SortedSpikesGroup.Units & group_key).delete()` runs from the master, so the group and every result built on it go. With a field only the part has, such as `spikesorting_merge_id`, it is refused, and the preview counts too much. To change the members, make a new group.
 - **It only sees schemas this account can read.** An admin sees everything. For anyone else, rows in a hidden schema make the delete fail and roll back. On a large database the preview can take minutes.
 - **The file preview is not optional.** After the row delete, `.delete()` on a `SpyglassMixin` table physically removes *every* unused tracked file in the common raw and analysis stores, lab-wide (`cautious_delete.py`, `CautiousDeleteMixin.cautious_delete`). Files released by this delete go too. If the list holds files the user doesn't recognize, stop and ask whoever runs the database.
 - `delete(dry_run=True)` is not a preview: it returns `None`. `cautious_delete(dry_run=True)` returns only the unused-file lists, never the rows.
