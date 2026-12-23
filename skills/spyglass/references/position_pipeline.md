@@ -71,7 +71,8 @@ on which source the entry came from.
 | `fetch_pose_dataframe()` | `NotImplementedError` | body part poses | `NotImplementedError` | body part poses |
 
 - `video_frame_ind` is missing for Trodes params with `is_upsampled=1`.
-- Positions are in cm and speeds in cm/s. The index is time in seconds.
+- Positions are in cm and speeds in cm/s, except for `ImportedPose`, which returns the
+  NWB file's own units, often pixels. The index is time in seconds.
 - Code that expects `speed` or `position_x` must handle the `head_` names of
   `CommonPos`.
 
@@ -98,7 +99,7 @@ pose_key = {**session,
 if len(ImportedPose & pose_key) != 1:
     raise ValueError(f"no single imported pose for {pose_key}")
 
-pose_df = ImportedPose().fetch_pose_dataframe(pose_key)
+pose_df = (ImportedPose & pose_key).fetch_pose_dataframe()
 ```
 
 To use it in a table that refers to `PositionOutput`, publish it once:

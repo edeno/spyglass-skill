@@ -135,6 +135,7 @@ Ripple detection accepts a filter only if its name contains "ripple".
   ```
 
   For a band, take the IDs from `LFPBandSelection.LFPBandElectrode & band_key`.
+  `ImportedLFP` keeps the order of the NWB file, so read its `electrodes` instead.
 
 ## LFPOutput Merge Table
 
@@ -189,7 +190,7 @@ assert len(LFPBandV1 & band_key) == 1, "populate did not complete"
 # 4. Load
 band = LFPBandV1 & band_key
 band_df = band.fetch1_dataframe()
-phase_df = band.compute_signal_phase(electrode_list=band_electrode_ids)   # 0 to 2π
+phase_df = band.compute_signal_phase(electrode_list=band_electrode_ids)   # 0 to 2π: 0 = trough, π = peak
 power_df = band.compute_signal_power(electrode_list=band_electrode_ids)   # |analytic|²
 ```
 
@@ -201,6 +202,12 @@ power_df = band.compute_signal_power(electrode_list=band_electrode_ids)   # |ana
   electrode. A longer list must have one entry per electrode, in the same order as
   `electrode_list`. References must belong to the LFP group but do not have to be
   in `electrode_list`.
+- **Changing electrodes or references.** Neither is in the key. If the same selection
+  exists with other electrodes, step 2 raises `ValueError: LFPBandSelection already
+  exists`. With the same electrodes and other references, it **keeps the old references
+  without an error**; check `LFPBandSelection.LFPBandElectrode & band_key`.
+- **Changing a filter.** `add_filter` skips a name and rate that exist, even if the band
+  edges differ. Give the new filter a new name.
 - **`IntegrityError` at step 2** usually means `interval_list_name` is misspelled.
   The method's own interval check does not catch that, so check `IntervalList`
   yourself.
@@ -234,7 +241,7 @@ itself.
 | `default_difference` | large changes in amplitude. Needs a proportion of electrodes above threshold (`proportion_above_thresh_1st` / `_2nd`) |
 | `default_mad` | amplitude above `mad_thresh` times each electrode's median absolute deviation, on more than `proportion_above_thresh` of electrodes |
 | `default_difference_ref` | as the first, with referencing. Its electrode lists are placeholders, so copy it and put in your own IDs |
-| `none` | no detection |
+| `none` | don't use: `populate` fails with `TypeError`. To skip detection, use the original interval in the band selection |
 
 All electrodes of the LFP group take part, and the result is a list of times, not
 of electrodes. To exclude an electrode from the vote, make an LFP group without it.

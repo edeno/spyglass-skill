@@ -224,6 +224,14 @@ FirFilterParameters & 'filter_name LIKE "Theta%"'
 ### `VideoFile` / `DIOEvents`
 
 - Video file registry and digital I/O events (TTL pulses, sync lines).
+- `DIOEvents` is keyed by `nwb_file_name`, `dio_event_name`. To get the times when a line changed state:
+
+```python
+print((DIOEvents & {"nwb_file_name": nwb_file}).fetch("dio_event_name"))
+dio = (DIOEvents & {"nwb_file_name": nwb_file, "dio_event_name": name}).fetch_nwb()[0]["dio"]
+on_times = dio.timestamps[:][dio.data[:] == 1]    # seconds, same clock as the session
+```
+
 - `VideoFile` is keyed by `-> TaskEpoch` + `video_file_num`. Its `camera_name` is a plain attribute, not a foreign key to `CameraDevice`, so no dependency path links the two. Join on the shared name instead:
 
 ```python

@@ -104,7 +104,8 @@ TrodesPosParams.insert1(
 
 Then use `params_name` in the key of the example above.
 `TrodesPosSelection.insert_with_default(key, edit_defaults={...}, edit_name="...")`
-does both inserts in one call.
+does both inserts in one call. On a rerun it raises a duplicate error unless you pass
+`skip_duplicates=True`.
 
 `skip_duplicates=True` also skips a row that has the same name but *different*
 values. If the name might already be in use, compare the stored `params` first.

@@ -75,7 +75,9 @@ for merge_id in merge_ids:
 - For v0 and v1 sorts together, make one call per version, because the interval
   field differs.
 - Loading works the same way as for v1. `get_recording`, `get_sorting` and
-  `get_spike_times` all take a `merge_id`.
+  `get_spike_times` all take a `merge_id`. One difference: for a v0 entry,
+  `get_sorting` **includes units labeled `reject`**, while `get_spike_times` and
+  `fetch_nwb` leave them out. Use those two for analysis.
 
 ## `Curation.get_curated_sorting` does not filter rejected units
 

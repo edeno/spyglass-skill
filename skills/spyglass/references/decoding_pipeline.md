@@ -129,6 +129,10 @@ if not (PositionGroup & position_group_key):
         keys=[{"pos_merge_id": part.fetch1("merge_id")}],
         upsample_rate=500,        # Hz; matches the models' sampling_frequency
     )
+members = PositionGroup.Position & position_group_key
+if (set(members.fetch("pos_merge_id")) != {part.fetch1("merge_id")}
+        or (PositionGroup & position_group_key).fetch1("upsample_rate") != 500):
+    raise ValueError("this group name is taken by a different position group")
 
 # 5. Parameters. Default names end in the non_local_detector version, so list
 #    them and choose. "clusterless" is in the name of the clusterless models.
@@ -281,7 +285,8 @@ of `PositionOutput` rows in the session, and several members in a group are fine
 ## Results Structure (xarray.Dataset)
 
 - `acausal_posterior` `(time, state_bins)`: smoothed posterior, uses all data.
-- `causal_posterior` `(time, state_bins)`: uses only data up to each time.
+- `acausal_state_probabilities` `(time, states)`: probability of each state. There is no
+  causal posterior in the results.
 - `interval_labels` `(time,)`: 0, 1, 2, ... for each decoding interval. -1 marks
   times outside every interval, and occurs only with `estimate_decoding_params=1`.
 - `states`: state names. `initial_conditions` and `discrete_state_transitions` are
@@ -304,7 +309,8 @@ posterior = (
 spatial_dims = [d for d in ("position", "x_position", "y_position")
                 if d in posterior.dims]
 
-# Most likely position at each time
+# Most likely position at each time. For the nonlocal_* models, only given that the
+# state is non-local; see below.
 best = posterior.argmax(dim=spatial_dims)
 decoded = pd.DataFrame(
     {d: posterior[d].values[index.values] for d, index in best.items()},
@@ -315,6 +321,15 @@ decoded = pd.DataFrame(
 position_df, position_names = DecodingOutput.fetch_position_info(merge_key)
 ```
 
+**The `nonlocal_*` models need one more check.** `Local` means "at the animal's
+position", so dropping it removes information. When `Local` is likely, `decoded` is
+the peak of a small remainder. Report how likely it is alongside `decoded`, or use the
+animal's position at those times:
+
+```python
+p_local = results.acausal_state_probabilities.isel(time=in_interval).sel(states="Local")
+```
+
 To plot a 1D posterior, normalize over position and draw time against position:
 
 ```python
@@ -323,8 +338,8 @@ normalized.plot(x="time", y="position", robust=True)     # 1D models only
 ```
 
 For 2D, plot one time point (`normalized.isel(time=i)`), or use the interactive
-view: `DecodingOutput.create_decoding_view(merge_key).url(label="...")`. It handles
-both cases (see [figurl.md](figurl.md)).
+view: `DecodingOutput.create_decoding_view(merge_key)` returns its URL as a string and
+handles both cases (see [figurl.md](figurl.md)).
 
 ## DecodingOutput Merge Table
 
@@ -340,7 +355,7 @@ partial key:
 | `fetch_position_info(key)` | (dataframe, position column names) |
 | `fetch_linear_position_info(key)` | dataframe with 1D position; needs a model with a track graph |
 | `fetch_spike_data(key, filter_by_interval=True)` | spike times, plus features for clusterless |
-| `create_decoding_view(key)` | FigURL view |
+| `create_decoding_view(key)` | FigURL link (string) |
 
 To list a session's decodings: `DecodingOutput.merge_restrict({"nwb_file_name":
 nwb_file})`, which is `None` when there are none.

@@ -60,63 +60,7 @@ Do not pass all session rows or all session merge IDs and say "filter upstream i
 
 ## Worked example
 
-Group a session's v1 sorted-unit sets at a selected curation into one `SortedSpikesGroup`, then point a sorted-spikes decoding run at it. This example applies a unit-label filter; it does not select a brain region or cell type.
+[spikesorting_v1_analysis.md § SortedSpikesGroup](spikesorting_v1_analysis.md#sortedspikesgroup) resolves the CA1 units of one session, checks that there is exactly one sort for each sort group, creates the group once and loads its spikes. Two points carry over to any group table:
 
-```python
-from spyglass.spikesorting.spikesorting_merge import SpikeSortingOutput
-from spyglass.spikesorting.analysis.v1.group import (
-    SortedSpikesGroup,
-    UnitSelectionParams,
-)
-
-# 1. Resolve through the v1 selection tables: the CurationV1 merge part
-#    has sorting_id + curation_id, but no nwb_file_name.
-nwb_file = "j1620210710_.nwb"
-curation_id = 0  # Initial curation; choose the intended curation for your analysis.
-merge_ids = SpikeSortingOutput().get_restricted_merge_ids(
-    {"nwb_file_name": nwb_file, "curation_id": curation_id},
-    sources=["v1"],
-    restrict_by_artifact=False,  # Session-wide lookup, no artifact-interval filter.
-)
-# The group part uses the renamed FK; pass only the member identifier.
-candidate_units = [{"spikesorting_merge_id": mid} for mid in merge_ids]
-print(len(candidate_units), "candidate unit sets")
-if not candidate_units:
-    raise ValueError("No matching v1 unit sets; inspect the selection before creating a group")
-
-# 2. Pick a parameter row that tells the group how to filter labels.
-#    UnitSelectionParams ships defaults like "all_units" and "exclude_noise".
-UnitSelectionParams().insert_default()  # Ensure defaults exist on a fresh database.
-filter_name = "exclude_noise"
-
-# 3. Inspect before write — is the group name already taken?
-group_name = "session_units_exclude_noise"
-existing = SortedSpikesGroup & {
-    "nwb_file_name": nwb_file,
-    "sorted_spikes_group_name": group_name,
-}
-if len(existing):
-    raise ValueError("Group exists; reuse it or choose another name")
-
-# 4. Create the group. Keep the group name unique within the session, even
-#    across filters: fetch_spike_data finds members by session and group name
-#    and ignores unit_filter_params_name, so two groups that share a name
-#    have their units combined without a warning.
-SortedSpikesGroup().create_group(
-    nwb_file_name=nwb_file,
-    group_name=group_name,
-    unit_filter_params_name=filter_name,
-    keys=candidate_units,
-)
-
-# 5. Downstream: a decoding selection FKs the group, not the units.
-group_key = {
-    "nwb_file_name": nwb_file,
-    "sorted_spikes_group_name": group_name,
-    "unit_filter_params_name": filter_name,
-}
-print((SortedSpikesGroup & group_key).fetch1())
-print(len(SortedSpikesGroup.Units & group_key), "unit sets in the group")
-```
-
-Pass `group_key` to the decoding selection insert. Its `make()` loads the members with `SortedSpikesGroup.fetch_spike_data(key, return_unit_ids=True)`. For spikes binned to a time vector, use `get_spike_indicator(key, time)` or `get_firing_rate(key, time)`; the second argument of `fetch_spike_data` is a time *slice*.
+- **Use the curation that has the labels.** `exclude_noise` drops units by label. The first curation (`curation_id` 0) usually has none, so grouping it keeps the noise.
+- **Pass `group_key` to the downstream selection**, not the units.

@@ -336,7 +336,10 @@ merge_groups=None, apply_merge=False, metrics=None, description="")`
   in `spikesorting/v1/curation.py`). Other strings are stored without an error
   but filters and viewers ignore them.
 - `merge_groups`: `[[unit_a, unit_b], ...]`. They are recorded as suggestions
-  unless `apply_merge=True`.
+  unless `apply_merge=True`, which gives each merged unit a new ID (highest ID + 1).
+- **A child inherits nothing from its parent.** It starts from the original sort's
+  units, so labels and earlier merges are lost unless you pass them again, including
+  a label for each new merged ID. `exclude_noise` keeps every unit that has no label.
 - `metrics`: `{metric_name: {unit_id: value}}`, stored as unit columns.
 - Every call adds a row with the next `curation_id`, including a repeat of the
   initial curation. Check for the row first when a script may be rerun.
@@ -345,7 +348,7 @@ merge_groups=None, apply_merge=False, metrics=None, description="")`
 | --- | --- |
 | `get_sorting(key)` | SpikeInterface sorting, **without** labels |
 | `get_sorting(key, as_dataframe=True)` | unit table, with `curation_label` if labels were stored |
-| `get_merged_sorting(key)` | sorting with merge groups applied |
+| `get_merged_sorting(key)` | fails with `AttributeError: 'list' object has no attribute 'items'` if merge groups are stored. Use `apply_merge=True` instead |
 | `get_recording(key)`, `get_sort_group_info(key)` | as for the merge table |
 
 **FigURL needs at least one label.** `FigURLCurationSelection.generate_curation_uri`
@@ -381,7 +384,7 @@ if not (CurationV1 & child):
     CurationV1.insert_curation(
         **child,
         labels=MetricCuration.get_labels(metric_key),
-        merge_groups=MetricCuration.get_merge_groups(metric_key),
+        merge_groups=MetricCuration.get_merge_groups(metric_key) or None,
         metrics=MetricCuration.get_metrics(metric_key),
     )
 labeled_key = (CurationV1 & child).fetch1("KEY")
@@ -399,6 +402,10 @@ SpikeSortingOutput.insert([labeled_key], part_name="CurationV1")
 - Metrics available to `MetricParameters`: `snr`, `isi_violation`,
   `nn_isolation`, `nn_noise_overlap`, `peak_offset`, `peak_channel`,
   `num_spikes` (`MetricParameters().show_available_metrics()`).
+- In a custom `MetricParameters` row, settings take effect only for `snr`,
+  `peak_offset` and `peak_channel`. Others, such as `isi_threshold_ms`, are ignored
+  without a warning. Keep `nn_isolation` in the row; without it `populate` raises
+  `KeyError`.
 
 **Error `The sorting object has spikes exceeding the recording duration`.**
 `CurationV1.get_sorting` trims these spikes. If `MetricCuration.populate` still
@@ -425,7 +432,8 @@ The `"default"` `BurstPairParams` row is for `mountainsort4`; insert a row with
 the matching `sorter` for another one. Inspect candidates with
 `BurstPair().plot_by_sort_group_ids`, `investigate_pair_xcorrel`,
 `investigate_pair_peaks` and `plot_peak_over_time`. Then record the merges in a
-new curation: `insert_curation(..., merge_groups=[[1, 5]], apply_merge=True)`.
+new curation: `insert_curation(..., labels=labels, merge_groups=[[1, 5]],
+apply_merge=True)`. Pass the labels again, as explained in Step 4.
 
 ## Imported Spike Sorting
 
@@ -454,9 +462,12 @@ The rebuild can fail or differ if the environment has changed, so test it
    environment.
 2. `RecordingRecomputeSelection().attempt_all(restriction)` queues attempts.
 3. `RecordingRecompute.populate(...)` rebuilds a copy and compares it with the
-   original. `matched=1` means they agree.
+   original. `matched=1` means they agree, **or that the file was logged when it was
+   created and never tested** (`logged_at_creation` in `RecordingRecomputeSelection`).
+   Test those with `RecordingRecompute().recheck(key)`.
 4. `RecordingRecompute().delete_files(restriction, dry_run=True)` lists the
-   originals it would remove: matched rows only, older than 7 days by default.
+   originals it would remove: matched rows only, older than 7 days by default. It
+   prints only the first 10 names, so also show the number of rows.
    Show the list and get confirmation before `dry_run=False`.
 
 Recompute restores the same file. To change preprocessing, insert a new selection

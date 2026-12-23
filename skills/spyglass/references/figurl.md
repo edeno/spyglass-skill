@@ -75,7 +75,7 @@ CurationV1.insert_curation(
 )
 ```
 
-Keep `parent_curation_id`. Without it, a sorting that already has a first curation just returns that one.
+Keep `parent_curation_id`. Without it, the new row is recorded as another first curation, not as a child.
 
 ## Decoding Visualization
 

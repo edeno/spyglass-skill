@@ -191,7 +191,7 @@ low-likelihood samples but leaves smoothing to the centroid step.
 
 ## Gotcha — pose estimation hangs on existing video
 
-`insert_estimation_task` converts the video to `.mp4` in `dlc_video_dir`
+If the session video isn't an `.mp4`, `insert_estimation_task` converts it in `dlc_video_dir`
 (`from spyglass.settings import dlc_video_dir`). Check there for an `.mp4` with
 the same name as the session video:
 

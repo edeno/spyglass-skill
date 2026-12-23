@@ -50,7 +50,8 @@ LinearizationParameters.insert1(
     {"linearization_param_name": "default"}, skip_duplicates=True
 )
 
-# 3. The position to linearize, as one merge_id
+# 3. The position to linearize, as one merge_id. position_key is the full key of
+#    one source, such as a TrodesPosV1 row.
 part = PositionOutput.merge_get_part(position_key)
 if part is None or len(part) != 1:
     raise ValueError(f"need one entry, got {0 if part is None else len(part)}")

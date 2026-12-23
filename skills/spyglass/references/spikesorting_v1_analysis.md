@@ -98,7 +98,8 @@ after `insert_default()`; without it `create_group` fails on the foreign key.
 Filters act on the labels stored in the grouped curation. `reject` alone is not
 dropped by any default. A curation without labels keeps every unit, so group the
 labeled curation. To change a filter, insert a new row with your own
-`include_labels` / `exclude_labels`.
+`include_labels` / `exclude_labels`, or `unit_criteria` to filter on a metric (format:
+docstring of `SortedSpikesGroup.filter_units_by_criteria`).
 
 ## Common Patterns
 
@@ -143,7 +144,8 @@ recording = SpikeSortingOutput().get_recording({"merge_id": merge_id})
 sorting = SpikeSortingOutput().get_sorting({"merge_id": merge_id})
 ```
 
-These work for v1 `CurationV1` and v0 `CuratedSpikeSorting`. They raise
+These work for v1 `CurationV1` and v0 `CuratedSpikeSorting`. For a v0 entry,
+`get_sorting` includes units labeled `reject`, which `get_spike_times` leaves out. They raise
 `NotImplementedError` for `ImportedSpikeSorting`; read that NWB units table with
 `(SpikeSortingOutput & {"merge_id": merge_id}).fetch_nwb()` instead. The sorting
 does not carry labels. For labels use

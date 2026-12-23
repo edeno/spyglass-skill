@@ -57,7 +57,7 @@ if len(candidates) != 1:
 pose_merge_id = candidates.fetch1("merge_id")
 
 # 2. Group. Group names are global, not per session, so make them specific.
-#    List the body parts explicitly.
+#    List the body parts explicitly: MoseqSyllableSelection raises TypeError on None.
 bodyparts = ["nose", "forelimbL", "forelimbR",
              "spine1", "spine3", "spine5", "tailBase"]
 group_key = {"pose_group_name": "ratA_run1_v1"}

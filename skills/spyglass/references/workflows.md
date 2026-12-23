@@ -33,7 +33,7 @@ v1_ids = SpikeSortingOutput().get_restricted_merge_ids(
 print("SpikeSortingOutput v1", len(v1_ids))
 ```
 
-`LinearizedPositionOutput` also lacks a session field. Which fields each source accepts is in [merge_methods.md](merge_methods.md).
+`LinearizedPositionOutput.LinearizedPositionV1` also lacks a session field. Which fields each source accepts is in [merge_methods.md](merge_methods.md).
 
 ## Find data by experimenter or brain region
 

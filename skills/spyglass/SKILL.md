@@ -93,7 +93,7 @@ Infer the stage (setup, ingestion, pipeline usage, pipeline authoring, or debugg
 | Group tables (`*Group`, `create_group()`) | [group_tables.md](references/group_tables.md) |
 | NWB ingestion / `insert_sessions` | [ingestion.md](references/ingestion.md) |
 | DataJoint query syntax — restrictions, joins, projections, headings, field ownership | [datajoint_api.md](references/datajoint_api.md) |
-| Common tables — sessions/files, intervals, electrodes/devices, brain regions, lab/team metadata | [common_tables.md](references/common_tables.md) |
+| Common tables — sessions/files, intervals, DIO events, electrodes/devices, brain regions, lab/team metadata | [common_tables.md](references/common_tables.md) |
 | Spike sorting pipeline (current / v1), finding a sort's merge IDs | [spikesorting_v1_pipeline.md](references/spikesorting_v1_pipeline.md) |
 | Spike sorting analysis (post-pipeline: `SortedSpikesGroup`, `UnitAnnotation`, spike-time/firing-rate helpers) | [spikesorting_v1_analysis.md](references/spikesorting_v1_analysis.md) |
 | Spike sorting v0 legacy code / v0 data | [spikesorting_v0_legacy.md](references/spikesorting_v0_legacy.md) |
