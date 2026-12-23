@@ -26,14 +26,14 @@ flags as a break.
    git log --oneline <last-green-sha>..{{ env.SPYGLASS_SHA }} -- path/to/file.py
    ```
 3. If the change is intentional on Spyglass's side, update the skill
-   content (SKILL.md / references / KNOWN_CLASSES) and run the validator
+   content (SKILL.md / references) and run the validator
    locally:
    ```bash
    export SPYGLASS_SRC=/path/to/spyglass/src
    ./scripts/validate_all.sh
    ```
-4. If the drift reveals a real Spyglass bug, file it upstream and pin
-   this issue with a link.
+4. If the drift reveals a real Spyglass bug, add it to
+   `docs/upstream-spyglass-bugs.md`.
 5. Close this issue once CI goes green.
 
 ## Notes

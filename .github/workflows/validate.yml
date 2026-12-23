@@ -68,8 +68,12 @@ jobs:
       - name: Run validator (main + regression fixtures)
         # Working dir is spyglass-skill so the sibling-clone fallback
         # finds ../spyglass/src automatically — no SPYGLASS_SRC needed.
+        # datajoint: without it, the test that db_graph.py's read-only guard
+        # holds against the real library is skipped.
         working-directory: spyglass-skill
-        run: ./scripts/validate_all.sh
+        run: |
+          pip install "datajoint>=0.14.5,<2"
+          ./scripts/validate_all.sh
 
       - name: Config-scrubbing and environment-check tests
         working-directory: spyglass-skill
@@ -81,6 +85,7 @@ jobs:
         working-directory: spyglass-skill
         run: |
           python -m json.tool .claude-plugin/plugin.json > /dev/null
+          python -m json.tool .claude-plugin/marketplace.json > /dev/null
           python -m json.tool evals/evals.json > /dev/null
 
       - name: Open drift issue on scheduled failure
