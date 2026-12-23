@@ -99,15 +99,29 @@ class CheckResult:
 # ---------------------------------------------------------------------------
 
 
+def _datajoint_import_problem(name: str, exc: ImportError) -> CheckResult:
+    """Skip if DataJoint is absent; fail if it is there but doesn't import."""
+    # ``name`` is the module that was missing, which is a dependency if
+    # DataJoint itself was found.
+    if isinstance(exc, ModuleNotFoundError) and exc.name == "datajoint":
+        return CheckResult(
+            name=name,
+            status="skip",
+            message=f"datajoint not installed for {sys.executable}",
+        )
+    return CheckResult(
+        name=name,
+        status="fail",
+        message=f"datajoint is installed but does not import: {type(exc).__name__}"
+        + (f" ({exc.name})" if exc.name else ""),
+    )
+
+
 def check_dj_config_loaded() -> CheckResult:
     try:
         import datajoint as dj
-    except ImportError:
-        return CheckResult(
-            name="dj_config_loaded",
-            status="skip",
-            message="datajoint not installed (pip install datajoint)",
-        )
+    except ImportError as exc:
+        return _datajoint_import_problem("dj_config_loaded", exc)
     host = dj.config.get("database.host")
     user = dj.config.get("database.user")
     if not host or not user:
@@ -119,6 +133,13 @@ def check_dj_config_loaded() -> CheckResult:
                 "setup_config.md for the canonical config shape"
             ),
             evidence={"host_set": bool(host), "user_set": bool(user)},
+        )
+    # A URL here is a mistake, and it can hold the password.
+    if "@" in str(host) or "/" in str(host):
+        return CheckResult(
+            name="dj_config_loaded",
+            status="fail",
+            message="database.host must be a bare host name, not a URL",
         )
     return CheckResult(
         name="dj_config_loaded",
@@ -315,12 +336,8 @@ def check_dj_connection(timeout: int = _CONNECT_TIMEOUT_S) -> CheckResult:
     """
     try:
         import datajoint as dj
-    except ImportError:
-        return CheckResult(
-            name="dj_connection",
-            status="skip",
-            message="datajoint not installed",
-        )
+    except ImportError as exc:
+        return _datajoint_import_problem("dj_connection", exc)
 
     # DataJoint would ask for a missing user or password on the terminal.
     unset = [

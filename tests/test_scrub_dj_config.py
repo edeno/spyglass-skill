@@ -77,7 +77,17 @@ def scrub_module():
         ("signing_key", True),
         ("SSH_KEY", True),
         ("ssh_passphrase", True),
-        # The short names match whole words only.
+        ("jwt", True),
+        ("passcode", True),
+        # Run together with another word.
+        ("dbpass", True),
+        ("mysqlpwd", True),
+        ("userpw", True),
+        ("sshkey", True),
+        # Any part of a dotted key counts, not only the last.
+        ("password.old", True),
+        ("access_key.minio", True),
+        # The short names must end a word.
         ("my_keyword", False),
         ("bypass", False),
         ("compass_dir", False),
@@ -214,6 +224,11 @@ def test_scrub_masks_list_under_sensitive_key(scrub_module):
         ("mysql://me:hunter2@db:3306/x", "mysql://me:***MASKED***@db:3306/x"),
         ("me:hunter2@db", "me:***MASKED***@db"),
         ("me:p@ss@db", "me:***MASKED***@db"),
+        ("mysql://me:two words@db", "mysql://me:***MASKED***@db"),
+        ("https://h/?password=abc&x=1", "https://h/?password=***MASKED***&x=1"),
+        ("host=h;user=u;PWD=a b;db=x", "host=h;user=u;PWD=***MASKED***;db=x"),
+        ("DB_PASSWORD=abc", "DB_PASSWORD=***MASKED***"),
+        ("Bearer abc.def", "Bearer ***MASKED***"),
         # No password in any of these.
         ("https://example.org:8080/path", "https://example.org:8080/path"),
         ("someone@example.org", "someone@example.org"),
@@ -226,6 +241,15 @@ def test_scrub_masks_password_inside_values(scrub_module, value, expected):
     assert scrub_module.scrub({"custom": {"urls": [value]}}) == {
         "custom": {"urls": [expected]}
     }
+
+
+def test_scrub_masks_name_value_pairs(scrub_module):
+    """The secret's name can sit in a sibling field."""
+    config = [{"name": "password", "value": "abc"}, {"name": "host", "value": "db"}]
+    assert scrub_module.scrub(config) == [
+        {"name": "password", "value": scrub_module.MASKED},
+        {"name": "host", "value": "db"},
+    ]
 
 
 # ---------------------------------------------------------------------------

@@ -2,13 +2,14 @@
 """Print a DataJoint / Spyglass config file with secrets masked.
 
 Reads `dj_local_conf.json` or `~/.datajoint_config.json` and emits the
-same JSON with two kinds of value masked: anything under a key whose name
-looks like a secret (see ``is_sensitive_key``), and the password in a
-``user:password@host`` string under any key. Host, user, port, and directory
-paths are preserved.
+same JSON with these values masked: anything under a key whose name looks
+like a secret (see ``is_sensitive_key``), the ``value`` of a
+``{"name": "password", "value": ...}`` pair, and, under any key, the secret
+in ``user:password@host``, ``password=...`` and ``Bearer ...`` strings. Host,
+user, port, and directory paths are preserved.
 
-Masking goes by name, so a secret stored under a neutral name (``"note"``)
-is not recognized.
+Masking goes by name, so a bare secret stored under a neutral name
+(``"note"``) is not recognized.
 
 The scrubbing header is written to stderr; the scrubbed body is written
 to stdout so you can pipe (``python scrub_dj_config.py | jq .database.host``)
@@ -41,6 +42,9 @@ _SENSITIVE_SUBSTRINGS = (
     "password",
     "passwd",
     "passphrase",
+    "passcode",
+    "pwd",
+    "jwt",
     "secret",
     "token",
     "credential",
@@ -50,11 +54,21 @@ _SENSITIVE_SUBSTRINGS = (
     "signingkey",
     "auth",
 )
-# Too short to match anywhere ("bypass", "keyword"): must be a whole word.
-_SENSITIVE_WORDS = {"pass", "pwd", "pw", "key", "keys"}
+# Too short to match anywhere ("compass", "keyword"): must end a word, as in
+# `dbpass`, `userpw` and `sshkey`.
+_SENSITIVE_ENDINGS = ("pass", "pw", "key", "keys")
+_NOT_SENSITIVE_WORDS = {"bypass", "compass"}
 
 # `user:password@`. Greedy, because a password can itself contain "@".
 _URL_PASSWORD_RE = re.compile(r"([^\s:/@]*):(?!//)\S+@")
+# After `scheme://` everything up to the last "@" is credentials, spaces too.
+_SCHEME_PASSWORD_RE = re.compile(r"(\w[\w+.-]*://[^\s:/@]*):.*@", re.DOTALL)
+# `password=...` in a query string, an ODBC string or a shell assignment.
+_ASSIGNMENT_RE = re.compile(
+    r"((?:pass(?:word|wd|phrase|code)?|pwd|secret|token|key|sig(?:nature)?)\w*\s*=\s*)[^&;]+",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+\S+", re.IGNORECASE)
 
 EXIT_CODES = {
     0: "ok",
@@ -77,55 +91,58 @@ def _default_config_paths() -> tuple[Path, ...]:
     )
 
 
-def is_sensitive_key(dotted_path: str) -> bool:
-    """Return True if the final segment of a dotted key path looks sensitive.
+def is_sensitive_key(key: str) -> bool:
+    """Return True if any dot-separated part of a config key looks sensitive.
 
-    Matching is case-insensitive on the final segment only. This keeps
-    nested sections named like ``credentials: {...}`` from being masked
-    wholesale — each leaf inside is evaluated on its own terminal segment.
+    Every part counts because DataJoint keys contain dots themselves
+    (``database.password``), and a variant such as ``password.old`` still
+    holds a secret. Matching ignores case.
     """
-    if not dotted_path:
-        return False
-    final_segment = dotted_path.rsplit(".", 1)[-1]
-    squashed = re.sub(r"[^a-z0-9]", "", final_segment.lower())
+    return any(_is_sensitive_name(part) for part in key.split("."))
+
+
+def _is_sensitive_name(name: str) -> bool:
+    squashed = re.sub(r"[^a-z0-9]", "", name.lower())
     if any(token in squashed for token in _SENSITIVE_SUBSTRINGS):
         return True
     # Split on punctuation and on camelCase boundaries.
-    words = re.findall(r"[A-Z]?[a-z]+|[A-Z]+", final_segment)
-    return any(word.lower() in _SENSITIVE_WORDS for word in words)
+    words = (w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+", name))
+    return any(
+        w.endswith(_SENSITIVE_ENDINGS) and w not in _NOT_SENSITIVE_WORDS for w in words
+    )
 
 
-def scrub(config: dict) -> dict:
+def scrub(value):
     """Recursively replace sensitive values with ``MASKED``.
 
     A sensitive key that points to a dict or list has the ENTIRE subtree
     replaced with ``MASKED``, because leaves inside (e.g.
-    ``credentials.signing_key`` where the per-leaf name isn't itself
-    recognized as sensitive) would otherwise leak.
+    ``credentials.user_id``, whose own name isn't recognized as sensitive)
+    would otherwise leak.
     """
-    return _scrub_recursive(config, prefix="")
-
-
-def _scrub_recursive(value, prefix: str):
-    if is_sensitive_key(prefix) and value not in (None, ""):
-        # Sensitive key → mask the whole subtree regardless of shape.
-        # A dict / list under a sensitive key can hold nested secrets
-        # whose per-leaf names don't match the predicate (see review
-        # finding "dict-as-sensitive-leaf leaks").
-        return MASKED
     if isinstance(value, dict):
+        # {"name": "password", "value": "..."}: the name is in another field.
+        named = value.get("name")
+        named_secret = isinstance(named, str) and is_sensitive_key(named)
         return {
-            key: _scrub_recursive(item, _extend_path(prefix, key)) for key, item in value.items()
+            key: MASKED
+            if item not in (None, "")
+            and (is_sensitive_key(key) or (named_secret and key == "value"))
+            else scrub(item)
+            for key, item in value.items()
         }
     if isinstance(value, list):
-        return [_scrub_recursive(item, f"{prefix}[{i}]") for i, item in enumerate(value)]
+        return [scrub(item) for item in value]
     if isinstance(value, str):
-        return _URL_PASSWORD_RE.sub(rf"\1:{MASKED}@", value)
+        return _scrub_string(value)
     return value
 
 
-def _extend_path(prefix: str, key: str) -> str:
-    return f"{prefix}.{key}" if prefix else key
+def _scrub_string(text: str) -> str:
+    text = _SCHEME_PASSWORD_RE.sub(rf"\1:{MASKED}@", text)
+    text = _URL_PASSWORD_RE.sub(rf"\1:{MASKED}@", text)
+    text = _ASSIGNMENT_RE.sub(rf"\1{MASKED}", text)
+    return _BEARER_RE.sub(rf"\1 {MASKED}", text)
 
 
 def find_config_file(explicit: Path | None = None) -> Path:

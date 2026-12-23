@@ -160,6 +160,28 @@ def test_check_dj_config_skips_when_datajoint_missing(verify_module, monkeypatch
     assert "datajoint" in result.message.lower()
 
 
+@pytest.mark.parametrize("check", ["check_dj_config_loaded", "check_dj_connection"])
+def test_datajoint_that_does_not_import_is_a_failure(
+    verify_module, monkeypatch, tmp_path, check
+):
+    """A missing dependency is not "datajoint not installed"."""
+    (tmp_path / "datajoint.py").write_text("import no_such_dependency\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "datajoint", raising=False)
+    result = getattr(verify_module, check)()
+    assert result.status == "fail"
+    assert "no_such_dependency" in result.message
+
+
+def test_check_dj_config_does_not_print_a_url_host(verify_module, monkeypatch):
+    fake_dj = mock.MagicMock()
+    fake_dj.config = {"database.host": "mysql://u:hunter2@db", "database.user": "u"}
+    monkeypatch.setitem(sys.modules, "datajoint", fake_dj)
+    result = verify_module.check_dj_config_loaded()
+    assert result.status == "fail"
+    assert "hunter2" not in result.message + str(result.evidence)
+
+
 def test_check_dj_config_fails_when_host_missing(verify_module, monkeypatch):
     fake_dj = mock.MagicMock()
     fake_dj.config = {"database.user": "testuser"}
@@ -196,6 +218,9 @@ import os, datajoint
 base = datajoint.config["custom"]["spyglass_dirs"]["base"]
 raw = os.environ.get("SPYGLASS_RAW_DIR") or os.path.join(base, "raw")
 os.makedirs(raw, exist_ok=True)
+for key in ("dlc_dirs", "moseq_dirs", "kachery_dirs"):
+    for path in datajoint.config["custom"].get(key, {}).values():
+        os.makedirs(path, exist_ok=True)
 __version__ = "0.5.5"
 """
 
@@ -211,12 +236,16 @@ def test_import_check_does_not_create_configured_dirs(
     verify_module, install_spyglass, monkeypatch, tmp_path
 ):
     """A mistyped base directory must still be missing after the check."""
-    install_spyglass(_CREATES_DIRS)
+    package = install_spyglass(_CREATES_DIRS)
+    custom = {
+        key: {"base": str(tmp_path / f"typo_{key}")}
+        for key in ("dlc_dirs", "moseq_dirs", "kachery_dirs")
+    }
+    (package.parent / "datajoint.py").write_text(f"config = {{'custom': {custom!r}}}\n")
     monkeypatch.setenv("SPYGLASS_BASE_DIR", str(tmp_path / "typo"))
     monkeypatch.setenv("SPYGLASS_RAW_DIR", str(tmp_path / "typo_raw"))
     assert verify_module.check_spyglass_importable().status == "ok"
-    assert not (tmp_path / "typo").exists()
-    assert not (tmp_path / "typo_raw").exists()
+    assert not list(tmp_path.glob("typo*"))
 
 
 def test_import_check_reports_the_error_line(verify_module, install_spyglass):
