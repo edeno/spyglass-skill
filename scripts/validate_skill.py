@@ -2698,40 +2698,54 @@ def check_anti_patterns(results: ValidationResult):
     check_merge_classmethod_discard(results)
 
 
-def _frontmatter_description(skill_content: str) -> str:
-    """Return the full frontmatter `description`, unfolding multi-line scalars.
+def _frontmatter(skill_content: str) -> dict:
+    """Return ``{key: value text}`` for the top-level frontmatter keys.
 
-    The description is a folded YAML scalar: its continuation lines are
-    indented rather than re-prefixed with `description:`. Reading only the
-    first physical line (as this check originally did) undercounts the real
-    length to ~70 chars, which is how a >1024-char description could silently
-    pass the cap below. Parse the whole frontmatter block so the length and
-    broad-phrase checks see the actual string Claude loads at trigger time.
+    A value's continuation lines are joined to it with single spaces. Empty if
+    the file doesn't start with a frontmatter block.
     """
-    block = skill_content.split("---", 2)
-    block = block[1] if len(block) >= 3 else ""
-    try:
-        import yaml
-        fm = yaml.safe_load(block) or {}
-        desc = fm.get("description")
-        if desc is not None:
-            return str(desc)
-    except Exception:
-        pass  # fall back to a dependency-free unfold below
-    parts, collecting = [], False
-    for line in block.split("\n"):
-        if collecting:
-            if line[:1] in (" ", "\t"):
-                parts.append(line.strip())
-                continue
-            break  # a non-indented line is the next top-level key
-        if line.startswith("description:"):
-            head = line[len("description:"):].strip()
-            if head in (">", "|", ">-", "|-", ">+", "|+"):
-                head = ""  # block-scalar indicator, content is on next lines
-            parts.append(head)
-            collecting = True
-    return " ".join(p for p in parts if p)
+    block = re.match(r"---\n(.*?)\n---(?:\n|$)", skill_content, re.DOTALL)
+    values = {}
+    key = None
+    for line in block[1].split("\n") if block else []:
+        top_level = re.match(r"([\w-]+):(?: |$)", line)
+        if top_level:
+            key = top_level[1]
+            values[key] = line[top_level.end():].strip()
+        elif key and line[:1] in (" ", "\t"):
+            values[key] = f"{values[key]} {line.strip()}".strip()
+    return values
+
+
+def _frontmatter_description(skill_content: str) -> str:
+    """Return the frontmatter ``description`` as Claude sees it, or ""."""
+    text = _frontmatter(skill_content).get("description", "")
+    text = re.sub(r"^[>|][+-]?(?= |$)", "", text).strip()
+    if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1]
+    return text
+
+
+def check_frontmatter(results: ValidationResult):
+    """Fail unless SKILL.md declares a name and a description that load."""
+    values = _frontmatter((SKILL_DIR / "SKILL.md").read_text())
+    if values.get("name") == SKILL_DIR.name:
+        results.ok("frontmatter: name matches the skill's folder")
+    else:
+        results.fail(
+            f"frontmatter: name is {values.get('name')!r}, not the folder's "
+            f"name {SKILL_DIR.name!r}"
+        )
+    description = values.get("description", "")
+    if not description or description in (">", "|", ">-", "|-", "''", '""'):
+        results.fail("frontmatter: no description, so the skill never triggers")
+    elif description[0] not in ">|\"'" and re.search(r": | #|:$", description):
+        results.fail(
+            "frontmatter: an unquoted description can't contain ': ' or ' #'; "
+            "YAML reads them as a key or a comment"
+        )
+    else:
+        results.ok("frontmatter: description present")
 
 
 def check_structure(results: ValidationResult):
@@ -2758,6 +2772,8 @@ def check_structure(results: ValidationResult):
             results.fail(
                 f"structure: {ref_name} NOT linked from SKILL.md"
             )
+
+    check_frontmatter(results)
 
     # Check frontmatter for overly broad trigger phrases
     broad_phrases = [

@@ -3173,6 +3173,38 @@ def fixture_merge_classmethod_on_restricted_table(src_root):
     return ok & _expect(not r.failed, "discard: an unrestricted table is fine")
 
 
+def fixture_frontmatter_that_does_not_load(src_root):
+    """SKILL.md must declare its folder's name and a description YAML can read."""
+    ok = True
+    for frontmatter, problem in [
+        ("name: spyglass\ndescription: Use when a: b", "unquoted description"),
+        ("name: spyglass\ndescription: Use when\n  this #1 breaks", "unquoted"),
+        ("name: spyglass\ndescripton: Use when", "no description"),
+        ("name: spyglass\ndescription:", "no description"),
+        ("name: spyglass\ndescription: >\nallowed-tools: Read", "no description"),
+        ("name: spyglas\ndescription: Use when", "name is 'spyglas'"),
+        ("description: Use when", "name is None"),
+        (None, "no description"),
+        ("name: spyglass\ndescription: Use when\n  this", None),
+        ('name: spyglass\ndescription: "Use when: this"', None),
+        ("name: spyglass\ndescription: >\n  Use when: this", None),
+    ]:
+        tmp = Path(tempfile.mkdtemp()) / "spyglass"
+        tmp.mkdir()
+        block = "" if frontmatter is None else f"---\n{frontmatter}\n---\n"
+        (tmp / "SKILL.md").write_text(f"{block}\n# Body\n")
+        with _with_patched_attr(v, "SKILL_DIR", tmp):
+            with _with_patched_attr(v, "REFERENCES_DIR", tmp / "references"):
+                results = v.ValidationResult()
+                v.check_structure(results)
+        failed = [m for m in results.failed if m.startswith("frontmatter:")]
+        ok &= _expect(
+            any(problem in m for m in failed) if problem else not failed,
+            f"frontmatter: {frontmatter!r}", f"{failed}",
+        )
+    return ok
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
