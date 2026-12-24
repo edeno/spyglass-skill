@@ -113,6 +113,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
+from typing import Optional
 
 # Co-located helper module; same directory as this script.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -509,9 +510,12 @@ def _resolve_class(
 # Walks visit records, not qualnames: v0 and v1 classes can share a qualname,
 # and merging them would mix their edges and cite the wrong file. FK target
 # resolution uses same-package preference (longest shared file-path prefix),
-# matching # DataJoint's runtime import-namespace semantics. The part→master bridge
-# in `--down` carries a `skip_parts` flag so masters reached via the
-# bridge don't fan out to siblings.
+# matching DataJoint's runtime import-namespace semantics.
+#
+# A row of a master comes from one of its parts, so a walk that reaches a master
+# from a part must not go on to the master's other parts: nothing links two
+# sibling parts. Each step therefore says whether its end is such a master
+# (`skip_parts`).
 # ---------------------------------------------------------------------------
 
 
@@ -687,37 +691,45 @@ def _resolve_consumers(
     return out
 
 
+# One step of a walk: the neighbor, the kind of link, the foreign key behind it
+# (None for a part, which is containment), and the neighbor's ``skip_parts``.
+_Step = tuple[_index.ClassRecord, str, Optional[_index.FKEdge], bool]
+
+
 def _record_ancestors(
     idx: _index.ClassIndex,
     rec: _index.ClassRecord,
+    skip_parts: bool,
     log: _HeuristicLog | None = None,
-) -> list[tuple[_index.ClassRecord, str, _index.FKEdge | None]]:
-    """Yield ``(parent_rec, kind, edge)`` neighbors for ``--up``.
+) -> list[_Step]:
+    """Neighbors of ``rec`` on the way up.
 
-    ``edge`` is None for a part, which is containment and not a foreign key.
-
-    Two sources of ancestor edges:
-
-    1. Each FK edge in ``rec.fk_edges`` resolves to a parent record
-       (same-package preference for v0/v1 disambiguation).
-    2. Parts-as-upstream-contributors: if ``rec`` is itself a master
-       (a record with parts), surface its parts as ancestors so
-       ``--up Master`` reaches the upstream pipelines feeding into a
-       merge master through its parts.
+    1. The parent of each foreign key in ``rec``.
+    2. If ``rec`` is a master, its parts: the upstream pipelines feed a merge
+       master through them, so ``--up Master`` has to pass them. Left out
+       when the walk came from one of those parts (``skip_parts``).
     """
-    out: list[tuple[_index.ClassRecord, str, _index.FKEdge | None]] = []
+    out: list[_Step] = []
+    master_rec = _master_record_of(idx, rec, log=log)
     for edge in rec.fk_edges:
         parent_rec = _resolve_target_record(
             idx, edge.qualname_target, anchor_rec=rec, log=log, edge=edge,
         )
         if parent_rec is not None:
-            out.append((parent_rec, edge.kind, edge))
-    parts = _parts_of_master(idx, rec, log=log)
-    if parts:
-        kind = "merge_part" if _is_merge_master(rec) else "nested_part"
-        for part_rec in parts:
-            out.append((part_rec, kind, None))
+            out.append((parent_rec, edge.kind, edge, parent_rec == master_rec))
+    if not skip_parts:
+        out.extend(_part_steps(idx, rec, log=log))
     return out
+
+
+def _part_steps(
+    idx: _index.ClassIndex,
+    rec: _index.ClassRecord,
+    log: _HeuristicLog | None = None,
+) -> list[_Step]:
+    """The steps from a master to its parts; none if ``rec`` isn't a master."""
+    kind = "merge_part" if _is_merge_master(rec) else "nested_part"
+    return [(part, kind, None, False) for part in _parts_of_master(idx, rec, log=log)]
 
 
 def _record_descendants(
@@ -725,45 +737,49 @@ def _record_descendants(
     rec: _index.ClassRecord,
     skip_parts: bool,
     log: _HeuristicLog | None = None,
-) -> list[tuple[_index.ClassRecord, str, str, bool]]:
-    """Yield ``(child_rec, kind, evidence, next_skip_parts)`` neighbors
-    for ``--down`` (FK-impact cascade).
+) -> list[_Step]:
+    """Neighbors of ``rec`` on the way down: what a change to it reaches.
 
-    Three sources of descendant edges:
-
-    1. FK consumers: records that FK to ``rec`` (resolved by same-
-       package preference; filters v0/v1 leakage).
-    2. Master containment: if ``rec`` is a master, parts are
-       descendants — UNLESS we entered ``rec`` via a part-bridge,
-       in which case we skip parts to avoid sibling-part fan-out.
-    3. Part-bridge: if ``rec`` is a part, its master is a downstream
-       impact (modifying the part changes the master's contents).
-       The hop carries ``next_skip_parts=True`` so the master, when
-       expanded, won't fan out to its siblings.
+    1. The classes with a foreign key to ``rec``.
+    2. If ``rec`` is a master, its parts, except when the walk came from one of
+       those parts (``skip_parts``).
+    3. If ``rec`` is a part, its master: the master's rows stand for it.
     """
-    out: list[tuple[_index.ClassRecord, str, str, bool]] = []
-    for child_rec, edge in _resolve_consumers(idx, rec, log=log):
-        # When entered via part-bridge, suppress siblings: any consumer
-        # that is itself a part of `rec` is a sibling we already filter
-        # via the master-containment branch below; but FK consumers
-        # whose master==rec are also siblings (rare — parts usually
-        # don't have FK consumers, but be conservative).
-        if skip_parts and child_rec.master == rec.qualname:
-            continue
-        out.append((child_rec, edge.kind, edge.evidence, False))
+    out: list[_Step] = [
+        (child_rec, edge.kind, edge, False)
+        for child_rec, edge in _resolve_consumers(idx, rec, log=log)
+        if not (skip_parts and child_rec.master == rec.qualname)
+    ]
     if not skip_parts:
-        parts = _parts_of_master(idx, rec, log=log)
-        if parts:
-            kind = "merge_part" if _is_merge_master(rec) else "nested_part"
-            for part_rec in parts:
-                out.append((part_rec, kind, "", False))
+        out.extend(_part_steps(idx, rec, log=log))
     master_rec = _master_record_of(idx, rec, log=log)
     if master_rec is not None:
         kind = "merge_part" if _is_merge_master(master_rec) else "nested_part"
-        # Mark the next hop so the master, when expanded, skips its
-        # siblings (the other parts) and only walks normal FK consumers.
-        out.append((master_rec, kind, "", True))
+        out.append((master_rec, kind, None, True))
     return out
+
+
+class _Visited:
+    """The classes a walk has reached, and whether with ``skip_parts``.
+
+    A master first reached from one of its parts can turn up again on a way
+    that doesn't pass a part. Its parts count then, so it is walked again.
+    """
+
+    def __init__(self, root: _index.ClassRecord) -> None:
+        self._skip_parts = {root: False}
+
+    def __contains__(self, rec: _index.ClassRecord) -> bool:
+        return rec in self._skip_parts
+
+    def is_news(self, rec: _index.ClassRecord, skip_parts: bool) -> bool:
+        """Whether reaching ``rec`` this way can lead to anything new."""
+        if rec not in self:
+            return True
+        return self._skip_parts[rec] and not skip_parts
+
+    def add(self, rec: _index.ClassRecord, skip_parts: bool) -> None:
+        self._skip_parts[rec] = skip_parts
 
 
 def _bfs_walk_records(
@@ -782,67 +798,39 @@ def _bfs_walk_records(
     Returns ``(nodes, edges, truncated)``:
 
     * ``nodes`` is ``[(record, depth), ...]`` — the visited records
-      in BFS order (root excluded; root is rendered separately).
-    * ``edges`` is ``[(parent_rec, child_rec, kind, evidence), ...]``
-      where the relationship is parent→child in graph terms (so for
-      ``--up`` the "parent" is the one closer to root).
+      in BFS order, each once (root excluded; it is rendered separately).
+    * ``edges`` is ``[(parent_rec, child_rec, kind, evidence), ...]``, one per
+      node: the step that first reached it. The parent is the end further
+      upstream.
     * ``truncated`` is ``True`` if at least one node at ``max_depth``
       had unvisited neighbors that BFS refused to expand. The agent
       can rerun with a larger ``--max-depth`` to see them.
-
-    The visited set keys on ``ClassRecord`` itself (frozen dataclass,
-    hashable). ``skip_parts`` propagates through the queue so a master
-    reached via the part-bridge in descendant mode doesn't fan out to
-    its sibling parts.
     """
     is_ancestors = direction == "ancestors"
+    neighbors_of = _record_ancestors if is_ancestors else _record_descendants
     nodes: list[tuple[_index.ClassRecord, int]] = []
     edges: list[tuple[_index.ClassRecord, _index.ClassRecord, str, str]] = []
-    visited: set[_index.ClassRecord] = {root_rec}
+    visited = _Visited(root_rec)
     truncated = False
-    # Queue: (rec, depth, skip_parts). skip_parts only meaningful for
-    # descendants; ancestors always pass False through.
     queue: deque[tuple[_index.ClassRecord, int, bool]] = deque([(root_rec, 0, False)])
     while queue:
         rec, depth, skip_parts = queue.popleft()
         if depth >= max_depth:
             # Don't expand, but check whether expansion *would have*
-            # added a new node — if so, the result is truncated. This
-            # answers "is there more deeper?" honestly without paying
-            # to walk it (the neighbor lookup is what we'd skip).
-            if not truncated:
-                if is_ancestors:
-                    peek = [n for n, _, _ in _record_ancestors(idx, rec, log=None)]
-                else:
-                    peek = [
-                        n for n, _, _, _ in _record_descendants(
-                            idx, rec, skip_parts=skip_parts, log=None,
-                        )
-                    ]
-                if any(n not in visited for n in peek):
-                    truncated = True
+            # led to something new — if so, the result is truncated.
+            truncated = truncated or any(
+                visited.is_news(nbr, skip)
+                for nbr, _, _, skip in neighbors_of(idx, rec, skip_parts)
+            )
             continue
-        if is_ancestors:
-            neighbors = [
-                (n, k, e.evidence if e else "", False)
-                for n, k, e in _record_ancestors(idx, rec, log=log)
-            ]
-        else:
-            neighbors = _record_descendants(idx, rec, skip_parts=skip_parts, log=log)
-        for nbr_rec, kind, evidence, next_skip in neighbors:
-            if nbr_rec in visited:
-                # Skip back-edges (renderer walks edges to build the
-                # tree; back-edges produce cycle-shaped output even
-                # though BFS terminates).
+        for nbr_rec, kind, edge, next_skip in neighbors_of(idx, rec, skip_parts, log):
+            if not visited.is_news(nbr_rec, next_skip):
                 continue
-            visited.add(nbr_rec)
-            nodes.append((nbr_rec, depth + 1))
-            if is_ancestors:
-                # In --up, the newly visited node is the PARENT in graph
-                # terms (closer to root in walk = closer to leaf in graph).
-                edges.append((nbr_rec, rec, kind, evidence))
-            else:
-                edges.append((rec, nbr_rec, kind, evidence))
+            if nbr_rec not in visited:
+                nodes.append((nbr_rec, depth + 1))
+                parent, child = (nbr_rec, rec) if is_ancestors else (rec, nbr_rec)
+                edges.append((parent, child, kind, edge.evidence if edge else ""))
+            visited.add(nbr_rec, next_skip)
             queue.append((nbr_rec, depth + 1, next_skip))
     return nodes, edges, truncated
 
@@ -866,25 +854,14 @@ def _record_path_to(
     entry's ``record`` is the destination of the hop (the class whose
     FK declaration carries the edge to the previous hop's record).
 
-    Visited set keys on ``ClassRecord`` itself (frozen, hashable), NOT
-    on qualname — so v0 and v1 classes that share a qualname (e.g.
-    both ``LFPBandSelection``) are distinct nodes in the BFS.
-    Same-qualname collisions across packages
-    can't bleed into the rendered hop sequence, because every
-    visited node is the actual record from ``--from-file`` /
-    ``--to-file`` disambiguation (or its record-resolved ancestor).
+    The search keys on ``ClassRecord``, NOT on qualname — so v0 and v1
+    classes that share a qualname (e.g. both ``LFPBandSelection``) are
+    distinct, and every hop is the actual record the walk passed.
 
-    Heuristic-log scoping: the BFS explores side branches that are
-    discarded once the path is found. Logging heuristics during
-    exploration would attribute off-path same-package-preference
-    resolutions to the returned payload — turning ``--fail-on-heuristic``
-    from "the returned path required a heuristic" into "the search
-    touched any heuristic anywhere" and confusing LLM consumers that
-    see warnings for classes absent from ``hops``. We therefore run
-    the BFS with ``log=None`` and then replay only the chosen path's
-    edge resolutions with the caller's real log via
-    :func:`_replay_on_path_heuristics`. Net: ``warnings`` is exactly
-    the on-path heuristic set.
+    The search runs without the caller's log, because it explores side
+    branches that aren't part of the answer. :func:`_replay_on_path_heuristics`
+    then logs only the choices on the returned path, so ``warnings`` and
+    ``--fail-on-heuristic`` are about that path.
 
     Returns ``(None, truncated)`` when no path is found within
     ``max_depth``. ``truncated`` honestly reports whether at least one
@@ -896,37 +873,39 @@ def _record_path_to(
         # No edges to replay either, so the caller's log is untouched.
         return [(src_rec, "fk", None)], False
 
-    visited: set[_index.ClassRecord] = {dst_rec}
-    # next_hop_from[ancestor] = (forward_destination, kind, edge): the hop
-    # from ``ancestor`` toward dst_rec, and the edge declared on its end.
+    visited = _Visited(dst_rec)
+    # State (record, skip_parts) → the hop from it toward dst_rec: the next
+    # state, the kind, and the foreign key declared on its end.
+    end = (dst_rec, False)
     next_hop_from: dict[
-        _index.ClassRecord, tuple[_index.ClassRecord, str, _index.FKEdge | None]
+        tuple[_index.ClassRecord, bool],
+        tuple[tuple[_index.ClassRecord, bool], str, _index.FKEdge | None],
     ] = {}
-    queue: deque[tuple[_index.ClassRecord, int]] = deque([(dst_rec, 0)])
+    queue: deque[tuple[tuple[_index.ClassRecord, bool], int]] = deque([(end, 0)])
     truncated = False
     while queue:
-        rec, depth = queue.popleft()
+        state, depth = queue.popleft()
+        neighbors = _record_ancestors(idx, *state)
         if depth >= max_depth:
-            # Peek without expanding so the truncated flag honestly
-            # reports "more deeper would be visited if we kept going."
-            if not truncated:
-                peek = [a for a, _, _ in _record_ancestors(idx, rec, log=None)]
-                truncated = any(a not in visited for a in peek)
+            # Not expanded, but say whether there was anything to expand.
+            truncated = truncated or any(
+                visited.is_news(nbr, skip) for nbr, _, _, skip in neighbors
+            )
             continue
-        # log=None during exploration; replay only the chosen path's
-        # edges with the caller's real log after reconstruction.
-        for parent_rec, kind, edge in _record_ancestors(idx, rec, log=None):
-            if parent_rec in visited:
+        for parent_rec, kind, edge, next_skip in neighbors:
+            if not visited.is_news(parent_rec, next_skip):
                 continue
-            visited.add(parent_rec)
-            next_hop_from[parent_rec] = (rec, kind, edge)
+            visited.add(parent_rec, next_skip)
+            parent_state = (parent_rec, next_skip)
+            next_hop_from[parent_state] = (state, kind, edge)
             if parent_rec == src_rec:
                 hops = [(src_rec, "fk", None)]
-                while hops[-1][0] != dst_rec:
-                    hops.append(next_hop_from[hops[-1][0]])
+                while parent_state != end:
+                    parent_state, kind, edge = next_hop_from[parent_state]
+                    hops.append((parent_state[0], kind, edge))
                 _replay_on_path_heuristics(idx, hops, log)
                 return hops, False
-            queue.append((parent_rec, depth + 1))
+            queue.append((parent_state, depth + 1))
     return None, truncated
 
 
@@ -1890,8 +1869,8 @@ def cmd_info(args: argparse.Namespace) -> int:
                 "purpose": "FK edge traversal between classes.",
                 "modes": {
                     "--to A B": (
-                        "Find the FK chain from A to B (BFS bridges master-part "
-                        "containment in both directions)."
+                        "Find the FK chain from A to B, through master and part "
+                        "tables where needed."
                     ),
                     "--up X": (
                         "Containment-ancestor walk; surfaces parts as upstream "
@@ -1900,12 +1879,15 @@ def cmd_info(args: argparse.Namespace) -> int:
                     ),
                     "--down X": (
                         "FK-impact cascade ('what breaks if I modify X?'); "
-                        "follows FK consumers plus a part->master bridge, with "
-                        "skip_parts so masters reached via the bridge don't fan "
-                        "out to sibling parts."
+                        "follows FK consumers, a master's parts, and a part's "
+                        "master."
                     ),
                 },
                 "hints": [
+                    (
+                        "No mode goes from a part through its master to a sibling "
+                        "part: a master row comes from one part."
+                    ),
                     "--from-file / --to-file / --file disambiguate same-named classes.",
                     (
                         "--max-depth caps walk depth (default 12); look for "

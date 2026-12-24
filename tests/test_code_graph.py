@@ -3949,6 +3949,150 @@ def fixture_classes_without_a_schema_are_not_missing(src_root: Path) -> bool:
     return True
 
 
+# Two pipelines feeding one merge table. `Far` reaches `Out` first through a part
+# (`Out.PartB`), and later on a longer way that doesn't pass one.
+_SIBLING_TREE = {
+    "common/a.py": '''
+        class SourceA:
+            definition = """
+            a: int
+            """
+        class SourceB:
+            definition = """
+            b: int
+            """
+        class Out(_Merge):
+            definition = """
+            merge_id: uuid
+            """
+            class PartA:
+                definition = """
+                -> master
+                -> SourceA
+                """
+            class PartB:
+                definition = """
+                -> master
+                -> SourceB
+                """
+        class Consumer:
+            definition = """
+            -> Out
+            """
+        class Middle:
+            definition = """
+            -> Consumer
+            """
+        class NearB:
+            definition = """
+            -> Out.PartB
+            """
+        class Far:
+            definition = """
+            -> Out.PartB
+            -> Middle
+            """
+        class Loose:
+            definition = """
+            x: int
+            """
+    ''',
+}
+
+
+def fixture_path_never_crosses_between_sibling_parts(src_root: Path) -> bool:
+    """A merge row comes from one part, so nothing leads from one part's
+    source to another part or to what depends on that part."""
+    want_up = {
+        "Out.PartB": {"Out", "SourceB"},
+        "NearB": {"Out.PartB", "Out", "SourceB"},
+        "Consumer": {"Out", "Out.PartA", "Out.PartB", "SourceA", "SourceB"},
+        "Far": {
+            "Middle", "Consumer", "Out", "Out.PartA", "Out.PartB", "SourceA", "SourceB",
+        },
+    }
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), _SIBLING_TREE)
+
+        def run(*args: str) -> dict | None:
+            return _payload_or_fail(
+                _run_code_graph(["path", *args, "--src", str(src), "--json"]),
+                str(args), rc=0,
+            )
+
+        for name, want in want_up.items():
+            payload = run("--up", name)
+            if payload is None:
+                return False
+            names = [n["qualname"] for n in payload["nodes"]]
+            if not _check_equal(f"--up {name}", sorted(names), sorted(want)):
+                return False
+        for start, end, want in (
+            ("SourceA", "Out.PartB", None),
+            ("Out.PartA", "Out.PartB", None),
+            ("SourceA", "NearB", None),
+            ("SourceA", "Consumer", ["SourceA", "Out.PartA", "Out", "Consumer"]),
+            ("SourceA", "Far",
+             ["SourceA", "Out.PartA", "Out", "Consumer", "Middle", "Far"]),
+            ("SourceB", "NearB", ["SourceB", "Out.PartB", "NearB"]),
+            ("Out", "NearB", ["Out", "Out.PartB", "NearB"]),
+        ):
+            payload = run("--to", start, end)
+            if payload is None:
+                return False
+            hops = [h["qualname"] for h in payload["hops"]] if "hops" in payload else None
+            if not _check_equal(f"--to {start} {end}", hops, want):
+                return False
+    print("  [ok] path: no link between sibling parts, in any direction")
+    return True
+
+
+def _walks_disagree(src: Path) -> str | None:
+    """Where ``--up``, ``--down`` and ``--to`` contradict each other, if anywhere.
+
+    ``--to`` is run for every pair that has a path and for one in ten of the
+    others, which each take a full search.
+    """
+    _import_index()
+    import code_graph
+
+    idx = code_graph._index.scan(src)
+    records = [r for found in idx.values() for r in found if r.definition is not None]
+    reach: dict[str, dict] = {}
+    for direction in ("ancestors", "descendants"):
+        reach[direction] = {}
+        for rec in records:
+            nodes, _, truncated = code_graph._bfs_walk_records(idx, rec, direction, 99)
+            found = [node for node, _ in nodes]
+            if truncated or len(found) != len(set(found)):
+                return f"{direction} of {rec.qualname}: truncated or listed twice"
+            reach[direction][rec] = set(found)
+    for i, low in enumerate(records):
+        for j, high in enumerate(records):
+            above = high in reach["ancestors"][low]
+            if above != (low in reach["descendants"][high]):
+                return f"up {low.qualname} and down {high.qualname} disagree"
+            if i != j and (above or (i + j) % 10 == 0):
+                hops, _ = code_graph._record_path_to(idx, high, low, 99)
+                if above != (hops is not None):
+                    return f"up {low.qualname} and --to {high.qualname} disagree"
+    return None
+
+
+def fixture_path_walks_agree(src_root: Path) -> bool:
+    """X is upstream of Y exactly when Y is downstream of X, and then there
+    is a path."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        problem = _walks_disagree(_write_fakepipe(Path(tmp_str), _SIBLING_TREE))
+    if problem is None and _real_spyglass_available(src_root):
+        problem = _walks_disagree(src_root)
+    if problem is not None:
+        print(f"  [FAIL] {problem}")
+        return False
+    print("  [ok] path: --up, --down and --to agree with each other")
+    return True
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
