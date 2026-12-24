@@ -43,7 +43,7 @@ import re
 import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, NamedTuple, get_args
@@ -296,6 +296,26 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
 
     def __len__(self) -> int:
         return len(self._by_name)
+
+    @cached_property
+    def references_by_target(self) -> dict[str, list[tuple[ClassRecord, FKEdge]]]:
+        """``{qualname a foreign key names: [(class declaring it, the edge)]}``."""
+        out: dict[str, list[tuple[ClassRecord, FKEdge]]] = {}
+        for records in self.values():
+            for rec in records:
+                for edge in rec.fk_edges:
+                    out.setdefault(edge.qualname_target, []).append((rec, edge))
+        return out
+
+    @cached_property
+    def parts_by_master(self) -> dict[str, list[ClassRecord]]:
+        """``{master qualname: [its parts]}``."""
+        out: dict[str, list[ClassRecord]] = {}
+        for records in self.values():
+            for rec in records:
+                if rec.master is not None:
+                    out.setdefault(rec.master, []).append(rec)
+        return out
 
     def reverse_methods(self) -> dict[str, list[ClassRecord]]:
         """``{method_name: [classes that define it at body level]}``.

@@ -579,62 +579,6 @@ def _is_merge_master(rec: _index.ClassRecord) -> bool:
     return any(b in _index.MERGE_BASE_NAMES for b in rec.bases)
 
 
-# ---------------------------------------------------------------------------
-# Reverse-direction precomputed maps (FK consumers, master→parts).
-#
-# Both ``_resolve_consumers(target)`` and ``_parts_of_master(master)`` need
-# to find records pointing at a target qualname. A naive implementation
-# scans ``idx.values()`` per call — fine for one lookup, but a ``--down``
-# walk visits N records and calls these helpers O(N) times, making the
-# total cost O(N · |idx|). That dominated walk runtime in profiling.
-#
-# We precompute both maps once per ClassIndex on first use:
-#   * consumers_by_qualname: target_qualname → [(child_rec, edge), ...]
-#   * parts_by_master_qualname: master_qualname → [part_rec, ...]
-#
-# ClassIndex is unhashable (Mapping field) so we can't ``functools.cache``.
-# A module-level dict keyed on ``id(idx)`` is the cleanest option:
-# ``_index.scan`` is ``lru_cache(maxsize=1)`` per process, so usually only
-# one entry is live; tests that call ``cache_clear`` create a new ClassIndex
-# with a new ``id``, so the stale cache entry just becomes orphaned and is
-# GC'd along with the old index.
-# ---------------------------------------------------------------------------
-
-_DERIVED_INDEX_CACHE: dict[
-    int,
-    tuple[
-        dict[str, tuple[tuple[_index.ClassRecord, _index.FKEdge], ...]],
-        dict[str, tuple[_index.ClassRecord, ...]],
-    ],
-] = {}
-
-
-def _derived_indices(
-    idx: _index.ClassIndex,
-) -> tuple[
-    dict[str, tuple[tuple[_index.ClassRecord, _index.FKEdge], ...]],
-    dict[str, tuple[_index.ClassRecord, ...]],
-]:
-    """Return ``(consumers_by_qualname, parts_by_master_qualname)``,
-    computed once per ClassIndex via a single pass over ``idx.values()``.
-    """
-    cached = _DERIVED_INDEX_CACHE.get(id(idx))
-    if cached is not None:
-        return cached
-    consumers_acc: dict[str, list[tuple[_index.ClassRecord, _index.FKEdge]]] = {}
-    parts_acc: dict[str, list[_index.ClassRecord]] = {}
-    for records in idx.values():
-        for rec in records:
-            for edge in rec.fk_edges:
-                consumers_acc.setdefault(edge.qualname_target, []).append((rec, edge))
-            if rec.master is not None:
-                parts_acc.setdefault(rec.master, []).append(rec)
-    consumers = {k: tuple(v) for k, v in consumers_acc.items()}
-    parts = {k: tuple(v) for k, v in parts_acc.items()}
-    _DERIVED_INDEX_CACHE[id(idx)] = (consumers, parts)
-    return consumers, parts
-
-
 def _master_record_of(
     idx: _index.ClassIndex,
     part_rec: _index.ClassRecord,
@@ -652,18 +596,11 @@ def _parts_of_master(
     master_rec: _index.ClassRecord,
     log: _HeuristicLog | None = None,
 ) -> list[_index.ClassRecord]:
-    """Return the records whose ``.master`` resolves to ``master_rec``."""
-    _, parts_index = _derived_indices(idx)
-    candidates = parts_index.get(master_rec.qualname, ())
-    out: list[_index.ClassRecord] = []
-    for rec in candidates:
-        # `rec.master == master_rec.qualname` is guaranteed by the index
-        # bucket we just looked up; we still need the same-package
-        # preference check to filter v0/v1 collisions on master qualname.
-        resolved = _resolve_target_record(idx, master_rec.qualname, anchor_rec=rec, log=log)
-        if resolved is not None and resolved == master_rec:
-            out.append(rec)
-    return out
+    """The parts of ``master_rec``, and not of a same-named class elsewhere."""
+    return [
+        part for part in idx.parts_by_master.get(master_rec.qualname, ())
+        if _master_record_of(idx, part, log=log) == master_rec
+    ]
 
 
 def _resolve_consumers(
@@ -671,22 +608,15 @@ def _resolve_consumers(
     target_rec: _index.ClassRecord,
     log: _HeuristicLog | None = None,
 ) -> list[tuple[_index.ClassRecord, _index.FKEdge]]:
-    """Records whose ``fk_edges`` resolve to ``target_rec``.
-
-    A record's FK qualname-targets ``target_rec.qualname`` AND, when
-    that qualname has multiple records, same-package preference picks
-    ``target_rec`` (not a same-named sibling). Filters out the v0/v1
-    leakage that merging both versions' consumers would cause.
-    """
-    consumers_index, _ = _derived_indices(idx)
-    out: list[tuple[_index.ClassRecord, _index.FKEdge]] = []
-    for child, edge in consumers_index.get(target_rec.qualname, ()):
-        resolved = _resolve_target_record(
+    """The foreign keys to ``target_rec``, and not to a same-named class
+    elsewhere, each with the class that declares it."""
+    return [
+        (child, edge)
+        for child, edge in idx.references_by_target.get(target_rec.qualname, ())
+        if _resolve_target_record(
             idx, edge.qualname_target, anchor_rec=child, log=log, edge=edge,
-        )
-        if resolved is not None and resolved == target_rec:
-            out.append((child, edge))
-    return out
+        ) == target_rec
+    ]
 
 
 # One step of a walk: the neighbor, the kind of link, the foreign key behind it

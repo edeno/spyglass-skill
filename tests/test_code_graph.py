@@ -4212,6 +4212,37 @@ def fixture_path_to_logs_a_guessed_part(src_root: Path) -> bool:
     return True
 
 
+def fixture_lookups_belong_to_their_own_index(src_root: Path) -> bool:
+    """A new index never answers with the lookups of one that is gone, even if
+    it reuses its memory address."""
+    index = _import_index()
+    import code_graph
+
+    def index_of(child: str) -> object:
+        parent, user = (
+            index.ClassRecord(
+                name=name, qualname=name, master=None, file="spyglass/a.py", line=1,
+                bases=(), tier=None, definition="id: int", pk_fields=(),
+                non_pk_fields=(), fk_edges=edges, methods=(), parts=(),
+            )
+            for name, edges in (
+                ("Parent", ()),
+                (child, (index.FKEdge("Parent", "Parent", "fk", True),)),
+            )
+        )
+        return index.ClassIndex({"Parent": (parent,), child: (user,)})
+
+    for i in range(500):
+        idx = index_of(f"Child{i}")
+        steps = code_graph._record_descendants(idx, idx["Parent"][0], False)
+        names = [rec.name for rec, *_ in steps]
+        if not _check_equal(f"children in index {i}", names, [f"Child{i}"]):
+            return False
+        del idx
+    print("  [ok] lookups: each index has its own")
+    return True
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
