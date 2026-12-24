@@ -40,8 +40,8 @@ scripts/validate_all.sh --spyglass-src /path/to/spyglass/src
 ```
 
 This runs six stages in sequence: the main validator, the validator
-regressions, the `code_graph.py` and `db_graph.py` fixtures, the runnable-import
-harness and the `expectations` check. All but the import harness gate the exit
+regressions, the `code_graph.py` and `db_graph.py` fixtures, the `expectations`
+check and the runnable-import harness. All but the import harness gate the exit
 status.
 
 **Individual commands:**
