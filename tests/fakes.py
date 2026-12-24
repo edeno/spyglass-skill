@@ -103,8 +103,8 @@ class FakeRelation:
     * ``rel.heading`` — the :class:`FakeHeading` provided at
       construction.
 
-    The relational operator surface includes ``proj`` (subset of fields,
-    deduplicated), ``__mul__`` (natural join), ``__sub__`` (antijoin), and
+    The relational operator surface includes ``proj`` (primary key plus
+    the named fields), ``__mul__`` (natural join), ``__sub__`` (antijoin), and
     ``aggr`` (group-by + count(distinct)). All four operate along
     shared-attribute names — the same semantics DataJoint enforces on the
     live server — so fakes-driven set-op fixtures pin the same algebra the
@@ -200,33 +200,20 @@ class FakeRelation:
         return [{k: row.get(k) for k in keys} for row in rows]
 
     def proj(self, *fields: str) -> FakeRelation:
-        """Project onto ``fields`` (or PK if none), deduplicating rows.
+        """Project onto the primary key plus ``fields``.
 
-        Mirrors ``datajoint.Table.proj``: when no fields are given,
-        returns the relation projected to its primary key. With fields,
-        returns those fields as the projection (heading attributes
-        outside the projection are dropped, and the new primary key is
-        the original PK ∩ projection).
+        Mirrors ``datajoint.Table.proj``, which always keeps the primary key,
+        so a projection never merges rows.
         """
-        proj_fields = tuple(fields) if fields else self.heading.primary_key
-        seen: set[tuple] = set()
-        out_rows: list[dict] = []
-        for r in self._rows:
-            key = tuple(r.get(f) for f in proj_fields)
-            if key in seen:
-                continue
-            seen.add(key)
-            out_rows.append({f: r.get(f) for f in proj_fields})
-        new_pk = tuple(
-            f for f in self.heading.primary_key if f in proj_fields
-        )
+        proj_fields = tuple(dict.fromkeys((*self.heading.primary_key, *fields)))
+        out_rows = [{f: r.get(f) for f in proj_fields} for r in self._rows]
         new_attrs = {
             f: self.heading.attributes[f].type
             for f in proj_fields
             if f in self.heading.attributes
         }
         new_heading = FakeHeading(
-            primary_key=new_pk,
+            primary_key=self.heading.primary_key,
             names=proj_fields,
             attributes=new_attrs,
         )
@@ -236,9 +223,18 @@ class FakeRelation:
         """Natural join: rows where every shared attribute matches.
 
         With no shared attribute this is every combination of rows, as in
-        DataJoint, which doesn't refuse it.
+        DataJoint, which doesn't refuse it. A shared field must be in the
+        primary key of one side.
         """
         shared = sorted(set(self.heading.names) & set(other.heading.names))
+        dependent = set(shared) - {
+            *self.heading.primary_key, *other.heading.primary_key
+        }
+        if dependent:
+            raise ValueError(
+                "Cannot join query expressions on dependent attribute "
+                f"`{min(dependent)}`"
+            )
         out_rows: list[dict] = []
         for r1 in self._rows:
             for r2 in other._rows:
@@ -279,12 +275,15 @@ class FakeRelation:
         ]
         return FakeRelation(heading=self.heading, rows=out_rows)
 
+    def _joined_for_aggr(self, source: FakeRelation) -> FakeRelation:
+        return self * source
+
     def aggr(self, source: FakeRelation, **expressions: str) -> FakeRelation:
         """Group-by + count(distinct ...) aggregation.
 
-        Group keys come from ``self``'s primary_key tuples; for each
-        group, the aggregator iterates over rows from ``source`` whose
-        primary-key tuple matches and applies the named expression.
+        As in DataJoint, ``self`` is first joined with ``source`` on every
+        field they share, secondary ones included. The joined rows are then
+        grouped by ``self``'s primary key.
         Only ``count(distinct FIELD)`` is supported; anything else
         raises ``NotImplementedError`` (test fakes mirror the bounded
         MVP surface, no more).
@@ -307,7 +306,7 @@ class FakeRelation:
             parsed[name] = m.group(1)
         pk = self.heading.primary_key
         groups: dict[tuple, list[dict]] = defaultdict(list)
-        for r in source._rows:
+        for r in self._joined_for_aggr(source)._rows:
             key = tuple(r.get(f) for f in pk)
             groups[key].append(r)
         out_rows: list[dict] = []
@@ -336,6 +335,26 @@ class FakeRelation:
             attributes=new_attrs,
         )
         return FakeRelation(heading=new_heading, rows=out_rows)
+
+
+class FakeUniversal(FakeRelation):
+    """Stand-in for ``dj.U(*fields)``.
+
+    ``U & relation`` is the relation's distinct values of ``fields``, and an
+    aggregation takes its rows from the relation alone.
+    """
+
+    def __and__(self, source: FakeRelation) -> FakeRelation:
+        fields = self.heading.primary_key
+        distinct = dict.fromkeys(
+            tuple(row.get(f) for f in fields) for row in source._rows
+        )
+        return FakeRelation(
+            heading=self.heading, rows=[dict(zip(fields, row)) for row in distinct]
+        )
+
+    def _joined_for_aggr(self, source: FakeRelation) -> FakeRelation:
+        return source
 
 
 # ---------------------------------------------------------------------------
@@ -416,14 +435,14 @@ def build_fake_datajoint_sandbox(target: Path) -> Path:
                 count code path: ``dj.U("subject_id").aggr(Electrode,
                 n="count(distinct nwb_file_name)")`` groups by
                 ``subject_id`` regardless of Electrode's PK shape."""
-                from fakes import FakeHeading, FakeRelation
+                from fakes import FakeHeading, FakeUniversal
 
                 heading = FakeHeading(
                     primary_key=tuple(fields),
                     names=tuple(fields),
                     attributes={f: "varchar(64)" for f in fields},
                 )
-                return FakeRelation(heading=heading, rows=[])
+                return FakeUniversal(heading=heading, rows=[])
 
 
             # Path-traversal support. Synthetic test modules populate

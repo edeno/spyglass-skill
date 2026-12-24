@@ -102,6 +102,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import time
 from collections import deque
@@ -1275,7 +1276,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Equality restriction (repeatable). VALUE is read as a number "
             "for numeric columns and as text for the others. `null` and "
-            "`none` are refused."
+            "`none` are refused, and so are blob, file-path and attachment "
+            "columns."
         ),
     )
     p_fi.add_argument(
@@ -1284,9 +1286,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FIELD=JSON",
         help=(
-            "Restriction given as JSON (repeatable). For DataJoint `json` "
-            "attributes, and for text that --key refuses, such as "
-            "'name=\"none\"'. Blob restrictions are refused."
+            "Equality restriction with one JSON text or number (repeatable), "
+            "for text that --key refuses, such as 'name=\"none\"'."
         ),
     )
     p_fi.add_argument(
@@ -1448,8 +1449,11 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "--group-by f1,f2 --count-distinct FIELD: "
                     "`dj.U(f1, f2).aggr(C, n=count(distinct FIELD))`. "
                     "--group-by-table CLASS --count-distinct FIELD: "
-                    "`G.aggr(C * G.proj(), n=count(distinct FIELD))` — "
-                    "one row per matching G primary-key tuple. The "
+                    "`dj.U(*G.primary_key).aggr(C * G.proj(), "
+                    "n=count(distinct FIELD))` — one row per matching G "
+                    "primary-key tuple. `query.joined_on` lists the fields "
+                    "that link C to G. If they are only part of G's primary "
+                    "key, groups that share them get the same count. The "
                     "FIELD must exist on the COUNTED relation C, not "
                     "the grouping table."
                 ),
@@ -1646,6 +1650,11 @@ def cmd_info(args: argparse.Namespace) -> int:
         "blob_reason": (
             "DataJoint cannot restrict on blob/longblob attributes server-"
             "side."
+        ),
+        "file_restriction_refused": True,
+        "file_reason": (
+            "File-path and attachment columns hold a hash that points to the "
+            "file, so a path never matches."
         ),
     }
     payload["comparison"] = {
@@ -1934,6 +1943,7 @@ _NUMERIC_TYPE_RE = re.compile(
     r"(tiny|small|medium|big)?int|integer|bool|float|double|real|decimal|numeric|year",
     re.IGNORECASE,
 )
+_FLOAT_TYPE_RE = re.compile(r"float", re.IGNORECASE)
 _TEXT_TYPE_RE = re.compile(
     r"(var)?char|enum|set\b|(tiny|medium|long)?text|uuid", re.IGNORECASE
 )
@@ -1949,11 +1959,24 @@ def _coerce_key_values(
     with a digit, and ``bad_channel = 0`` matches nothing. A number therefore
     goes only to a numeric column, and text only to the others. Columns of an
     unknown type are left alone.
+
+    Values that DataJoint would turn into a different query are refused: it
+    compares a list as its printed text, and doesn't escape a double quote.
     """
     out: dict[str, object] = {}
     for field, value in restriction.items():
         attr = heading_attributes.get(field)
         column_type = str(getattr(attr, "type", "") or "")
+        if isinstance(value, (list, dict)):
+            raise _InvalidQuery(
+                "one_value_per_key",
+                (
+                    f"--key-json {field}=... must be a single text or number. "
+                    "DataJoint would compare a list or object as its printed "
+                    "text. Run one query per value instead."
+                ),
+                field=field,
+            )
         if isinstance(value, str) and _NUMERIC_TYPE_RE.match(column_type):
             value = _parse_number(field, value, column_type)
         elif isinstance(value, (bool, int, float)) and _TEXT_TYPE_RE.match(
@@ -1968,12 +1991,37 @@ def _coerce_key_values(
                 ),
                 field=field,
             )
+        if isinstance(value, str) and '"' in value:
+            raise _InvalidQuery(
+                "double_quote_refused",
+                (
+                    f"the value for {field!r} contains a double quote, which "
+                    "DataJoint doesn't escape, so it would change the query. "
+                    "Restrict on another field, or fetch the rows and filter them."
+                ),
+                field=field,
+            )
+        if _FLOAT_TYPE_RE.match(column_type) and isinstance(value, (int, float)):
+            value = _as_single_precision(value)
         out[field] = value
     return out
 
 
+def _as_single_precision(value: float) -> float:
+    """``value`` as a MySQL ``float`` column stores it.
+
+    The column keeps 24 bits, so 0.1 is stored as 0.10000000149... and
+    ``f = 0.1`` matches nothing.
+    """
+    try:
+        return struct.unpack("f", struct.pack("f", value))[0]
+    except OverflowError:  # too large for the column, so no row can hold it
+        return value
+
+
 def _parse_number(field: str, raw: str, column_type: str) -> int | float:
     """Read ``raw`` as a number for the numeric column ``field``."""
+    raw = raw.strip()
     lowered = raw.lower()
     if lowered in ("true", "false"):
         return int(lowered == "true")
@@ -2208,12 +2256,13 @@ def _validate_blob_restrictions(
     restriction: dict[str, object],
     heading_attributes: dict,
 ) -> None:
-    """Reject restrictions on blob/longblob attributes.
+    """Reject restrictions on blob, file-path and attachment attributes.
 
     DataJoint cannot restrict on blob attributes server-side; the
     restriction would either silently no-op or raise an opaque error
     deep in the SQL layer. Refusing here gives the LLM a clear message
-    pointing to the actual cause.
+    pointing to the actual cause. A ``filepath`` or ``attach`` column holds a
+    hash that points to the file, so a path or file name never matches it.
     """
     blob_types = ("blob", "longblob", "tinyblob", "mediumblob")
     bad: list[str] = []
@@ -2232,6 +2281,21 @@ def _validate_blob_restrictions(
                 "restrict on blob attributes server-side."
             ),
             blob_fields=bad,
+        )
+    files = [
+        field for field in restriction
+        if str(getattr(heading_attributes.get(field), "type", "") or "")
+        .lower().startswith(("filepath", "attach"))
+    ]
+    if files:
+        raise _InvalidQuery(
+            "file_restriction_refused",
+            (
+                f"fields {files!r} hold a hash that points to the file, so a path "
+                "or file name never matches. Restrict on another field, such as "
+                "the table's file name, or fetch the rows and compare the paths."
+            ),
+            file_fields=files,
         )
 
 
@@ -2724,17 +2788,18 @@ def _cmd_find_instance_merge(
             fetched_rows: list[dict] = []
             truncated = False
         else:
-            # Paginate from the master-key PROJECTION of the restricted
-            # part — projecting collapses duplicate part rows that share
-            # a master key, so an underfilled page can never hide
+            # Paginate from the DISTINCT master keys of the restricted
+            # part. ``proj`` would keep the part's own primary key and so
+            # its duplicates; ``dj.U(...) & part`` collapses part rows that
+            # share a master key, so an underfilled page can never hide
             # distinct master IDs that would have fit under ``--limit``.
             # (Paginating raw part rows would: 150 part rows for the
             # same merge_id followed by one row for a different
             # merge_id would fill the page with the first merge_id and
             # silently drop the second.)
-            distinct_master_keys_rel = restricted_part.proj(
-                *master_key_fields
-            )
+            import datajoint as dj  # ty: ignore[unresolved-import]
+
+            distinct_master_keys_rel = dj.U(*master_key_fields) & restricted_part
             fetched_master_keys = distinct_master_keys_rel.fetch(
                 *master_key_fields, as_dict=True, limit=args.limit + 1
             )
@@ -3160,14 +3225,18 @@ def _cmd_find_instance_grouped_count(
       group by (f1, f2) on the counted relation, count distinct
       ``FIELD`` per group.
     * By table: ``--group-by-table G --count-distinct FIELD`` →
-      ``G.aggr(C * G.proj(), count_distinct_FIELD="count(distinct FIELD)")``
+      ``dj.U(*G.primary_key).aggr(C * G.proj(), count_distinct_FIELD=...)``
       groups by G's primary key, counts distinct FIELD on C per group.
+      ``G.aggr`` would also match G's secondary fields against C, and MySQL
+      refuses it when G has only key fields. When G's primary key shares
+      nothing with C, as for the part of a merge table, the join uses the
+      secondary fields of G that are in C's primary key.
 
     ``count`` in the payload is the number of groups; rows are
     enumerated under ``groups``. ``count-distinct`` field must exist on
     the counted relation (``C``); group-by fields must exist on C; the
-    grouping table (when supplied) is resolved separately and only its
-    primary key participates.
+    grouping table (when supplied) is resolved separately. ``joined_on``
+    lists the fields that link the two tables.
     """
     timer.mark("resolve")
     base_or_rc = _handle_resolve(
@@ -3194,10 +3263,15 @@ def _cmd_find_instance_grouped_count(
         base_heading_attrs = dict(base_rel.heading.attributes)
         grouping_rel = None
         grouping_pk: tuple[str, ...] = ()
+        joined_on: list[str] = []
         if grouping is not None:
             grouping_callable = grouping.cls
             grouping_rel = grouping_callable()  # ty: ignore[call-non-callable]
             grouping_pk = tuple(grouping_rel.heading.primary_key)
+            joined_on = [f for f in grouping_pk if f in base_heading_names] or [
+                f for f in grouping_rel.heading.names
+                if f in base_rel.heading.primary_key
+            ]
     except Exception as exc:
         return _emit_db_error(
             args=args,
@@ -3231,7 +3305,7 @@ def _cmd_find_instance_grouped_count(
 
     # DataJoint accepts a join with nothing in common and returns every
     # combination, which would give each group the full total.
-    if grouping is not None and not set(grouping_pk) & set(base_heading_names):
+    if grouping is not None and not joined_on:
         return _emit_invalid_query(
             args=args,
             timer=timer,
@@ -3239,9 +3313,9 @@ def _cmd_find_instance_grouped_count(
             exc=_InvalidQuery(
                 "no_shared_attributes",
                 (
-                    f"--group-by-table {args.group_by_table!r} has no primary-key "
-                    f"field that {args.class_name!r} also has, so its rows can't "
-                    "group the counted ones."
+                    f"--group-by-table {args.group_by_table!r} and "
+                    f"{args.class_name!r} share no field that is in the primary "
+                    "key of either, so its rows can't group the counted ones."
                 ),
                 base_heading=list(base_heading_names),
                 grouping_primary_key=list(grouping_pk),
@@ -3290,8 +3364,8 @@ def _cmd_find_instance_grouped_count(
         if restriction:
             base_rel = base_rel & restriction
         if grouping_rel is not None:
-            joined = base_rel * grouping_rel.proj()
-            result = grouping_rel.aggr(joined, **{agg_name: agg_expr})
+            linking = [f for f in joined_on if f not in grouping_pk]
+            joined = base_rel * grouping_rel.proj(*linking)
             group_key_fields = grouping_pk
         else:
             # Explicit ``--group-by f1,f2`` form. ``dj.U(*fields)`` is a
@@ -3302,11 +3376,11 @@ def _cmd_find_instance_grouped_count(
             # set of fields"; using ``base_rel.proj(*group_fields)``
             # would not work because DataJoint's ``proj`` preserves the
             # original PK and the group key would still be the PK.
-            import datajoint as dj  # ty: ignore[unresolved-import]
-
-            universal = dj.U(*explicit_group_fields)
-            result = universal.aggr(base_rel, **{agg_name: agg_expr})
+            joined = base_rel
             group_key_fields = tuple(explicit_group_fields)
+        import datajoint as dj  # ty: ignore[unresolved-import]
+
+        result = dj.U(*group_key_fields).aggr(joined, **{agg_name: agg_expr})
 
         groups_data = result.fetch(
             *group_key_fields,
@@ -3351,6 +3425,7 @@ def _cmd_find_instance_grouped_count(
             else None
         ),
         "group_key_fields": list(group_key_fields),
+        "joined_on": joined_on,
         "count_distinct_field": args.count_distinct,
         "count_distinct_alias": agg_name,
         "restriction": restriction,

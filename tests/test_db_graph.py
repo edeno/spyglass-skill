@@ -1640,27 +1640,41 @@ def fixture_find_instance_fakes_safe_serialization_envelopes(
 
 def _setup_typed_sandbox(tmp: Path) -> None:
     """``Typed``: text columns that hold number-like values, and number columns."""
+    same_in_every_row = {
+        "big": 9007199254740993, "wide": 0.1, "amount": 1.125, "kind": "0",
+        "tags": "0", "note": "0", "uid": "0", "path": "hash", "movie": "hash",
+    }
     _setup_fakes_sandbox(
         tmp,
         module_name="typedlab",
         class_name="Typed",
         primary_key=("name",),
-        names=("name", "bad_channel", "n", "ratio", "is_on"),
+        names=("name", "bad_channel", "n", "ratio", "is_on", *same_in_every_row),
         attributes={
             "name": "varchar(80)",
             "bad_channel": "enum('True','False')",
             "n": "int unsigned",
             "ratio": "float",
             "is_on": "tinyint(1)",
+            "big": "bigint",
+            "wide": "double",
+            "amount": "decimal(8,3)",
+            "kind": "char(1)",
+            "tags": "set('0','1')",
+            "note": "text",
+            "uid": "uuid",
+            "path": "filepath@raw",
+            "movie": "attach",
         },
-        rows=[
+        rows=[{**row, **same_in_every_row} for row in [
             {"name": "0", "bad_channel": "False", "n": 7, "ratio": 0.5, "is_on": 1},
             {"name": "007", "bad_channel": "False", "n": 7, "ratio": 2.0, "is_on": 0},
             {"name": "1_2", "bad_channel": "True", "n": 12, "ratio": 1e5, "is_on": 0},
             {"name": "1e5", "bad_channel": "False", "n": 1, "ratio": 2.0, "is_on": 0},
             {"name": "nan", "bad_channel": "False", "n": 1, "ratio": 2.0, "is_on": 0},
-            {"name": "none", "bad_channel": "False", "n": 1, "ratio": 2.0, "is_on": 0},
-        ],
+            {"name": "none", "bad_channel": "False", "n": 1, "is_on": 0,
+             "ratio": 0.10000000149011612},
+        ]],
     )
 
 
@@ -1692,7 +1706,19 @@ def fixture_key_values_follow_the_column_type(args: argparse.Namespace) -> bool:
         ("--key", "name=nan", 1),
         ("--key", "n=7", 2),
         ("--key", "n=007", 2),
+        ("--key", "n= 7", 2),
+        ("--key", "n=-7", 0),
+        ("--key", "n=+7", 2),
+        ("--key", "big= 9007199254740993", 6),
         ("--key", "ratio=0.5", 1),
+        # A MySQL float keeps 24 bits, so 0.1 is stored as 0.10000000149...
+        ("--key", "ratio=0.1", 1),
+        ("--key-json", "ratio=0.1", 1),
+        ("--key", "wide=0.1", 6),
+        ("--key", "amount=1.125", 6),
+        ("--key", "kind=0", 6),
+        ("--key", "tags=0", 6),
+        ("--key", "note=0", 6),
         ("--key", "ratio=1e5", 1),
         ("--key", "is_on=true", 1),
         ("--key", "is_on=False", 5),
@@ -1705,6 +1731,18 @@ def fixture_key_values_follow_the_column_type(args: argparse.Namespace) -> bool:
         ("--key", "ratio=nan", "non_finite_restriction"),
         ("--key", "ratio=1e999", "non_finite_restriction"),
         ("--key-json", "name=0", "text_column_needs_text"),
+        ("--key-json", "kind=0", "text_column_needs_text"),
+        ("--key-json", "tags=0", "text_column_needs_text"),
+        ("--key-json", "note=0", "text_column_needs_text"),
+        ("--key-json", "uid=0", "text_column_needs_text"),
+        ("--key-json", 'name=["0", "007"]', "one_value_per_key"),
+        ("--key-json", "n=[1, 7]", "one_value_per_key"),
+        ("--key-json", 'n={"a": 1}', "one_value_per_key"),
+        ("--key", 'name=x" OR "1"="1', "double_quote_refused"),
+        ("--key", "path=/data/a.nwb", "file_restriction_refused"),
+        ("--key", "movie=a.mp4", "file_restriction_refused"),
+        ("--key", "amount=abc", "not_a_number"),
+        ("--key", "wide=abc", "not_a_number"),
         ("--key-json", "bad_channel=false", "text_column_needs_text"),
     ]
     with tempfile.TemporaryDirectory() as tmp_str:
@@ -1735,7 +1773,7 @@ def fixture_key_types_apply_in_every_mode(args: argparse.Namespace) -> bool:
     """Merge, set-op and grouped lookups convert ``--key`` values too."""
     cases = [
         (["--merge-master", "fakemerge:MasterMerge", "--part", "fakemerge:PartA",
-          "--key", "epoch=01"], 2),
+          "--key", "epoch_id=01"], 2),
         (["--class", "fakesetop:Left", "--intersect", "fakesetop:Right",
           "--key", "id=2"], 1),
         (["--class", "fakesetop:Left", "--join", "fakesetop:Right",
@@ -1748,6 +1786,14 @@ def fixture_key_types_apply_in_every_mode(args: argparse.Namespace) -> bool:
         _setup_setop_sandbox(tmp)
         _write_fake_merge_module(tmp)
         _write_fake_grouping_module(tmp)
+        module = tmp / "fakemerge.py"
+        module.write_text(
+            module.read_text()
+            .replace("'epoch': 'varchar(32)'", "'epoch_id': 'int'")
+            .replace("'epoch': '01'", "'epoch_id': 1")
+            .replace("'epoch': '02'", "'epoch_id': 2")
+            .replace("'epoch'", "'epoch_id'")
+        )
         for extra, want in cases:
             module = next(a for a in extra if ":" in a).split(":")[0]
             rc, out, _ = _run_db_graph(
@@ -1755,10 +1801,16 @@ def fixture_key_types_apply_in_every_mode(args: argparse.Namespace) -> bool:
                 python_env=args.python_env,
                 extra_env={"PYTHONPATH": str(tmp)},
             )
-            payload = _parse_json_or_fail(out, " ".join(extra))
-            got = None if payload is None else payload.get("count")
+            payload = _parse_json_or_fail(out, " ".join(extra)) or {}
+            got = payload.get("count")
             if (rc, got) != (0, want):
                 print(f"  [FAIL] {extra}: rc={rc} count={got}, expected {want}")
+                return False
+            echoed = payload["query"]["restriction"]
+            field, value = extra[extra.index("--key") + 1].split("=")
+            typed = value if field == "right_only" else int(value)
+            if echoed != {field: typed}:
+                print(f"  [FAIL] {extra}: restriction echoed as {echoed}")
                 return False
     print("  [ok] --key conversion covers merge, set-op and grouped lookups")
     return True
@@ -1773,6 +1825,7 @@ def fixture_merge_mode_refuses_flags_it_ignores(args: argparse.Namespace) -> boo
         ["--join", "X"],
         ["--group-by", "f", "--count-distinct", "g"],
         ["--group-by-table", "X", "--count-distinct", "g"],
+        ["--count-distinct", "g"],
     ):
         rc, out, err = _run_db_graph([*merge, *extra], python_env=args.python_env)
         if rc != 2 or "--merge-master" not in err or extra[0] not in err:
@@ -1805,6 +1858,73 @@ def fixture_group_by_table_needs_a_shared_field(args: argparse.Namespace) -> boo
         print(f"  [FAIL] rc={rc} error.kind={kind!r}: {out[:200]!r}")
         return False
     print("  [ok] --group-by-table refuses a table with no shared field")
+    return True
+
+
+_FAKE_LINKED_TABLES = '''
+from datajoint import Manual
+from fakes import FakeHeading, FakeRelation
+
+
+def table(name, primary_key, secondary, rows):
+    names = primary_key + secondary
+    heading = FakeHeading(
+        primary_key=primary_key, names=names,
+        attributes={f: "varchar(32)" for f in names},
+    )
+    rows = [dict(zip(names, row)) for row in rows]
+    return type(name, (Manual,), {
+        "__new__": lambda cls: FakeRelation(heading=heading, rows=rows),
+        "__module__": __name__,
+    })
+
+
+Interval = table("Interval", ("nwb", "interval"), ("note",), [
+    ("a", "1", "x"), ("a", "2", "x"), ("a", "3", "y"), ("b", "1", "x"), ("b", "2", "y"),
+])
+Raw = table("Raw", ("nwb",), ("interval",), [("a", "1"), ("b", "1")])
+MergePart = table("MergePart", ("merge_id",), ("nwb",), [("m1", "a"), ("m2", "b"), ("m3", "a")])
+Noted = table("Noted", ("other",), ("note",), [("o", "x")])
+'''
+
+
+def fixture_group_by_table_joins_on_the_right_fields(args: argparse.Namespace) -> bool:
+    """Groups are the grouping table's rows, each with all of its counted rows.
+
+    ``Raw`` also has ``interval`` as a secondary field, which must not limit
+    the count to that one interval. ``MergePart`` is linked to the counted
+    table only by a secondary field. ``Noted`` shares a field that is in
+    neither primary key, which DataJoint can't join on.
+    """
+    cases = [
+        ("Raw", {"a": 3, "b": 2}, ["nwb"]),
+        ("MergePart", {"m1": 3, "m2": 2, "m3": 3}, ["nwb"]),
+        ("Noted", "no_shared_attributes", None),
+    ]
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _setup_setop_sandbox(tmp)
+        (tmp / "fakelinked.py").write_text(_FAKE_LINKED_TABLES)
+        for grouping, want, want_joined_on in cases:
+            _, out, _ = _run_db_graph(
+                ["find-instance", "--import", "fakelinked",
+                 "--class", "fakelinked:Interval", "--count-distinct", "interval",
+                 "--group-by-table", f"fakelinked:{grouping}"],
+                python_env=args.python_env,
+                extra_env={"PYTHONPATH": str(tmp)},
+            )
+            payload = _parse_json_or_fail(out, grouping)
+            if payload is None:
+                return False
+            got = payload.get("error", {}).get("kind") or {
+                next(iter(g.values())): g["count_distinct_interval"]
+                for g in payload.get("groups", [])
+            }
+            joined_on = payload.get("query", {}).get("joined_on")
+            if (got, joined_on) != (want, want_joined_on):
+                print(f"  [FAIL] {grouping}: {got} on {joined_on}, expected {want}")
+                return False
+    print("  [ok] --group-by-table counts every row linked to each group")
     return True
 
 
@@ -3027,9 +3147,9 @@ def fixture_setop_with_grouping_refused(
 def _write_fake_setop_module(target: Path) -> None:
     """Write a synthetic Left/Right pair for set-op fixtures.
 
-    Both classes share ``id`` and ``label`` fields so intersect / except
-    / join are well-defined. Left has 3 rows; Right has 2 rows that
-    overlap with Left on (id, label) only for ``id=2``.
+    Both classes share ``id``, so intersect / except / join are
+    well-defined. Left has 3 rows; Right has 2 rows and overlaps with Left
+    only for ``id=2``.
     """
     (target / "fakesetop.py").write_text(
         "\n".join(
@@ -3068,16 +3188,15 @@ def _write_fake_setop_module(target: Path) -> None:
                 "class Right(Manual):",
                 "    _heading_obj = FakeHeading(",
                 "        primary_key=('id',),",
-                "        names=('id', 'label', 'right_only'),",
+                "        names=('id', 'right_only'),",
                 "        attributes={",
                 "            'id': 'int',",
-                "            'label': 'varchar(32)',",
                 "            'right_only': 'varchar(64)',",
                 "        },",
                 "    )",
                 "    _rows = [",
-                "        {'id': 2, 'label': 'b', 'right_only': 'r2'},",
-                "        {'id': 4, 'label': 'd', 'right_only': 'r4'},",
+                "        {'id': 2, 'right_only': 'r2'},",
+                "        {'id': 4, 'right_only': 'r4'},",
                 "    ]",
                 "",
                 "    def __new__(cls):",
@@ -6106,6 +6225,7 @@ FIXTURES = [
     fixture_key_types_apply_in_every_mode,
     fixture_merge_mode_refuses_flags_it_ignores,
     fixture_group_by_table_needs_a_shared_field,
+    fixture_group_by_table_joins_on_the_right_fields,
     fixture_truncated_results_report_the_full_count,
     fixture_find_instance_fakes_db_error_classification,
     fixture_merge_fakes_routes_part_only_field_to_part,
