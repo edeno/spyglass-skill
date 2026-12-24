@@ -14,8 +14,8 @@ The full workflow is in references/destructive_operations.md.
 
 Needs Python 3.9+ and DataJoint 0.14.x. ``checked_delete`` relies on two
 internals of ``datajoint/table.py``: the ``Deleting N rows from ...`` log
-message and the ``user_choice`` prompt. If the message changes, the counts
-don't match and nothing is deleted.
+message and the ``user_choice`` prompt. If either changes, it stops with an
+error and nothing is deleted.
 """
 
 from __future__ import annotations
@@ -28,9 +28,12 @@ from unittest import mock
 import datajoint as dj
 from datajoint.utils import get_master, user_choice
 
+# Others, such as transaction=False, would skip the comparison or the prompt.
+ALLOWED_OPTIONS = {"force_permission", "force_masters", "force_parts"}
+
 
 def preview_delete(target) -> dict[str, list[dict]]:
-    """Find the rows ``target.delete()`` would remove. Only reads.
+    """Find the rows that deleting ``target`` should remove. Only reads.
 
     Goes on through part tables to their masters, such as merge entries, and
     covers every schema this account can read, loaded or not.
@@ -47,8 +50,8 @@ def preview_delete(target) -> dict[str, list[dict]]:
         affected rows are left out.
     """
     conn = target.connection
-    for name in dj.list_schemas():  # include custom and colleagues' schemas
-        dj.Schema(name, create_schema=False, create_tables=False)
+    for name in dj.list_schemas(conn):  # include custom and colleagues' schemas
+        dj.Schema(name, connection=conn, create_schema=False, create_tables=False)
     conn.dependencies.load(force=True)
     found, todo = {}, [(target.full_table_name, target.fetch("KEY"))]
     master = get_master(target.full_table_name)
@@ -77,9 +80,13 @@ def preview_delete(target) -> dict[str, list[dict]]:
 def checked_delete(target, preview: dict[str, list[dict]], **options) -> None:
     """Run ``target.delete(**options)``, but undo it unless it matches the preview.
 
-    DataJoint's cascade can remove more or fewer rows than it should. The rows
-    removed from each table are compared with the preview before DataJoint asks
-    ``Commit deletes?``. Needs an interactive session for that prompt.
+    DataJoint's cascade can remove more or fewer rows than it should. Before it
+    asks ``Commit deletes?``, this checks that every previewed row is gone and
+    that each table lost as many rows as previewed. Needs an interactive session
+    for that prompt.
+
+    Returning means the rows were deleted; anything else raises. Rows that
+    someone else swaps while this runs can still go unnoticed.
 
     Parameters
     ----------
@@ -88,14 +95,30 @@ def checked_delete(target, preview: dict[str, list[dict]], **options) -> None:
     preview : dict[str, list[dict]]
         What ``preview_delete(target)`` returned and the user approved.
     **options
-        Passed to ``target.delete``, e.g. ``force_permission=True``.
+        Passed to ``target.delete``: ``force_permission``, ``force_masters`` or
+        ``force_parts``. Others are refused.
 
     Raises
     ------
+    ValueError
+        An option is not allowed. Nothing was deleted.
     RuntimeError
-        The rows changed since the preview, the target is empty, or the delete
-        would not match the preview. Nothing was deleted.
+        The message says which: nothing was deleted (the answer was no, a
+        transaction was open, or the rows don't match the preview), the delete
+        never asked, or it failed after the user answered yes, when the rows are
+        probably gone.
+
+    Errors from before the prompt's answer, such as ``PermissionError`` or
+    Ctrl-C, are passed on. Nothing was deleted then either.
     """
+    conn = target.connection
+    if refused := sorted(set(options) - ALLOWED_OPTIONS):
+        raise ValueError(f"Nothing was deleted. Options not allowed: {', '.join(refused)}")
+    if conn.in_transaction:  # the cleanup below would undo the caller's writes
+        raise RuntimeError(
+            "Nothing was deleted. This connection has an open transaction. Commit "
+            "or cancel it, then preview again."
+        )
 
     def as_sets(found):
         return {name: {tuple(k.values()) for k in keys} for name, keys in found.items()}
@@ -104,6 +127,7 @@ def checked_delete(target, preview: dict[str, list[dict]], **options) -> None:
         raise RuntimeError("Nothing was deleted. The rows changed since the preview.")
     expected = Counter({name: len(keys) for name, keys in preview.items()})
     removed, log = Counter(), logging.getLogger("datajoint")
+    answer = None
 
     class CountRows(logging.Handler):
         def emit(self, record):
@@ -113,14 +137,24 @@ def checked_delete(target, preview: dict[str, list[dict]], **options) -> None:
                 removed[m[2]] += int(m[1])
 
     def compare_then_ask(*args, **kwargs):
+        nonlocal answer
         wrong = [
             f"{name}: {removed[name]} rows, preview {expected[name]}"
             for name in expected | removed
             if removed[name] != expected[name]
         ]
+        if not wrong:  # equal counts can still be the wrong rows
+            wrong = [
+                f"{name}: {left} previewed rows not removed"
+                for name, keys in preview.items()
+                if (left := len(dj.FreeTable(conn, name) & keys))
+            ]
         if wrong:
             raise RuntimeError("Nothing was deleted. " + "; ".join(wrong))
-        return user_choice(*args, **kwargs)
+        answer = user_choice(*args, **kwargs)
+        if answer != "yes":  # raising also skips Spyglass's file cleanup
+            raise RuntimeError("Nothing was deleted. The answer was no.")
+        return answer
 
     counter, level = CountRows(), log.level
     log.addHandler(counter)
@@ -128,8 +162,20 @@ def checked_delete(target, preview: dict[str, list[dict]], **options) -> None:
     try:
         with mock.patch("datajoint.table.user_choice", compare_then_ask):
             target.delete(safemode=True, **options)
+        if answer is None:
+            raise RuntimeError(
+                "The delete never asked for confirmation, so nothing was compared. "
+                "The target may be empty. Check whether its rows are still there."
+            )
+    except BaseException as error:
+        if answer == "yes":
+            raise RuntimeError(
+                f"The delete failed after you answered yes ({error!r}). The rows are "
+                "probably gone, and the file cleanup may be unfinished. Check both."
+            ) from error
+        raise
     finally:  # also after Ctrl-C at the prompt
         log.removeHandler(counter)
         log.setLevel(level)
-        if target.connection.in_transaction:
-            target.connection.cancel_transaction()
+        if conn.in_transaction:
+            conn.cancel_transaction()

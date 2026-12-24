@@ -20,7 +20,7 @@ Follow [Required workflow](#required-workflow) for anything that removes rows or
 
 Inspect, show, confirm, act, verify, in that order. Show and act belong in different messages, so the user has time to read.
 
-**1. Inspect.** Nothing here writes. `preview_delete(target)` returns the rows `target.delete()` would remove, as `{table: keys}`. If the session runs on a machine without the skill, copy `scripts/safe_delete.py` there and append its folder instead; don't retype it.
+**1. Inspect.** Nothing here writes. `preview_delete(target)` returns the rows that deleting `target` should remove, as `{table: keys}`. A plain `.delete()` can take others, so delete only through `checked_delete`. If the session runs on a machine without the skill, copy `scripts/safe_delete.py` there and append its folder instead; don't retype it.
 
 ```python
 import sys
@@ -74,15 +74,13 @@ for store in ("raw", "analysis"):
 
 **3. Confirm.** Wait for a clear yes to that specific call ("yes, delete", "go ahead"). Silence, hedging, or a bare "ok" with no sign the user read the preview is not confirmation; ask again and name the call.
 
-**4. Act.** Run the delete through `checked_delete`, in the session that holds the approved `preview`. DataJoint's cascade can remove more or fewer rows than it should. This first checks that the approved rows are still the ones a delete would reach. After the cascade it compares the number removed from each table with the preview, and undoes everything if any differs. Only then does it ask `Commit deletes?`.
+**4. Act.** Run the delete through `checked_delete`, in the session that holds the approved `preview`. DataJoint's cascade can remove more or fewer rows than it should. This first checks that the approved rows are still the ones a delete would reach. After the cascade it checks that every previewed row is gone and that each table lost as many rows as previewed, and undoes everything if not. Only then does it ask `Commit deletes?`.
 
 ```python
 checked_delete(target, preview)
 ```
 
-It needs an interactive session; if yours isn't, give the user the code to run. Answering **"no" restores the rows, but the unused-file removal still runs**, so settle the file question before calling, not at the prompt. Files behind the restored rows are still referenced, so they stay; what goes is files that were already unused, possibly someone else's. If it stops with an error or Ctrl-C at the prompt, neither rows nor files are removed.
-
-If it stops with an error, nothing was deleted: see [If a checked delete stops](#if-a-checked-delete-stops).
+It needs an interactive session; if yours isn't, give the user the code to run. It returns only if the rows were deleted. Answering "no" raises `Nothing was deleted. The answer was no.`, and so does not run the unused-file removal; after "no" to a plain `.delete()`, that removal still runs. For any other error, see [If a checked delete stops](#if-a-checked-delete-stops).
 
 **5. Verify.**
 
@@ -95,9 +93,17 @@ print(len(Table() & neighbor_key))     # unchanged: something that should surviv
 
 ## If a checked delete stops
 
-Nothing was deleted. Don't switch to a plain `.delete()`, which would go through with the wrong rows:
+Two messages mean that rows may be gone. Look before doing anything else:
+
+- **`The delete failed after you answered yes`**: the rows were probably deleted and the file removal was cut short. Count the previewed rows, tell the user, and don't run it again blindly.
+- **`The delete never asked for confirmation`**: the target was empty, or its table has a `.delete()` of its own. Count the target's rows. For a merge entry without a source, see the end of [Merge tables reached more than once](#merge-tables-reached-more-than-once).
+
+After any other error, nothing was deleted. Don't switch to a plain `.delete()`, which would go through with the wrong rows:
 
 - **`The rows changed since the preview`**: someone added, removed or replaced rows. Preview again and show the new result.
+- **`This connection has an open transaction`**: usually a plain `.delete()` that was interrupted at its prompt. Run `dj.conn().cancel_transaction()`, which restores its rows, and preview again. If the user opened the transaction, ask first: cancelling loses their unsaved writes.
+- **`Options not allowed`**: only `force_permission`, `force_masters` and `force_parts` are passed on. `transaction=False`, which some DataJoint errors suggest, would delete with no comparison and no prompt.
+- **`previewed rows not removed`**: the counts match but the rows don't. Treat it like the next two.
 - **Fewer rows in a merge table** such as `decoding_output`, and in what depends on it: the delete reached that table more than once. See [Merge tables reached more than once](#merge-tables-reached-more-than-once).
 - **More rows in a custom table**: a DataJoint bug with renamed key fields, such as `-> Event.proj(other_event="event_id")`. Delete that table's previewed rows first, `CustomTable() & preview[CustomTable.full_table_name]`, as its own previewed and confirmed step.
 - **`Exceeded maximum number of delete attempts.`, `The target came up empty`, or more rows in the target itself**: the target is restricted by another table, by a field outside its primary key, or by `dj.Top`. Use `target = Table() & target.fetch("KEY")` and preview again.
