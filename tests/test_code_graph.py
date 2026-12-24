@@ -65,6 +65,17 @@ def _parse_json_or_fail(stdout: str, label: str) -> dict | None:
         return None
 
 
+def _payload_or_fail(
+    result: tuple[int, str, str], label: str, *, rc: int
+) -> dict | None:
+    """The parsed payload if the run exited with ``rc``, else a fail line and None."""
+    got, out, err = result
+    if got != rc:
+        print(f"  [FAIL] {label}: expected rc={rc}, got {got}; stderr: {err[:300]!r}")
+        return None
+    return _parse_json_or_fail(out, label)
+
+
 def fixture_path_finds_direct_fk_path(src_root: Path) -> bool:
     """`code_graph.py path --to A C` returns kind=path, hops=[A, B, C]."""
     with tempfile.TemporaryDirectory() as tmp_str:
@@ -93,10 +104,7 @@ def fixture_path_finds_direct_fk_path(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "path", "--to", "A", "C", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] exited {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path --to A C")
+        payload = _payload_or_fail((rc, out, err), "path --to A C", rc=0)
         if payload is None:
             return False
         if payload.get("schema_version") != 1:
@@ -157,10 +165,7 @@ def fixture_path_names_merge_master_hop(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "path", "--to", "Upstream", "Downstream", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] exited {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "merge-master path")
+        payload = _payload_or_fail((rc, out, err), "merge-master path", rc=0)
         if payload is None:
             return False
         if payload.get("kind") != "path":
@@ -208,7 +213,7 @@ def fixture_path_disambiguates_multi_file_class(src_root: Path) -> bool:
                     """
             ''',
         })
-        rc, out, _ = _run_code_graph(
+        rc, out, err = _run_code_graph(
             ["--src", str(tmp), "path", "--to", "Ambig", "Other", "--json"]
         )
         if rc != 3:
@@ -272,10 +277,7 @@ def fixture_path_walks_up_and_down(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "path", "--up", "Leaf", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] --up Leaf exit {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "ancestors")
+        payload = _payload_or_fail((rc, out, err), "ancestors", rc=0)
         if payload is None:
             return False
         if payload.get("kind") != "ancestors":
@@ -293,10 +295,7 @@ def fixture_path_walks_up_and_down(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "path", "--down", "Root", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] --down Root exit {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "descendants")
+        payload = _payload_or_fail((rc, out, err), "descendants", rc=0)
         if payload is None:
             return False
         if payload.get("kind") != "descendants":
@@ -339,10 +338,7 @@ def fixture_path_no_path_returns_kind_no_path(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "path", "--to", "Lonely", "Stranger", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] expected exit 0 for no-path, got {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "no_path")
+        payload = _payload_or_fail((rc, out, err), "no_path", rc=0)
         if payload is None:
             return False
         if payload.get("kind") != "no_path":
@@ -378,13 +374,10 @@ def fixture_path_not_found_returns_exit_4(src_root: Path) -> bool:
                     """
             ''',
         })
-        rc, out, _ = _run_code_graph(
+        rc, out, err = _run_code_graph(
             ["--src", str(tmp), "path", "--to", "Nonexistent", "Existing", "--json"]
         )
-        if rc != 4:
-            print(f"  [FAIL] expected exit 4 for not_found, got {rc}; stdout: {out[:200]!r}")
-            return False
-        payload = _parse_json_or_fail(out, "not_found")
+        payload = _payload_or_fail((rc, out, err), "not_found", rc=4)
         if payload is None:
             return False
         if payload.get("kind") != "not_found":
@@ -437,10 +430,7 @@ def fixture_path_accepts_dotted_qualname(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "path", "--to", "Outer.Inner", "Downstream", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] qualname input exit {rc}; stderr: {err!r}; stdout: {out[:200]!r}")
-            return False
-        payload = _parse_json_or_fail(out, "qualname-input path")
+        payload = _payload_or_fail((rc, out, err), "qualname-input path", rc=0)
         if payload is None:
             return False
         if payload.get("kind") != "path":
@@ -521,13 +511,10 @@ def fixture_dotted_qualname_respects_file_hint(src_root: Path) -> bool:
         })
 
         # Without --file: dotted Master.Inner resolves ambiguously (exit 3).
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--up", "Master.Inner", "--json",
         ])
-        if rc != 3:
-            print(f"  [FAIL] expected exit 3 without --file, got {rc}: {out[:300]!r}")
-            return False
-        payload = _parse_json_or_fail(out, "dotted ambiguous (no --file)")
+        payload = _payload_or_fail((rc, out, err), "dotted ambiguous (no --file)", rc=3)
         if payload is None or payload.get("kind") != "ambiguous":
             print(f"  [FAIL] expected kind=ambiguous: {payload!r}")
             return False
@@ -537,7 +524,7 @@ def fixture_dotted_qualname_respects_file_hint(src_root: Path) -> bool:
             return False
 
         # With --file pointing at v1: must resolve cleanly to the v1 record.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--up", "Master.Inner",
             "--file", "spyglass/fakepipe/v1/main.py", "--json",
         ])
@@ -560,7 +547,7 @@ def fixture_dotted_qualname_respects_file_hint(src_root: Path) -> bool:
             return False
 
         # Same case for `describe`: dotted + --file must pick v1.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "describe", "Master.Inner",
             "--file", "spyglass/fakepipe/v1/main.py", "--json",
         ])
@@ -576,7 +563,7 @@ def fixture_dotted_qualname_respects_file_hint(src_root: Path) -> bool:
             return False
 
         # And the --from-file variant of `path --to`: dotted source + hint.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--to", "Master.Inner", "Downstream",
             "--from-file", "spyglass/fakepipe/v1/main.py", "--json",
         ])
@@ -620,10 +607,7 @@ def fixture_describe_lists_body_level_methods(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "describe", "MyTable", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] exited {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "describe MyTable")
+        payload = _payload_or_fail((rc, out, err), "describe MyTable", rc=0)
         if payload is None:
             return False
         if payload.get("schema_version") != 1:
@@ -682,10 +666,7 @@ def fixture_describe_annotates_datajoint_bases(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "describe", "MyComputed", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] exited {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "describe MyComputed")
+        payload = _payload_or_fail((rc, out, err), "describe MyComputed", rc=0)
         if payload is None:
             return False
         # Look for dj.Computed in bases with annotation kind.
@@ -752,10 +733,7 @@ def fixture_describe_parses_pk_and_fk_renames(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "describe", "LFPBandSelection", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] exited {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "describe LFPBandSelection")
+        payload = _payload_or_fail((rc, out, err), "describe LFPBandSelection", rc=0)
         if payload is None:
             return False
         # Structured PK: filter_name varchar(80) + filter_sampling_rate int.
@@ -815,10 +793,7 @@ def fixture_describe_walks_transitive_sub_mixin(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "describe", "MyTable", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] exited {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "transitive walk")
+        payload = _payload_or_fail((rc, out, err), "transitive walk", rc=0)
         if payload is None:
             return False
         all_methods = {
@@ -881,10 +856,7 @@ def fixture_describe_alias_merge_resolves_inherited_methods(src_root: Path) -> b
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "describe", "FakeLFPOutput", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] exited {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "alias merge")
+        payload = _payload_or_fail((rc, out, err), "alias merge", rc=0)
         if payload is None:
             return False
         # The base name (as written in the source) is `_Merge`.
@@ -923,11 +895,8 @@ def fixture_describe_disambiguates_multi_file_class(src_root: Path) -> bool:
                     """
             ''',
         })
-        rc, out, _ = _run_code_graph(["--src", str(tmp), "describe", "Ambig", "--json"])
-        if rc != 3:
-            print(f"  [FAIL] expected exit 3, got {rc}; stdout: {out[:200]!r}")
-            return False
-        payload = _parse_json_or_fail(out, "describe ambiguous")
+        rc, out, err = _run_code_graph(["--src", str(tmp), "describe", "Ambig", "--json"])
+        payload = _payload_or_fail((rc, out, err), "describe ambiguous", rc=3)
         if payload is None:
             return False
         if payload.get("kind") != "ambiguous":
@@ -971,10 +940,7 @@ def fixture_findmethod_lists_mixin_owner_and_inherited(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "find-method", "fetch_nwb", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] exited {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "find-method fetch_nwb")
+        payload = _payload_or_fail((rc, out, err), "find-method fetch_nwb", rc=0)
         if payload is None:
             return False
         if payload.get("schema_version") != 1:
@@ -1055,10 +1021,7 @@ def fixture_findmethod_orders_multiple_owners(src_root: Path) -> bool:
         rc, out, err = _run_code_graph(
             ["--src", str(tmp), "find-method", "do_thing", "--json"]
         )
-        if rc != 0:
-            print(f"  [FAIL] exited {rc}; stderr: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "find-method multi-owner")
+        payload = _payload_or_fail((rc, out, err), "find-method multi-owner", rc=0)
         if payload is None:
             return False
         defined_at = payload.get("defined_at", [])
@@ -1106,13 +1069,10 @@ def fixture_findmethod_returns_exit_4_for_unknown(src_root: Path) -> bool:
                     """
             ''',
         })
-        rc, out, _ = _run_code_graph(
+        rc, out, err = _run_code_graph(
             ["--src", str(tmp), "find-method", "nonexistent_method", "--json"]
         )
-        if rc != 4:
-            print(f"  [FAIL] expected exit 4, got {rc}; stdout: {out[:200]!r}")
-            return False
-        payload = _parse_json_or_fail(out, "find-method not_found")
+        payload = _payload_or_fail((rc, out, err), "find-method not_found", rc=4)
         if payload is None:
             return False
         if payload.get("kind") != "not_found":
@@ -1157,7 +1117,7 @@ def fixture_path_walk_polarity_for_merge_masters(src_root: Path) -> bool:
     show as `Master`'s ancestor (containment-polarity inversion). A
     subsequent over-correction made `--up MergeMaster` return empty. A
     third over-correction (the bug this fixture pins) blocked the
-    part→master bridge in `walk_child_map` entirely, so ``--down LFPV1``
+    part→master bridge entirely, so ``--down LFPV1``
     never reached downstream consumers like ``RippleTimesV1`` —
     contradicting the documented "what breaks if I modify X?" semantic.
     """
@@ -1199,10 +1159,7 @@ def fixture_path_walk_polarity_for_merge_masters(src_root: Path) -> bool:
         rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--up", "Master", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --up Master rc={rc}: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path --up Master")
+        payload = _payload_or_fail((rc, out, err), "path --up Master", rc=0)
         if payload is None:
             return False
         ancestor_qualnames = {n["qualname"] for n in payload.get("nodes", [])}
@@ -1232,10 +1189,7 @@ def fixture_path_walk_polarity_for_merge_masters(src_root: Path) -> bool:
         rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--down", "Master.Upstream", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --down Master.Upstream rc={rc}: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path --down Master.Upstream")
+        payload = _payload_or_fail((rc, out, err), "path --down Master.Upstream", rc=0)
         if payload is None:
             return False
         descendant_qualnames = {n["qualname"] for n in payload.get("nodes", [])}
@@ -1268,7 +1222,7 @@ def fixture_path_down_part_does_not_fan_out_to_sibling_parts(src_root: Path) -> 
     Pre-fix repro on real Spyglass:
     ``code_graph.py path --down LFPV1`` reported ``LFPOutput.ImportedLFP``
     and ``LFPOutput.CommonLFP`` as descendants of ``LFPV1`` because
-    ``child_map[LFPOutput]`` included all parts indiscriminately. The fix
+    the walk included all parts indiscriminately. The fix
     threads a ``skip_parts`` flag through BFS so a master reached via the
     part-bridge doesn't fan out to its siblings.
     """
@@ -1326,10 +1280,9 @@ def fixture_path_down_part_does_not_fan_out_to_sibling_parts(src_root: Path) -> 
             "--src", str(tmp), "path", "--down", "SourceA",
             "--max-depth", "6", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --down SourceA rc={rc}: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path --down SourceA (sibling-part exclusion)")
+        payload = _payload_or_fail(
+            (rc, out, err), "path --down SourceA (sibling-part exclusion)", rc=0,
+        )
         if payload is None:
             return False
         descendants = {n["qualname"] for n in payload.get("nodes", [])}
@@ -1366,8 +1319,8 @@ def fixture_path_walk_picks_same_package_record_for_same_qualname(src_root: Path
 
     Pre-fix repro on real Spyglass:
     ``code_graph.py path --up LFPBandV1`` rendered ``LFPBandSelection``
-    as ``spyglass/common/common_ephys.py:614`` (the v0 record returned
-    first by ``by_qualname``) while showing the v1-only edge evidence
+    as ``spyglass/common/common_ephys.py:614`` (the v0 record) while showing the
+    v1-only edge evidence
     ``-> LFPOutput.proj(lfp_merge_id='merge_id')``. After the fix, the
     rendered file:line and the traversed edge come from the same v1
     record because BFS is record-keyed and FK target resolution
@@ -1377,7 +1330,7 @@ def fixture_path_walk_picks_same_package_record_for_same_qualname(src_root: Path
         tmp = _write_fakepipe(Path(tmp_str), {
             "utils/dj_mixin.py": "class SpyglassMixin: pass\n",
             # v0 SharedName lives in common/, sorts BEFORE v1 in many
-            # filesystem orderings — repros first-match-wins in by_qualname.
+            # filesystem orderings — repros first-match-wins.
             "common/legacy.py": '''
                 from spyglass.utils.dj_mixin import SpyglassMixin
                 class V0Upstream(SpyglassMixin):
@@ -1427,10 +1380,7 @@ def fixture_path_walk_picks_same_package_record_for_same_qualname(src_root: Path
             "--src", str(tmp), "path", "--up", "V1Downstream", "--max-depth", "4",
             "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --up V1Downstream rc={rc}: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path --up V1Downstream")
+        payload = _payload_or_fail((rc, out, err), "path --up V1Downstream", rc=0)
         if payload is None:
             return False
         nodes = payload.get("nodes", [])
@@ -1482,7 +1432,7 @@ def fixture_path_down_excludes_v0_consumers_through_master(src_root: Path) -> bo
     Pre-fix repro on real Spyglass:
     ``code_graph.py path --down LFPV1`` included v0 ``LFPBand`` (and
     v0 ``LFPBandSelection.LFPBandElectrode``) as descendants because
-    ``child_map["LFPBandSelection"]`` merged v0 and v1 children. After
+    the walk merged v0 and v1 children. After
     the fix, walking down from v1 ``LFPBandSelection`` only reaches
     consumers whose FK to ``LFPBandSelection`` resolves to v1 (not v0)
     via same-package preference.
@@ -1551,10 +1501,9 @@ def fixture_path_down_excludes_v0_consumers_through_master(src_root: Path) -> bo
             "--src", str(tmp), "path", "--down", "Source",
             "--max-depth", "6", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --down Source rc={rc}: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path --down Source (v0 leakage exclusion)")
+        payload = _payload_or_fail(
+            (rc, out, err), "path --down Source (v0 leakage exclusion)", rc=0,
+        )
         if payload is None:
             return False
         descendants = {n["qualname"] for n in payload.get("nodes", [])}
@@ -1629,10 +1578,7 @@ def fixture_path_to_still_bridges_master_part(src_root: Path) -> bool:
         rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--to", "Upstream", "Downstream", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --to rc={rc}: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path --to bridges master-part")
+        payload = _payload_or_fail((rc, out, err), "path --to bridges master-part", rc=0)
         if payload is None or payload.get("kind") == "no_path":
             print(f"  [FAIL] expected a path through master-part bridge: {payload!r}")
             return False
@@ -1660,7 +1606,7 @@ def fixture_path_down_cascades_through_merge_master_to_deep_consumer(src_root: P
     ``LFPV1 → LFPOutput.LFPV1 → LFPOutput → LFPBandSelection → LFPBandV1
     → RippleLFPSelection → RippleTimesV1``). The dead-end was at
     ``LFPOutput.LFPV1 → LFPOutput`` — the part→master containment
-    bridge wasn't in ``walk_child_map``.
+    bridge was missing.
 
     Synthetic mirror:
         Source → MergeMaster.SourcePart → MergeMaster
@@ -1723,10 +1669,7 @@ def fixture_path_down_cascades_through_merge_master_to_deep_consumer(src_root: P
             "--src", str(tmp), "path", "--down", "Source",
             "--max-depth", "8", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --down Source rc={rc}: {err!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path --down Source (deep cascade)")
+        payload = _payload_or_fail((rc, out, err), "path --down Source (deep cascade)", rc=0)
         if payload is None:
             return False
         descendants = {n["qualname"] for n in payload.get("nodes", [])}
@@ -1751,13 +1694,13 @@ def fixture_path_down_cascades_through_merge_master_to_deep_consumer(src_root: P
     return True
 
 
-def fixture_path_edge_meta_walks_all_records_for_qualname(src_root: Path) -> bool:
+def fixture_path_to_uses_the_record_that_has_the_edge(src_root: Path) -> bool:
     """Multi-version classes share a qualname (v0 and v1 ``LFPBandSelection``
     both have qualname == 'LFPBandSelection'). The FK-edge that BFS
     found may live on only ONE of those records — typically the v1
     version, which references a v1-only parent (e.g. ``LFPOutput``).
-    ``_edge_meta`` must walk all records with the matching qualname,
-    not just the first, or it falsely raises "graph/index desync."
+    The search must consider all records with the matching qualname,
+    not just the first.
 
     Pre-fix repro on real Spyglass:
     ``code_graph.py path --to LFPV1 RippleTimesV1`` raised RuntimeError
@@ -1819,14 +1762,11 @@ def fixture_path_edge_meta_walks_all_records_for_qualname(src_root: Path) -> boo
             "--to-file", "spyglass/fakepipe/v1/shared.py",
             "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] expected exit 0, got {rc}: stderr={err[:400]!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path with multi-record qualname")
+        payload = _payload_or_fail((rc, out, err), "path with multi-record qualname", rc=0)
         if payload is None or payload.get("kind") == "no_path":
             print(f"  [FAIL] expected real path, got: {payload!r}")
             return False
-    print("  [ok] _edge_meta: walks all records for a qualname (multi-version FK)")
+    print("  [ok] path --to finds an edge that only one version of a class has")
     return True
 
 
@@ -1989,10 +1929,7 @@ def fixture_path_to_endpoint_pinning_keeps_intermediates_in_v1(
             "--to-file", "spyglass/fakepipe/v1/sink.py",
             "--json",
         ])
-    if rc != 0:
-        print(f"  [FAIL] expected exit 0, got {rc}: stderr={err[:400]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "v0/v1 endpoint-pinning path")
+    payload = _payload_or_fail((rc, out, err), "v0/v1 endpoint-pinning path", rc=0)
     if payload is None:
         return False
     if payload.get("kind") != "path":
@@ -2147,13 +2084,12 @@ def fixture_path_to_warnings_are_path_local_not_search_global(
 def fixture_path_hop_citation_matches_record_that_owns_edge(src_root: Path) -> bool:
     """When v0 and v1 share a qualname, the rendered ``file:line`` for an
     intermediate hop must come from the record that ACTUALLY owns the
-    traversed FK edge, not from whichever record ``by_qualname`` returns
-    first.
+    traversed FK edge, not from whichever record comes first.
 
     Pre-fix repro on real Spyglass:
     ``code_graph.py path --to LFPV1 LFPBandV1`` rendered the
     ``LFPBandSelection`` hop with ``file: spyglass/common/common_ephys.py``
-    (the v0 record, returned first by ``by_qualname``) while the
+    (the v0 record) while the
     ``evidence`` string came from v1
     (``-> LFPOutput.proj(lfp_merge_id='merge_id')`` lives on
     ``spyglass/lfp/analysis/v1/lfp_band.py``). Citation and evidence
@@ -2172,7 +2108,7 @@ def fixture_path_hop_citation_matches_record_that_owns_edge(src_root: Path) -> b
                     """
             ''',
             # v0 SharedName: NO FK to Upstream. Lives in a file that
-            # sorts BEFORE v1 (so by_qualname's first-match would pick
+            # sorts BEFORE v1 (so taking the first match would pick
             # this one).
             "fakepipe/v0/shared.py": '''
                 from spyglass.utils.dj_mixin import SpyglassMixin
@@ -2207,10 +2143,7 @@ def fixture_path_hop_citation_matches_record_that_owns_edge(src_root: Path) -> b
             "--to-file", "spyglass/fakepipe/v1/downstream.py",
             "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] expected exit 0, got {rc}: stderr={err[:400]!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path with multi-record qualname citation")
+        payload = _payload_or_fail((rc, out, err), "path with multi-record qualname citation", rc=0)
         if payload is None:
             return False
         # Find the SharedName intermediate hop.
@@ -2259,14 +2192,11 @@ def fixture_describe_no_inherited_suppresses(src_root: Path) -> bool:
             ''',
         })
         # With --no-inherited.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "describe", "Suppressible",
             "--no-inherited", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] describe --no-inherited rc={rc}")
-            return False
-        payload = _parse_json_or_fail(out, "describe --no-inherited")
+        payload = _payload_or_fail((rc, out, err), "describe --no-inherited", rc=0)
         if payload is None:
             return False
         if payload.get("inherited_methods"):
@@ -2276,7 +2206,7 @@ def fixture_describe_no_inherited_suppresses(src_root: Path) -> bool:
             )
             return False
         # Without --no-inherited.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "describe", "Suppressible", "--json",
         ])
         payload = _parse_json_or_fail(out, "describe (default)")
@@ -2322,21 +2252,18 @@ def fixture_path_max_depth_limits_walk(src_root: Path) -> bool:
             ''',
             "utils/dj_mixin.py": "class SpyglassMixin: pass\n",
         })
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--to", "Top", "Bottom",
             "--max-depth", "1", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --max-depth 1 rc={rc}")
-            return False
-        payload = _parse_json_or_fail(out, "path --max-depth 1")
+        payload = _payload_or_fail((rc, out, err), "path --max-depth 1", rc=0)
         if payload is None:
             return False
         if payload.get("kind") != "no_path":
             print(f"  [FAIL] expected no_path at depth 1: {payload!r}")
             return False
         # Same chain at sufficient depth resolves.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--to", "Top", "Bottom",
             "--max-depth", "5", "--json",
         ])
@@ -2386,33 +2313,27 @@ def fixture_path_disambig_flags_resolve_ambiguous(src_root: Path) -> bool:
             "utils/dj_mixin.py": "class SpyglassMixin: pass\n",
         })
         # Without --from-file, exit 3 (ambiguous).
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--to", "Ambig", "DownV0", "--json",
         ])
         if rc != 3:
             print(f"  [FAIL] expected exit 3 without --from-file, got {rc}: {out[:200]!r}")
             return False
         # With --from-file, resolves and finds path.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--to", "Ambig", "DownV0",
             "--from-file", "spyglass/fakepipe/v0/main.py", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --from-file should resolve: rc={rc}, out={out[:200]!r}")
-            return False
-        payload = _parse_json_or_fail(out, "path --to with --from-file")
+        payload = _payload_or_fail((rc, out, err), "path --to with --from-file", rc=0)
         if payload is None or payload.get("kind") == "no_path":
             print(f"  [FAIL] expected real path: {payload!r}")
             return False
         # `describe --file` for the same shape.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "describe", "Ambig",
             "--file", "spyglass/fakepipe/v1/main.py", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] describe --file should resolve: rc={rc}")
-            return False
-        payload = _parse_json_or_fail(out, "describe --file")
+        payload = _payload_or_fail((rc, out, err), "describe --file", rc=0)
         if payload is None:
             return False
         chosen_file = (payload.get("class") or {}).get("file", "")
@@ -2420,7 +2341,7 @@ def fixture_path_disambig_flags_resolve_ambiguous(src_root: Path) -> bool:
             print(f"  [FAIL] --file should pick v1: {chosen_file!r}")
             return False
         # `--up Ambig --file PATH` for the directional walk.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--up", "Ambig",
             "--file", "spyglass/fakepipe/v0/main.py", "--json",
         ])
@@ -2463,7 +2384,7 @@ def fixture_describe_mixin_registry_path_miss_returns_unresolved(src_root: Path)
             import _index
             _index.scan.cache_clear()
             idx = _index.scan(tmp)
-            resolved = _index.resolve_base("SpyglassMixin", idx)
+            resolved = idx.resolve_base("SpyglassMixin")
             if resolved is not None:
                 print(
                     "  [FAIL] resolve_base should return None for registry-path "
@@ -2473,13 +2394,10 @@ def fixture_describe_mixin_registry_path_miss_returns_unresolved(src_root: Path)
         finally:
             _index.scan.cache_clear()
         # And describe demotes the base.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "describe", "UsesShadow", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] describe rc={rc}")
-            return False
-        payload = _parse_json_or_fail(out, "describe with shadow mixin")
+        payload = _payload_or_fail((rc, out, err), "describe with shadow mixin", rc=0)
         if payload is None:
             return False
         bases = payload.get("bases") or []
@@ -2626,7 +2544,7 @@ def fixture_payload_schema_stability(src_root: Path) -> bool:
         })
 
         def _check(cli_args: list[str], expected_kind: str, expect_node_kind: bool) -> bool:
-            rc, out, _err = _run_code_graph(["--src", str(tmp), *cli_args, "--json"])
+            rc, out, err = _run_code_graph(["--src", str(tmp), *cli_args, "--json"])
             payload = _parse_json_or_fail(out, f"{cli_args} schema")
             if payload is None:
                 print(f"  [FAIL] {cli_args}: no JSON; rc={rc}")
@@ -2697,7 +2615,7 @@ def fixture_payload_schema_stability(src_root: Path) -> bool:
         # X but the path payload only has Y, the agent's contract drift
         # silently. This catches the exact bug shape (info envelopes lying
         # about other payloads' shape, not just about info's own shape).
-        rc, out, _err = _run_code_graph(["--src", str(tmp), "info", "--json"])
+        rc, out, err = _run_code_graph(["--src", str(tmp), "info", "--json"])
         info_payload = _parse_json_or_fail(out, "info envelope cross-check")
         if info_payload is None:
             return False
@@ -2781,13 +2699,10 @@ def fixture_path_truncation_marker(src_root: Path) -> bool:
             ''',
         })
         # max-depth 1 from A: should reach B but not C/D → truncated.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--down", "A", "--max-depth", "1", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --down A --max-depth 1 rc={rc}")
-            return False
-        payload = _parse_json_or_fail(out, "shallow walk")
+        payload = _payload_or_fail((rc, out, err), "shallow walk", rc=0)
         if payload is None:
             return False
         if payload.get("truncated") is not True:
@@ -2797,7 +2712,7 @@ def fixture_path_truncation_marker(src_root: Path) -> bool:
             print(f"  [FAIL] expected truncated_at_depth=1: {payload!r}")
             return False
         # max-depth 5 from A: enough to reach D → not truncated.
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--down", "A", "--max-depth", "5", "--json",
         ])
         payload = _parse_json_or_fail(out, "deep walk")
@@ -2859,13 +2774,10 @@ def fixture_path_merge_master_hop_kind_is_specific(src_root: Path) -> bool:
             "utils/dj_merge_tables.py": "class Merge: pass\n_Merge = Merge\n",
             "utils/dj_mixin.py": "class SpyglassMixin: pass\n",
         })
-        rc, out, _err = _run_code_graph([
+        rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--to", "Upstream", "Downstream", "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] rc={rc}")
-            return False
-        payload = _parse_json_or_fail(out, "merge-part kind specificity")
+        payload = _payload_or_fail((rc, out, err), "merge-part kind specificity", rc=0)
         if payload is None:
             return False
         hops = payload.get("hops") or []
@@ -2923,10 +2835,7 @@ def fixture_real_spyglass_up_lfpbandv1_picks_v1_lfpbandselection(src_root: Path)
         "--src", str(src_root), "path", "--up", "LFPBandV1",
         "--max-depth", "2", "--json",
     ])
-    if rc != 0:
-        print(f"  [FAIL] --up LFPBandV1 rc={rc}: {err[:300]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "real --up LFPBandV1")
+    payload = _payload_or_fail((rc, out, err), "real --up LFPBandV1", rc=0)
     if payload is None:
         return False
     nodes = payload.get("nodes", [])
@@ -2961,10 +2870,7 @@ def fixture_real_spyglass_down_lfpv1_reaches_rippletimesv1(src_root: Path) -> bo
         "--src", str(src_root), "path", "--down", "LFPV1",
         "--max-depth", "10", "--json",
     ])
-    if rc != 0:
-        print(f"  [FAIL] --down LFPV1 rc={rc}: {err[:300]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "real --down LFPV1")
+    payload = _payload_or_fail((rc, out, err), "real --down LFPV1", rc=0)
     if payload is None:
         return False
     descendants = {n["qualname"] for n in payload.get("nodes", [])}
@@ -2996,10 +2902,7 @@ def fixture_real_spyglass_down_lfpv1_excludes_sibling_and_v0_leaks(src_root: Pat
         "--src", str(src_root), "path", "--down", "LFPV1",
         "--max-depth", "10", "--json",
     ])
-    if rc != 0:
-        print(f"  [FAIL] --down LFPV1 rc={rc}: {err[:300]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "real --down LFPV1 (leak exclusion)")
+    payload = _payload_or_fail((rc, out, err), "real --down LFPV1 (leak exclusion)", rc=0)
     if payload is None:
         return False
     nodes_by_qn = {n["qualname"]: n for n in payload.get("nodes", [])}
@@ -3052,10 +2955,9 @@ def fixture_real_spyglass_position_chains_reach_linearized(src_root: Path) -> bo
             "--src", str(src_root), "path", "--to", upstream, "LinearizedPositionV1",
             "--json",
         ])
-        if rc != 0:
-            print(f"  [FAIL] --to {upstream} LinearizedPositionV1 rc={rc}: {err[:300]!r}")
-            return False
-        payload = _parse_json_or_fail(out, f"real --to {upstream} LinearizedPositionV1")
+        payload = _payload_or_fail(
+            (rc, out, err), f"real --to {upstream} LinearizedPositionV1", rc=0,
+        )
         if payload is None:
             return False
         if payload.get("kind") == "no_path":
@@ -3339,7 +3241,7 @@ def fixture_path_ignores_placeholder_class(src_root: Path) -> bool:
             return False
         if not _check_equal("--down DataFile", "Result" in down, True):
             return False
-        rc, out, _ = _run_code_graph(
+        rc, out, err = _run_code_graph(
             ["--src", str(tmp), "path", "--to", "DataFile", "Result", "--json"]
         )
         payload = _parse_json_or_fail(out, "--to DataFile Result")
@@ -3515,7 +3417,7 @@ def fixture_path_keeps_class_with_computed_definition(src_root: Path) -> bool:
                     """
             ''',
         })
-        rc, out, _ = _run_code_graph(
+        rc, out, err = _run_code_graph(
             ["--src", str(tmp), "path", "--up", "Result", "--json"]
         )
         payload = _parse_json_or_fail(out, "--up Result")
@@ -3798,68 +3700,7 @@ def fixture_scripts_postpone_annotations(src_root: Path) -> bool:
     return True
 
 
-FIXTURES = [
-    fixture_import_alias_keeps_its_module,
-    fixture_local_class_replaces_import_alias,
-    fixture_path_keeps_class_with_computed_definition,
-    fixture_alias_with_part_is_a_part_edge,
-    fixture_path_keeps_placeholder_when_it_is_all_there_is,
-    fixture_path_ignores_placeholder_class,
-    fixture_path_follows_import_alias,
-    fixture_real_spyglass_placeholder_and_alias_targets,
-    fixture_path_walk_text_keeps_versions_apart,
-    fixture_path_walk_text_reports_truncation,
-    fixture_path_walk_summary,
-    fixture_path_to_marks_key_hops_and_shortest,
-    fixture_cli_src_accepted_in_both_positions,
-    fixture_cli_help_lists_exit_codes,
-    fixture_scripts_postpone_annotations,
-    fixture_index_child_inherits_only_parent_primary_key,
-    fixture_index_fields_for_nested_parts,
-    fixture_index_parent_resolves_in_child_version,
-    fixture_real_spyglass_field_sets,
-    fixture_path_finds_direct_fk_path,
-    fixture_path_names_merge_master_hop,
-    fixture_path_disambiguates_multi_file_class,
-    fixture_path_walks_up_and_down,
-    fixture_path_walk_polarity_for_merge_masters,
-    fixture_path_down_cascades_through_merge_master_to_deep_consumer,
-    fixture_path_down_part_does_not_fan_out_to_sibling_parts,
-    fixture_path_walk_picks_same_package_record_for_same_qualname,
-    fixture_path_down_excludes_v0_consumers_through_master,
-    fixture_path_to_still_bridges_master_part,
-    fixture_path_edge_meta_walks_all_records_for_qualname,
-    fixture_describe_parts_anchor_to_master_record_for_same_qualname,
-    fixture_path_to_endpoint_pinning_keeps_intermediates_in_v1,
-    fixture_path_to_warnings_are_path_local_not_search_global,
-    fixture_path_hop_citation_matches_record_that_owns_edge,
-    fixture_path_no_path_returns_kind_no_path,
-    fixture_path_not_found_returns_exit_4,
-    fixture_path_accepts_dotted_qualname,
-    fixture_dotted_qualname_respects_file_hint,
-    fixture_path_max_depth_limits_walk,
-    fixture_path_disambig_flags_resolve_ambiguous,
-    fixture_path_merge_master_hop_kind_is_specific,
-    fixture_payload_schema_stability,
-    fixture_path_truncation_marker,
-    fixture_describe_lists_body_level_methods,
-    fixture_describe_annotates_datajoint_bases,
-    fixture_describe_parses_pk_and_fk_renames,
-    fixture_describe_walks_transitive_sub_mixin,
-    fixture_describe_alias_merge_resolves_inherited_methods,
-    fixture_describe_disambiguates_multi_file_class,
-    fixture_describe_no_inherited_suppresses,
-    fixture_describe_mixin_registry_path_miss_returns_unresolved,
-    fixture_findmethod_lists_mixin_owner_and_inherited,
-    fixture_findmethod_orders_multiple_owners,
-    fixture_findmethod_returns_exit_4_for_unknown,
-    fixture_parse_definition_handles_edge_cases,
-    # Real-Spyglass smoke (gated; auto-skip when --spyglass-src isn't real).
-    fixture_real_spyglass_up_lfpbandv1_picks_v1_lfpbandselection,
-    fixture_real_spyglass_down_lfpv1_reaches_rippletimesv1,
-    fixture_real_spyglass_down_lfpv1_excludes_sibling_and_v0_leaks,
-    fixture_real_spyglass_position_chains_reach_linearized,
-]
+FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
 def main() -> int:

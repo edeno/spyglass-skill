@@ -46,12 +46,11 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, get_args
 
 FKEdgeKind = Literal["fk", "proj", "nested_part", "merge_part"]
 TableTier = Literal["Manual", "Lookup", "Computed", "Imported", "Part"]
 AmbiguityReason = Literal["ambiguous", "version_mismatch"]
-SchemaStatus = Literal["ok", "unknown", "ambiguous", "version_mismatch", "placeholder"]
 
 _VERSION_FROM_PATH_RE = re.compile(r"/v(\d+)/")
 
@@ -156,8 +155,8 @@ MIXIN_ALIASES: MappingProxyType[str, str] = MappingProxyType({
     # Direct callers of `MIXIN_ALIASES.get`: this module's
     # `resolve_base`, plus `_classify_base`, `_ownership_kind`, and
     # `_findmethod_payload` in `code_graph.py`. The merge-base
-    # detection site (`_finalize_fk_kinds` here, `_edge_meta` /
-    # `_master_part_kind` in code_graph.py) consults `MERGE_BASE_NAMES`
+    # detection sites (`_finalize_fk_kinds` here, `_is_merge_master`
+    # in code_graph.py) consult `MERGE_BASE_NAMES`
     # above directly — renaming an alias requires editing both this
     # dict AND the frozenset.
     "_Merge": "Merge",
@@ -172,22 +171,13 @@ assert all(v in MIXIN_REGISTRY for v in MIXIN_ALIASES.values()), (
     f"registry has {sorted(MIXIN_REGISTRY)}"
 )
 
-DATAJOINT_BASES = frozenset(
-    {
-        # Annotated, not walked. describe.py prints "see datajoint API
-        # reference" rather than enumerating these classes' methods.
-        "dj.Manual", "dj.Lookup", "dj.Computed", "dj.Imported", "dj.Part",
-        "Manual", "Lookup", "Computed", "Imported", "Part",
-    }
-)
-
 _TIER_FROM_BASE: dict[str, TableTier] = {
-    "dj.Manual": "Manual", "Manual": "Manual",
-    "dj.Lookup": "Lookup", "Lookup": "Lookup",
-    "dj.Computed": "Computed", "Computed": "Computed",
-    "dj.Imported": "Imported", "Imported": "Imported",
-    "dj.Part": "Part", "Part": "Part",
+    prefix + tier: tier for tier in get_args(TableTier) for prefix in ("dj.", "")
 }
+
+# Annotated, not walked. describe.py prints "see datajoint API reference"
+# rather than enumerating these classes' methods.
+DATAJOINT_BASES = frozenset(_TIER_FROM_BASE)
 
 
 @dataclass(frozen=True)
@@ -274,9 +264,7 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
     """Frozen, tuple-backed index returned by ``scan()``.
 
     Wraps ``{class_name: tuple[ClassRecord, ...]}`` with first-class
-    helpers (`by_qualname`, `parent_map`, `child_map`,
-    `reverse_methods`, `resolve_base`) so consumers don't reach for
-    free functions in this module. Implements ``Mapping`` so existing
+    helpers (`reverse_methods`, `resolve_base`). Implements ``Mapping`` so existing
     callers using ``idx.get(name)``, ``idx.items()``, ``idx.values()``,
     ``name in idx`` continue to work.
 
@@ -295,25 +283,34 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
     def __len__(self) -> int:
         return len(self._by_name)
 
-    def by_qualname(self, qualname: str) -> ClassRecord | None:
-        """Look up the unique ClassRecord by qualname, or None."""
-        short = qualname.rsplit(".", 1)[-1]
-        for rec in self._by_name.get(short, ()):
-            if rec.qualname == qualname:
-                return rec
-        return None
-
-    def child_map(self) -> dict[str, list[str]]:
-        return _child_map(self)
-
-    def parent_map(self) -> dict[str, list[str]]:
-        return _parent_map(self)
-
     def reverse_methods(self) -> dict[str, list[ClassRecord]]:
-        return _reverse_method_index(self)
+        """``{method_name: [classes that define it at body level]}``.
+
+        Owners are sorted by ``(file, line)``.
+        """
+        out: dict[str, list[ClassRecord]] = {}
+        for records in self.values():
+            for rec in records:
+                for method in rec.methods:
+                    out.setdefault(method.name, []).append(rec)
+        for owners in out.values():
+            owners.sort(key=lambda r: (r.file, r.line))
+        return out
 
     def resolve_base(self, name: str) -> ClassRecord | None:
-        return _resolve_base(name, self)
+        """Resolve a base-class name to its ClassRecord, when possible.
+
+        An alias (``_Merge``) stands for its canonical name. For a registered
+        mixin only the registry path counts: None if no record is there, rather
+        than a same-named class elsewhere. Any other name resolves when exactly
+        one class has it.
+        """
+        canonical = MIXIN_ALIASES.get(name, name)
+        records = self.get(canonical, ())
+        path = MIXIN_REGISTRY.get(canonical)
+        if path is not None:
+            return next((r for r in records if r.file == path), None)
+        return records[0] if len(records) == 1 else None
 
     # ---------- Schema resolution (validator-facing) ----------------
 
@@ -955,11 +952,7 @@ def scan(src_root: Path) -> ClassIndex:
     paths (``Path("/x")`` vs ``Path("/x/")``) hit the same cache entry.
 
     The returned ``ClassIndex`` is frozen and tuple-backed — consumers
-    cannot mutate the cached value. Use the index's methods
-    (`parent_map`, `child_map`, `reverse_methods`, `resolve_base`,
-    `by_qualname`) rather than reaching for module-level free
-    functions; the free functions are kept as thin shims for backward
-    compatibility.
+    cannot mutate the cached value.
     """
     src_root = src_root.resolve()
     pkg = src_root / "spyglass"
@@ -1098,133 +1091,6 @@ def _finalize_fk_kinds(
                     new_edges.append(edge)
             # Replace the immutable record with the kind-promoted edges.
             records[i] = replace(rec, fk_edges=tuple(new_edges))
-
-
-# ---------------------------------------------------------------------------
-# Index queries — implemented as private functions so ClassIndex can call
-# them, then re-exported as module-level shims for backward compatibility.
-# ---------------------------------------------------------------------------
-
-
-def _child_map(
-    index: Mapping[str, tuple[ClassRecord, ...]],
-) -> dict[str, list[str]]:
-    out: dict[str, list[str]] = {}
-    for records in index.values():
-        for rec in records:
-            for edge in rec.fk_edges:
-                out.setdefault(edge.qualname_target, []).append(rec.qualname)
-    return out
-
-
-def _parent_map(
-    index: Mapping[str, tuple[ClassRecord, ...]],
-) -> dict[str, list[str]]:
-    out: dict[str, list[str]] = {}
-    for records in index.values():
-        for rec in records:
-            out.setdefault(rec.qualname, [])
-            for edge in rec.fk_edges:
-                out[rec.qualname].append(edge.qualname_target)
-    return out
-
-
-def _reverse_method_index(
-    index: Mapping[str, tuple[ClassRecord, ...]],
-) -> dict[str, list[ClassRecord]]:
-    out: dict[str, list[ClassRecord]] = {}
-    for records in index.values():
-        for rec in records:
-            for method in rec.methods:
-                out.setdefault(method.name, []).append(rec)
-    for method_name, owners in out.items():
-        out[method_name] = sorted(owners, key=lambda r: (r.file, r.line))
-    return out
-
-
-def _resolve_base(
-    name: str,
-    index: Mapping[str, tuple[ClassRecord, ...]],
-    mixin_registry: MappingProxyType[str, str] = MIXIN_REGISTRY,
-    mixin_aliases: MappingProxyType[str, str] = MIXIN_ALIASES,
-) -> ClassRecord | None:
-    canonical = mixin_aliases.get(name, name)
-    if canonical in mixin_registry:
-        target_path = mixin_registry[canonical]
-        for rec in index.get(canonical, ()):
-            if rec.file == target_path:
-                return rec
-        return None  # Registry path missed — caller annotates rather than guesses.
-    records = index.get(canonical, ())
-    if len(records) == 1:
-        return records[0]
-    return None
-
-
-# Backward-compat shims (callers still use these as `_index.parent_map(idx)`
-# etc; new code should prefer `idx.parent_map()` / `idx.resolve_base(...)`).
-def child_map(index):
-    """Inverse of the parent map: parent qualname → list of child qualnames.
-
-    Keys are ``edge.qualname_target`` (consistent qualname space) — for plain
-    ``-> Foo`` references where Foo is a top-level class, qualname_target ==
-    parent == "Foo"; for ``-> master`` resolved edges, qualname_target is
-    the master's qualname; for ``-> Foo.Bar`` part references,
-    qualname_target is ``"Foo.Bar"``. Used by ``code_graph.py path --down``.
-    Multi-file parent names map to multiple child entries; consumers should
-    disambiguate before calling.
-
-    Prefer ``ClassIndex.child_map()`` in new code.
-    """
-    return _child_map(index)
-
-
-def parent_map(index):
-    """Forward map: child qualname → list of parent qualnames.
-
-    Used by ``code_graph.py path --to`` (BFS from TO walking parents) and
-    ``--up`` (collect all ancestors). Symmetric with ``child_map``.
-
-    Prefer ``ClassIndex.parent_map()`` in new code.
-    """
-    return _parent_map(index)
-
-
-def reverse_method_index(index):
-    """Build ``{method_name: [classes that define it at body level]}``.
-
-    Used by ``code_graph.py find-method``. Owners sorted by ``(file,
-    line)`` for cross-platform determinism. Prefer
-    ``ClassIndex.reverse_methods()`` in new code.
-    """
-    return _reverse_method_index(index)
-
-
-def resolve_base(
-    name: str,
-    index,
-    mixin_registry: MappingProxyType[str, str] = MIXIN_REGISTRY,
-    mixin_aliases: MappingProxyType[str, str] = MIXIN_ALIASES,
-) -> ClassRecord | None:
-    """Resolve a base-class name to its ClassRecord, when possible.
-
-    Used by ``code_graph.py describe`` to walk inheritance through
-    ``SpyglassMixin`` / ``Merge``. Resolution order:
-
-    1. If ``name`` is a known alias (e.g. ``_Merge`` → ``Merge``), look
-       up the canonical name in the registry.
-    2. If the (resolved) name is in ``mixin_registry``, the registry path
-       is authoritative — if no record matches the registered path,
-       return None rather than silently picking a same-named class
-       elsewhere.
-    3. For names not in the registry, return the unique top-level record
-       if there's exactly one match. Otherwise return None and let the
-       caller annotate or warn.
-
-    Prefer ``ClassIndex.resolve_base(name)`` in new code; the registries
-    are consulted via the module-level constants either way.
-    """
-    return _resolve_base(name, index, mixin_registry, mixin_aliases)
 
 
 def _smoke() -> int:

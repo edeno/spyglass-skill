@@ -110,6 +110,8 @@ import difflib
 import json
 import sys
 from collections import deque
+from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 
 # Co-located helper module; same directory as this script.
@@ -494,102 +496,13 @@ def _resolve_class(
 # ---------------------------------------------------------------------------
 
 
-def _path_graph(idx: _index.ClassIndex) -> dict[str, list[str]]:
-    """Return ``bfs_parent_map`` for ``path --to`` BFS-from-dst.
-
-    Master-part containment is structural, not FK — DataJoint links
-    them by sharing primary keys. For BFS-from-dst, master-part edges
-    are BIDIRECTIONAL: BFS from a downstream class upward toward an
-    upstream merge-master must transit master-part containment from
-    either direction (a part is a parent of its master via the part's
-    ``-> master`` FK; a master is a parent of its part via this added
-    reverse hop). Without the reverse, chains dead-end at masters,
-    which have no FKs of their own.
-
-    ``--up`` and ``--down`` walks use the record-aware traversal
-    helpers (``_record_ancestors`` / ``_record_descendants``) instead
-    of qualname-keyed maps — those handle v0/v1 disambiguation and
-    sibling-part fan-out correctly.
-    """
-    parent_map = _index.parent_map(idx)
-    # Add master → parts so BFS-from-dst can transit master-part
-    # containment downward when needed. Apply to ALL nested parts
-    # (merge masters AND non-merge containers like
-    # UnitWaveformFeaturesGroup).
-    for records in idx.values():
-        for rec in records:
-            master = rec.master
-            if master is None:
-                continue
-            existing = parent_map.setdefault(master, [])
-            if rec.qualname not in existing:
-                existing.append(rec.qualname)
-    # De-dup while preserving insertion order (dict preserves it since 3.7).
-    for k, v in parent_map.items():
-        parent_map[k] = list(dict.fromkeys(v))
-    return parent_map
-
-
 # ---------------------------------------------------------------------------
-# BFS path-finding
-# ---------------------------------------------------------------------------
-
-
-def _bfs_to(
-    parent_map: dict[str, list[str]],
-    src_qualname: str,
-    dst_qualname: str,
-    max_depth: int,
-) -> tuple[list[str] | None, bool]:
-    """BFS from ``dst`` walking parents until ``src`` is hit.
-
-    Returns ``(path, truncated)``: ``path`` is ``[src, ..., dst]`` if
-    found within ``max_depth``, else None. ``truncated`` is True when
-    the BFS hit ``max_depth`` with unexplored nodes — i.e. a longer
-    path may exist; rerun with a larger ``--max-depth`` to find it.
-    Algorithm: BFS from TO walking parent edges, then reverse for
-    printing.
-    """
-    if src_qualname == dst_qualname:
-        return [src_qualname], False
-    queue: deque[tuple[str, list[str]]] = deque([(dst_qualname, [dst_qualname])])
-    visited: set[str] = {dst_qualname}
-    truncated = False
-    while queue:
-        cls, path = queue.popleft()
-        if len(path) > max_depth + 1:
-            # If this node has any unvisited parent, we could've
-            # reached deeper — flag truncation honestly.
-            if not truncated and any(
-                p not in visited for p in parent_map.get(cls, [])
-            ):
-                truncated = True
-            continue
-        for parent in parent_map.get(cls, []):
-            if parent == src_qualname:
-                return list(reversed(path + [parent])), truncated
-            if parent in visited:
-                continue
-            visited.add(parent)
-            queue.append((parent, path + [parent]))
-    return None, truncated
-
-
-# ---------------------------------------------------------------------------
-# Record-aware traversal helpers (for --up / --down walks).
+# Record-aware traversal helpers.
 #
-# The qualname-keyed `_path_graph` was sufficient for `path --to` (where
-# `_edge_meta` resolves the right record per hop), but mixed v0/v1 records
-# in `--up`/`--down` walks: BFS visited a qualname once and walked the
-# union of all same-qualname records' edges. That produced (a) wrong
-# file:line for parent nodes in `--up` (first-record-wins rendering),
-# (b) v0 child leakage in `--down` (e.g. `--down LFPV1` reaching v0
-# `LFPBand`), and (c) sibling-part fan-out (e.g. `LFPV1 --down` cascading
-# through `LFPOutput` to `LFPOutput.ImportedLFP`/`CommonLFP`).
-#
-# The fix: keep a record-keyed BFS for walks. FK target resolution uses
-# same-package preference (longest shared file-path prefix), matching
-# DataJoint's runtime import-namespace semantics. The part→master bridge
+# Walks visit records, not qualnames: v0 and v1 classes can share a qualname,
+# and merging them would mix their edges and cite the wrong file. FK target
+# resolution uses same-package preference (longest shared file-path prefix),
+# matching # DataJoint's runtime import-namespace semantics. The part→master bridge
 # in `--down` carries a `skip_parts` flag so masters reached via the
 # bridge don't fan out to siblings.
 # ---------------------------------------------------------------------------
@@ -754,8 +667,7 @@ def _resolve_consumers(
     A record's FK qualname-targets ``target_rec.qualname`` AND, when
     that qualname has multiple records, same-package preference picks
     ``target_rec`` (not a same-named sibling). Filters out the v0/v1
-    leakage where ``child_map[qualname]`` would naively merge both
-    versions' consumers.
+    leakage that merging both versions' consumers would cause.
     """
     consumers_index, _ = _derived_indices(idx)
     out: list[tuple[_index.ClassRecord, _index.FKEdge]] = []
@@ -772,8 +684,10 @@ def _record_ancestors(
     idx: _index.ClassIndex,
     rec: _index.ClassRecord,
     log: _HeuristicLog | None = None,
-) -> list[tuple[_index.ClassRecord, str, str]]:
-    """Yield ``(parent_rec, kind, evidence)`` neighbors for ``--up``.
+) -> list[tuple[_index.ClassRecord, str, _index.FKEdge | None]]:
+    """Yield ``(parent_rec, kind, edge)`` neighbors for ``--up``.
+
+    ``edge`` is None for a part, which is containment and not a foreign key.
 
     Two sources of ancestor edges:
 
@@ -784,18 +698,18 @@ def _record_ancestors(
        ``--up Master`` reaches the upstream pipelines feeding into a
        merge master through its parts.
     """
-    out: list[tuple[_index.ClassRecord, str, str]] = []
+    out: list[tuple[_index.ClassRecord, str, _index.FKEdge | None]] = []
     for edge in rec.fk_edges:
         parent_rec = _resolve_target_record(
             idx, edge.qualname_target, anchor_rec=rec, log=log, edge=edge,
         )
         if parent_rec is not None:
-            out.append((parent_rec, edge.kind, edge.evidence))
+            out.append((parent_rec, edge.kind, edge))
     parts = _parts_of_master(idx, rec, log=log)
     if parts:
         kind = "merge_part" if _is_merge_master(rec) else "nested_part"
         for part_rec in parts:
-            out.append((part_rec, kind, ""))
+            out.append((part_rec, kind, None))
     return out
 
 
@@ -903,7 +817,8 @@ def _bfs_walk_records(
             continue
         if is_ancestors:
             neighbors = [
-                (n, k, e, False) for n, k, e in _record_ancestors(idx, rec, log=log)
+                (n, k, e.evidence if e else "", False)
+                for n, k, e in _record_ancestors(idx, rec, log=log)
             ]
         else:
             neighbors = _record_descendants(idx, rec, skip_parts=skip_parts, log=log)
@@ -932,24 +847,23 @@ def _record_path_to(
     max_depth: int,
     log: _HeuristicLog | None = None,
 ) -> tuple[
-    list[tuple[_index.ClassRecord, str, str]] | None,
+    list[tuple[_index.ClassRecord, str, _index.FKEdge | None]] | None,
     bool,
 ]:
     """Record-keyed BFS for ``--to``. Returns ``(hops, truncated)``.
 
     Walks upstream from ``dst_rec`` via :func:`_record_ancestors` until
     ``src_rec`` is reached, then reconstructs the forward (src → dst)
-    path as a list of ``(record, kind, evidence)`` hops where the first
-    entry is ``(src_rec, "fk", <class-decl line>)`` and each subsequent
+    path as a list of ``(record, kind, edge)`` hops where the first
+    entry is ``(src_rec, "fk", None)`` and each subsequent
     entry's ``record`` is the destination of the hop (the class whose
     FK declaration carries the edge to the previous hop's record).
 
     Visited set keys on ``ClassRecord`` itself (frozen, hashable), NOT
     on qualname — so v0 and v1 classes that share a qualname (e.g.
-    both ``LFPBandSelection``) are distinct nodes in the BFS. This is
-    the difference from the qualname-based ``_bfs_to`` /
-    ``_edge_meta`` path: same-qualname collisions across packages
-    can't bleed into the rendered hop sequence here, because every
+    both ``LFPBandSelection``) are distinct nodes in the BFS.
+    Same-qualname collisions across packages
+    can't bleed into the rendered hop sequence, because every
     visited node is the actual record from ``--from-file`` /
     ``--to-file`` disambiguation (or its record-resolved ancestor).
 
@@ -973,23 +887,16 @@ def _record_path_to(
     if src_rec == dst_rec:
         # Trivial: already there. Single-hop "path" is just the source.
         # No edges to replay either, so the caller's log is untouched.
-        evidence = f"class {src_rec.name}({', '.join(src_rec.bases)}):"
-        return [(src_rec, "fk", evidence)], False
+        return [(src_rec, "fk", None)], False
 
     visited: set[_index.ClassRecord] = {dst_rec}
-    # next_hop_from[ancestor] = (forward_destination, kind, evidence)
-    # — i.e. starting at ``ancestor`` and stepping forward (toward
-    # dst_rec), the next hop lands on ``forward_destination`` and the
-    # edge's kind/evidence describe ``forward_destination``'s FK
-    # declaration pointing back at ``ancestor``. Populating this map
-    # while walking upstream lets us reconstruct the forward path
-    # without re-resolving any qualname.
+    # next_hop_from[ancestor] = (forward_destination, kind, edge): the hop
+    # from ``ancestor`` toward dst_rec, and the edge declared on its end.
     next_hop_from: dict[
-        _index.ClassRecord, tuple[_index.ClassRecord, str, str]
+        _index.ClassRecord, tuple[_index.ClassRecord, str, _index.FKEdge | None]
     ] = {}
     queue: deque[tuple[_index.ClassRecord, int]] = deque([(dst_rec, 0)])
     truncated = False
-    found = False
     while queue:
         rec, depth = queue.popleft()
         if depth >= max_depth:
@@ -997,64 +904,28 @@ def _record_path_to(
             # reports "more deeper would be visited if we kept going."
             if not truncated:
                 peek = [a for a, _, _ in _record_ancestors(idx, rec, log=None)]
-                if any(a not in visited for a in peek):
-                    truncated = True
+                truncated = any(a not in visited for a in peek)
             continue
         # log=None during exploration; replay only the chosen path's
         # edges with the caller's real log after reconstruction.
-        for parent_rec, kind, evidence in _record_ancestors(idx, rec, log=None):
+        for parent_rec, kind, edge in _record_ancestors(idx, rec, log=None):
             if parent_rec in visited:
                 continue
             visited.add(parent_rec)
-            next_hop_from[parent_rec] = (rec, kind, evidence)
+            next_hop_from[parent_rec] = (rec, kind, edge)
             if parent_rec == src_rec:
-                found = True
-                # Don't break early — we still want to mark truncated
-                # honestly if other depth-cap branches exist. But we
-                # CAN stop expanding past this depth: the BFS guarantee
-                # says any further walk only finds longer paths to dst.
-                # Drain the queue without expanding deeper so truncated
-                # stays a faithful "would there be more?" signal.
+                hops = [(src_rec, "fk", None)]
+                while hops[-1][0] != dst_rec:
+                    hops.append(next_hop_from[hops[-1][0]])
+                _replay_on_path_heuristics(idx, hops, log)
+                return hops, False
             queue.append((parent_rec, depth + 1))
-        if found and not queue:
-            break
-    if not found:
-        return None, truncated
-
-    # Reconstruct forward path src_rec -> ... -> dst_rec.
-    src_evidence = f"class {src_rec.name}({', '.join(src_rec.bases)}):"
-    hops: list[tuple[_index.ClassRecord, str, str]] = [
-        (src_rec, "fk", src_evidence),
-    ]
-    cur = src_rec
-    # Defensive cap on the reconstruction loop — the BFS guarantees
-    # acyclicity in next_hop_from (each record is added once), so
-    # this loop terminates in <= len(next_hop_from) + 1 steps. The
-    # cap exists so a future bug in next_hop_from population can't
-    # spin forever silently.
-    for _ in range(len(next_hop_from) + 1):
-        if cur == dst_rec:
-            _replay_on_path_heuristics(idx, hops, log)
-            return hops, False
-        if cur not in next_hop_from:
-            # Shouldn't happen: BFS reached src_rec, which means the
-            # chain dst_rec <- ... <- src_rec was fully populated.
-            raise RuntimeError(
-                f"_record_path_to: reconstruction broke at {cur.qualname!r} "
-                f"(record_id={_record_id(cur)}) — no forward hop recorded."
-            )
-        next_rec, kind, evidence = next_hop_from[cur]
-        hops.append((next_rec, kind, evidence))
-        cur = next_rec
-    raise RuntimeError(
-        f"_record_path_to: reconstruction did not terminate within "
-        f"{len(next_hop_from)} steps — likely a cycle in next_hop_from."
-    )
+    return None, truncated
 
 
 def _replay_on_path_heuristics(
     idx: _index.ClassIndex,
-    hops: list[tuple[_index.ClassRecord, str, str]],
+    hops: list[tuple[_index.ClassRecord, str, _index.FKEdge | None]],
     log: _HeuristicLog | None,
 ) -> None:
     """Re-resolve each on-path edge with the caller's real log so only
@@ -1083,11 +954,9 @@ def _replay_on_path_heuristics(
     No-op when ``log`` is ``None`` — callers that don't care about the
     heuristic provenance pay zero cost.
     """
-    if log is None or len(hops) < 2:
+    if log is None:
         return
-    for i in range(1, len(hops)):
-        prev_rec, _, _ = hops[i - 1]
-        next_rec, kind, _ = hops[i]
+    for (prev_rec, _, _), (next_rec, kind, edge) in zip(hops, hops[1:]):
         if kind in ("merge_part", "nested_part"):
             # next_rec is the master; prev_rec is one of its parts.
             # _parts_of_master anchors on the part to look up the master
@@ -1095,67 +964,33 @@ def _replay_on_path_heuristics(
             _resolve_target_record(
                 idx, next_rec.qualname, anchor_rec=prev_rec, log=log,
             )
-            continue
-        # FK edge: find the edge on next_rec.fk_edges whose target
-        # resolves (silently) to prev_rec, then re-resolve with the real
-        # log so any same-package-preference pick gets attributed to the
-        # on-path edge only.
-        for edge in next_rec.fk_edges:
-            silent_resolved = _resolve_target_record(
-                idx, edge.qualname_target, anchor_rec=next_rec, log=None, edge=edge,
+        else:
+            _resolve_target_record(
+                idx, edge.qualname_target, anchor_rec=next_rec, log=log, edge=edge,
             )
-            if silent_resolved is prev_rec:
-                _resolve_target_record(
-                    idx, edge.qualname_target, anchor_rec=next_rec, log=log, edge=edge,
-                )
-                break
-
-
-def _hop_in_pk(
-    idx: _index.ClassIndex,
-    previous: _index.ClassRecord | None,
-    rec: _index.ClassRecord,
-    evidence: str,
-) -> bool | None:
-    """Whether the foreign key from ``rec`` to ``previous`` is in ``rec``'s primary key.
-
-    None for the first hop and for part → master hops, which are
-    containment rather than a foreign key declared on ``rec``.
-    """
-    if previous is None:
-        return None
-    for edge in rec.fk_edges:
-        if edge.evidence == evidence and previous == _resolve_target_record(
-            idx, edge.qualname_target, anchor_rec=rec, edge=edge,
-        ):
-            return edge.in_pk
-    return None
 
 
 def _record_path_payload(
     idx: _index.ClassIndex,
     src_rec: _index.ClassRecord,
     dst_rec: _index.ClassRecord,
-    hops: list[tuple[_index.ClassRecord, str, str]],
+    hops: list[tuple[_index.ClassRecord, str, _index.FKEdge | None]],
     max_depth: int,
 ) -> dict:
     """Build the path payload from record-keyed hops (no qualname round-trip).
 
-    Mirrors :func:`_path_to_payload`'s JSON shape but renders every hop
-    via :func:`_node_dict_from_record`, so file:line and record_id come
-    directly from the BFS-visited records — no fall-back to
-    ``by_qualname`` (which is the v0/v1 leakage source on the legacy
-    ``_path_to_payload`` path).
+    Renders every hop via :func:`_node_dict_from_record`, so file:line and
+    record_id come directly from the BFS-visited records.
     """
     rendered: list[dict] = []
-    previous: _index.ClassRecord | None = None
-    for rec, kind, evidence in hops:
+    for rec, kind, edge in hops:
         node = _node_dict_from_record(rec, idx=idx)
         node["kind"] = kind
-        node["evidence"] = evidence
-        node["in_pk"] = _hop_in_pk(idx, previous, rec, evidence)
+        node["evidence"] = edge.evidence if edge else ""
+        # None for part → master hops, which are containment.
+        node["in_pk"] = edge.in_pk if edge else None
         rendered.append(node)
-        previous = rec
+    rendered[0]["evidence"] = f"class {src_rec.name}({', '.join(src_rec.bases)}):"
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "path",
@@ -1176,22 +1011,14 @@ def _record_path_payload(
 # ---------------------------------------------------------------------------
 
 
-def _master_part_kind(idx, master_qualname: str) -> str:
-    """Return ``"merge_part"`` if the master inherits from ``_Merge``, else ``"nested_part"``."""
-    master_rec = _record_for_qualname(idx, master_qualname)
-    if master_rec is not None and any(b in _index.MERGE_BASE_NAMES for b in master_rec.bases):
-        return "merge_part"
-    return "nested_part"
-
-
 def _records_for_qualname(
     idx: _index.ClassIndex, qualname: str,
 ) -> tuple[_index.ClassRecord, ...]:
     """Return ALL records matching ``qualname``. Multi-version classes
     share a qualname (e.g. v0 and v1 ``LFPBandSelection`` both have
     qualname == 'LFPBandSelection'); the FK edge of interest may live
-    on only one of them. Callers that pick the first record via
-    ``by_qualname`` will miss the edge.
+    on only one of them. Callers that pick only the first record
+    will miss the edge.
 
     A placeholder is left out when a real class has the same name, so it
     can't take over that class's foreign keys. It stays when it is the only
@@ -1203,73 +1030,6 @@ def _records_for_qualname(
         r for r in records if r.definition is None or not _index.is_placeholder(r)
     )
     return real or records
-
-
-def _edge_meta(
-    idx: _index.ClassIndex,
-    parent_qualname: str,
-    child_qualname: str,
-    log: _HeuristicLog | None = None,
-) -> tuple[str, str, _index.ClassRecord | None]:
-    """Return ``(kind, evidence, child_record)`` for an edge from parent to child.
-
-    ``child_record`` is the specific ClassRecord that participates in
-    this edge (the one whose ``fk_edges`` contains the matched edge,
-    or — for master-part bridges — the part record). Callers must use
-    this record's ``file``/``line`` for the destination hop's citation,
-    not whichever record ``by_qualname`` returns first: when v0 and v1
-    classes share a qualname (e.g. both ``LFPBandSelection``), only one
-    carries the relevant FK, and rendering the wrong file:line desyncs
-    the citation from the evidence string. ``None`` only on the
-    reverse part->master case where the master record is looked up by
-    qualname (masters at top level are typically unique-by-qualname).
-
-    Every edge produced by ``_path_graph`` originates from an FK edge
-    or a master-part bridge, so a fall-through indicates the path graph
-    and the index have desynced (e.g. a future bridge type added to
-    ``_path_graph`` without updating this resolver). Raises
-    ``RuntimeError`` rather than emitting a generic-looking
-    ``("fk", "", None)`` that consumers can't distinguish from a real FK.
-    """
-    child_recs = _records_for_qualname(idx, child_qualname)
-    for child_rec in child_recs:
-        for edge in child_rec.fk_edges:
-            if edge.qualname_target == parent_qualname:
-                return edge.kind, edge.evidence, child_rec
-        # No matching FK edge on this child record — could be a
-        # master-part bridge from the master side. ``child_rec`` is
-        # the part; its ``file:line`` is the part declaration.
-        if child_rec.master == parent_qualname:
-            return _master_part_kind(idx, parent_qualname), "", child_rec
-    # Reverse direction: parent might be a part with the child being
-    # its master. Resolve the master record so the destination hop
-    # renders the master's declaration, not the part's. Use
-    # same-package preference (anchored on the part) so a master
-    # qualname collision picks the master in the part's package.
-    for parent_rec in _records_for_qualname(idx, parent_qualname):
-        if parent_rec.master == child_qualname:
-            return (
-                _master_part_kind(idx, child_qualname),
-                "",
-                _resolve_target_record(
-                    idx, child_qualname, anchor_rec=parent_rec, log=log,
-                ),
-            )
-    raise RuntimeError(
-        f"_edge_meta: graph/index desync — edge {parent_qualname!r} -> "
-        f"{child_qualname!r} is in _path_graph but neither an FK edge nor "
-        f"a master-part bridge in the index. Likely a new bridge type was "
-        f"added to _path_graph without a matching resolver here."
-    )
-
-
-def _record_for_qualname(
-    idx: _index.ClassIndex, qualname: str
-) -> _index.ClassRecord | None:
-    """Look up a ClassRecord by qualname. Thin shim over
-    ``ClassIndex.by_qualname`` retained because the module also calls
-    this from many sites where the import alias is local."""
-    return idx.by_qualname(qualname)
 
 
 # ---------------------------------------------------------------------------
@@ -1316,7 +1076,7 @@ def _suggest_method_names(
     name: str, idx: _index.ClassIndex, max_n: int = 5,
 ) -> list[str]:
     """Close-match candidates for a misspelled method name."""
-    rev = _index.reverse_method_index(idx)
+    rev = idx.reverse_methods()
     return difflib.get_close_matches(name, list(rev.keys()), n=max_n, cutoff=0.7)
 
 
@@ -1351,87 +1111,6 @@ def _print_not_found_human(
         print(f"Did you mean: {', '.join(suggestions)}")
 
 
-def _node_dict(
-    idx,
-    qualname: str,
-    depth: int | None = None,
-    record: _index.ClassRecord | None = None,
-) -> dict:
-    """Render a node entry (no kind / evidence — those are edge attributes).
-
-    Pass ``record`` (the user-resolved or edge-resolved ClassRecord) so
-    multi-version qualname collisions cite the right ``file:line`` —
-    the default ``by_qualname`` lookup returns the first match and may
-    pick the wrong v0/v1 record. Always includes a ``node_kind`` from
-    NODE_KIND_VALUES so the agent can branch on shape without
-    re-deriving it.
-    """
-    rec = record if record is not None else _record_for_qualname(idx, qualname)
-    if rec is None:
-        out: dict = {
-            "name": qualname.split(".")[-1],
-            "qualname": qualname,
-            "file": "?",
-            "line": 0,
-            "record_id": f"?:0:{qualname}",
-            "node_kind": "unknown",
-        }
-        if depth is not None:
-            out["depth"] = depth
-        return out
-    return _node_dict_from_record(rec, depth=depth, idx=idx)
-
-
-def _hop_dict(
-    idx,
-    qualname: str,
-    kind: str,
-    evidence: str,
-    record: _index.ClassRecord | None = None,
-) -> dict:
-    """Render one hop. Pass ``record`` (the ClassRecord that participates
-    in the traversed edge) so multi-version qualname collisions don't
-    desync ``file:line`` from ``evidence`` — the default ``by_qualname``
-    fallback returns the first match and may pick the wrong v0/v1 record.
-    """
-    out = _node_dict(idx, qualname, record=record)
-    out["kind"] = kind
-    out["evidence"] = evidence
-    return out
-
-
-def _path_to_payload(
-    idx,
-    src_rec: _index.ClassRecord,
-    dst_rec: _index.ClassRecord,
-    path: list[str],
-    log: _HeuristicLog | None = None,
-) -> dict:
-    """Build the path payload. Takes resolved ``src_rec``/``dst_rec``
-    rather than bare qualnames so the source hop and the from/to node
-    citations come from the user-disambiguated records, not from
-    ``by_qualname`` (which returns the first match for multi-version
-    qualname collisions)."""
-    hops: list[dict] = []
-    # First hop: the source. Use class declaration as evidence; default kind=fk.
-    src_evidence = f"class {src_rec.name}({', '.join(src_rec.bases)}):"
-    hops.append(_hop_dict(idx, src_rec.qualname, "fk", src_evidence, record=src_rec))
-    # Subsequent hops: ``_edge_meta`` returns the record that owns the
-    # traversed edge — pass it through so file:line and evidence agree.
-    for i in range(1, len(path)):
-        kind, evidence, child_rec = _edge_meta(
-            idx, parent_qualname=path[i - 1], child_qualname=path[i], log=log,
-        )
-        hops.append(_hop_dict(idx, path[i], kind, evidence, record=child_rec))
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "path",
-        "from": _node_dict(idx, src_rec.qualname, record=src_rec),
-        "to": _node_dict(idx, dst_rec.qualname, record=dst_rec),
-        "hops": hops,
-    }
-
-
 def _print_path_human(payload: dict) -> None:
     src = payload["from"]
     print(f"{src['name']} ({src['file']}:{src['line']})")
@@ -1445,6 +1124,28 @@ def _print_path_human(payload: dict) -> None:
         print(f"{indent}└─> {hop['qualname']}{annotation}  ({hop['file']}:{hop['line']})")
         indent += "    "
     print("(shortest path; other paths may exist)")
+
+
+def _unresolved(
+    name: str,
+    idx: _index.ClassIndex,
+    err: str | None,
+    candidates: list[_index.ClassRecord],
+    rerun_hint: str,
+) -> tuple[dict, int, Callable[[dict], None]]:
+    """``(payload, exit code, text renderer)`` for a name without a single class."""
+    if err == "not_found":
+        payload = _not_found_payload(
+            name,
+            "class not in this Spyglass index — check spelling, "
+            "or read the v0/v1 source files directly if asking about a specific version",
+            suggestions=_suggest_class_names(name, idx),
+        )
+        return payload, EXIT_NOT_FOUND, lambda p: _print_not_found_human(
+            name, p["hint"], p["suggestions"],
+        )
+    payload = _ambiguous_payload(name, candidates, rerun_hint)
+    return payload, EXIT_AMBIGUOUS, lambda _: _print_ambiguous_human(name, candidates)
 
 
 def _walk_payload(
@@ -1511,8 +1212,7 @@ def _node_dict_from_record(
 ) -> dict:
     """Render a node entry directly from a ClassRecord (no qualname lookup).
 
-    Source-of-truth for the node-shape envelope (``_node_dict`` and
-    ``_hop_dict`` both delegate here for the non-None record path).
+    Source-of-truth for the node-shape envelope.
     ``idx`` is required for ``node_kind`` derivation; when omitted it
     defaults to ``"unknown"`` so the field is still present on every
     payload (consistent shape for the agent's branching contract).
@@ -1621,28 +1321,11 @@ def cmd_path(args: argparse.Namespace) -> int:
         rec, err, candidates = _resolve_class(name, idx, file_hint)
         if rec is not None:
             return rec
-        if err == "not_found":
-            payload = _not_found_payload(
-                name,
-                "class not in this Spyglass index — check spelling, "
-                "or read the v0/v1 source files directly if asking about a specific version",
-                suggestions=_suggest_class_names(name, idx),
-            )
-            return _finish(
-                payload, EXIT_NOT_FOUND,
-                human_render=lambda p: _print_not_found_human(
-                    name, p["hint"], p.get("suggestions"),
-                ),
-            )
-        # ambiguous
-        payload = _ambiguous_payload(
-            name, candidates,
+        payload, exit_code, human_render = _unresolved(
+            name, idx, err, candidates,
             "re-run with --from-file/--to-file (--to mode) or --file (--up/--down mode)",
         )
-        return _finish(
-            payload, EXIT_AMBIGUOUS,
-            human_render=lambda p: _print_ambiguous_human(name, candidates),
-        )
+        return _finish(payload, exit_code, human_render=human_render)
 
     if args.to:
         from_name, to_name = args.to
@@ -1742,7 +1425,7 @@ def _describe_payload(
         kind = _classify_base(base)
         entry: dict = {"name": base, "kind": kind, "evidence": class_decl}
         if kind == "inherits_resolved":
-            base_rec = _index.resolve_base(base, idx)
+            base_rec = idx.resolve_base(base)
             if base_rec is not None:
                 entry["file"] = base_rec.file
                 entry["line"] = base_rec.line
@@ -1783,7 +1466,7 @@ def _describe_payload(
         def _walk_base(base_name: str, depth: int) -> None:
             if base_name in _index.DATAJOINT_BASES:
                 return
-            base_rec = _index.resolve_base(base_name, idx)
+            base_rec = idx.resolve_base(base_name)
             if base_rec is None:
                 # Top-level bases are already demoted to
                 # `inherits_unresolved` in `bases_out`; this path catches
@@ -1843,7 +1526,7 @@ def _describe_payload(
     # parts: list of nested ClassDef qualnames with file/line (so the agent
     # can navigate to each part's declaration without re-querying).
     # Resolve each part anchored on the master record's file, NOT via a
-    # bare ``_record_for_qualname`` lookup — when v0 and v1 declare the
+    # bare qualname lookup — when v0 and v1 declare the
     # same-named nested part (e.g. both `common_ephys.py` and
     # `lfp/analysis/v1/lfp_band.py` define
     # ``LFPBandSelection.LFPBandElectrode``), the bare qualname lookup
@@ -1853,8 +1536,7 @@ def _describe_payload(
     # module (FK target resolution, parts-of-master, BFS), so the v1
     # master gets the v1 part.
     part_kind = (
-        "merge_part" if any(b in _index.MERGE_BASE_NAMES for b in rec.bases)
-        else "nested_part"
+        "merge_part" if _is_merge_master(rec) else "nested_part"
     )
     parts_out = []
     for part_qn in rec.parts:
@@ -1880,16 +1562,8 @@ def _describe_payload(
             "definition": rec.definition,
         },
         "bases": bases_out,
-        "pk_fields": [
-            {"name": f.name, "type": f.type,
-             "default": f.default, "auto_increment": f.auto_increment}
-            for f in rec.pk_fields
-        ],
-        "non_pk_fields": [
-            {"name": f.name, "type": f.type,
-             "default": f.default, "auto_increment": f.auto_increment}
-            for f in rec.non_pk_fields
-        ],
+        "pk_fields": [asdict(f) for f in rec.pk_fields],
+        "non_pk_fields": [asdict(f) for f in rec.non_pk_fields],
         "fk_edges": [
             {
                 "parent": e.parent,
@@ -1984,39 +1658,18 @@ def cmd_describe(args: argparse.Namespace) -> int:
 
     rec, err, candidates = _resolve_class(args.class_name, idx, args.file)
     if rec is None:
-        if err == "not_found":
-            payload = _not_found_payload(
-                args.class_name,
-                "class not in this Spyglass index — check spelling, "
-                "or read the v0/v1 source files directly if asking about a specific version",
-                suggestions=_suggest_class_names(args.class_name, idx),
-            )
-            _stamp_payload(payload, src_root)
-            if json_out:
-                print(json.dumps(payload))
-            else:
-                _print_not_found_human(
-                    args.class_name, payload["hint"], payload.get("suggestions"),
-                )
-            return EXIT_NOT_FOUND
-        payload = _ambiguous_payload(
-            args.class_name, candidates,
-            "re-run with --file <path>",
+        payload, exit_code, human_render = _unresolved(
+            args.class_name, idx, err, candidates, "re-run with --file <path>",
         )
-        _stamp_payload(payload, src_root)
-        if json_out:
-            print(json.dumps(payload))
-        else:
-            _print_ambiguous_human(args.class_name, candidates)
-        return EXIT_AMBIGUOUS
-
-    payload = _describe_payload(idx, rec, args.no_inherited)
+    else:
+        payload = _describe_payload(idx, rec, args.no_inherited)
+        exit_code, human_render = EXIT_OK, _print_describe_human
     _stamp_payload(payload, src_root)
     if json_out:
         print(json.dumps(payload))
     else:
-        _print_describe_human(payload)
-    return EXIT_OK
+        human_render(payload)
+    return exit_code
 
 
 def _ownership_kind(rec: _index.ClassRecord) -> str:
@@ -2041,14 +1694,12 @@ def _ownership_kind(rec: _index.ClassRecord) -> str:
     * ``"body"`` — everything else (the class doesn't touch the
       registered mixin chain).
     """
-    if any(b in _index.MERGE_BASE_NAMES for b in rec.bases):
+    if _is_merge_master(rec):
         return "merge"
     if rec.qualname in _index.MIXIN_REGISTRY or rec.name in _index.MIXIN_REGISTRY:
         return "mixin"
-    for base in rec.bases:
-        canonical = _index.MIXIN_ALIASES.get(base, base)
-        if canonical in _index.MIXIN_REGISTRY:
-            return "inherits_mixin"
+    if any(_classify_base(base) == "inherits_resolved" for base in rec.bases):
+        return "inherits_mixin"
     return "body"
 
 
@@ -2068,7 +1719,7 @@ def _findmethod_payload(
     ``entry["line"]`` is the method's definition line — distinct fields
     by design.
     """
-    rev = _index.reverse_method_index(idx)
+    rev = idx.reverse_methods()
     owners = rev.get(method_name) or []
     if not owners:
         return None
@@ -2112,7 +1763,7 @@ def _findmethod_payload(
             # If the owner IS a registered mixin (canonical or aliased),
             # emit a summary keyed on the alias name agents would type.
             for base_name in _index.MIXIN_REGISTRY:
-                rec = _index.resolve_base(base_name, idx)
+                rec = idx.resolve_base(base_name)
                 if rec is None or rec.qualname != entry["class"]["qualname"]:
                     continue
                 # Find any aliases that resolve to this canonical name.
