@@ -3786,6 +3786,73 @@ def fixture_scan_reports_files_it_cannot_read(src_root: Path) -> bool:
     return True
 
 
+def fixture_evidence_line_is_the_foreign_keys_own_line(src_root: Path) -> bool:
+    """``evidence_line`` cites the ``->`` line, not the class or a near miss."""
+    source = textwrap.dedent('''
+        class Up:
+            definition = """
+            id: int
+            """
+        class Down:
+            """A docstring."""
+
+            x = 1
+            definition = """
+            # comment
+            -> Up.proj(
+                a='id',
+                b='id'
+            )
+            ---
+            -> [nullable] Up
+            """
+    ''')
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), {"common/a.py": source})
+        payload = _payload_or_fail(
+            _run_code_graph(["describe", "Down", "--src", str(src), "--json"]),
+            "describe Down", rc=0,
+        )
+    if payload is None:
+        return False
+    want = [n for n, line in enumerate(source.splitlines(), 1) if "->" in line]
+    got = [edge["evidence_line"] for edge in payload["fk_edges"]]
+    if not _check_equal("evidence lines", got, want):
+        return False
+    print("  [ok] describe: evidence_line is the foreign key's own line")
+    return True
+
+
+def fixture_real_spyglass_evidence_lines(src_root: Path) -> bool:
+    """Every foreign key in Spyglass is cited at the line that declares it."""
+    if not _real_spyglass_available(src_root):
+        print("  [skip] real-Spyglass src not provided or incomplete")
+        return True
+    records = [r for found in _import_index().scan(src_root).values() for r in found]
+    lines: dict[str, list[str]] = {}
+    checked = 0
+    for rec in records:
+        if rec.file not in lines:
+            text = (src_root / rec.file).read_text(encoding="utf-8")
+            lines[rec.file] = text.splitlines()
+        for edge in rec.fk_edges:
+            line = lines[rec.file][edge.evidence_line - 1].strip()
+            checked += 1
+            if not line.startswith("->") or not edge.evidence.startswith(
+                line.split("#")[0].strip()
+            ):
+                print(
+                    f"  [FAIL] {rec.qualname}: {rec.file}:{edge.evidence_line} "
+                    f"is {line!r}, not {edge.evidence!r}"
+                )
+                return False
+    if checked < 100:
+        print(f"  [FAIL] only {checked} foreign keys found")
+        return False
+    print(f"  [ok] real Spyglass: {checked} foreign keys cited at their own line")
+    return True
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 

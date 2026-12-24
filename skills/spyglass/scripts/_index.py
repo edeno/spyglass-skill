@@ -629,38 +629,43 @@ def _strip_inline_comment(line: str) -> str:
     return line.rstrip()
 
 
-def _flatten_multiline_projections(definition: str) -> str:
+def _flatten_multiline_projections(definition: str) -> list[tuple[int, str]]:
     """Collapse ``-> Foo.proj(\\n  ...\\n)`` into one logical line.
+
+    Returns ``(offset, line)`` pairs, where ``offset`` counts from 0 in the
+    original text and is the first line's for a collapsed projection.
 
     Only counts parens on FK lines so that non-FK fields with unbalanced
     parens (e.g. an `enum` field whose closing paren is on a separate line
     after a comment) can't accidentally trigger continuation buffering.
     Non-FK lines pass through verbatim.
     """
-    out: list[str] = []
+    out: list[tuple[int, str]] = []
     buf: list[str] = []
+    start = 0
     depth = 0
-    for raw in definition.splitlines():
+    for offset, raw in enumerate(definition.splitlines()):
         if depth == 0:
             if not is_foreign_key(raw):
-                out.append(raw)
+                out.append((offset, raw))
                 continue
             depth = raw.count("(") - raw.count(")")
             if depth > 0:
+                start = offset
                 buf.append(raw)
             else:
-                out.append(raw)
+                out.append((offset, raw))
                 depth = 0
         else:
             buf.append(raw.strip())
             depth += raw.count("(") - raw.count(")")
             if depth <= 0:
-                out.append(" ".join(buf))
+                out.append((start, " ".join(buf)))
                 buf = []
                 depth = 0
     if buf:
-        out.append(" ".join(buf))
-    return "\n".join(out)
+        out.append((start, " ".join(buf)))
+    return out
 
 
 def _parse_proj_renames(proj_body: str) -> dict[str, str]:
@@ -686,7 +691,7 @@ def _parse_proj_renames(proj_body: str) -> dict[str, str]:
     return out
 
 
-def _parse_fk_line(line: str, in_pk: bool, base_lineno: int, line_offset: int) -> FKEdge | None:
+def _parse_fk_line(line: str, in_pk: bool, lineno: int) -> FKEdge | None:
     """Parse a single ``-> ...`` line into an FKEdge.
 
     Returns None if the line doesn't shape-match an FK reference. Strips
@@ -739,7 +744,7 @@ def _parse_fk_line(line: str, in_pk: bool, base_lineno: int, line_offset: int) -
         in_pk=in_pk,
         renames=renames_tuple,
         evidence=stripped,
-        evidence_line=base_lineno + line_offset,
+        evidence_line=lineno,
     )
 
 
@@ -789,15 +794,15 @@ def parse_definition(
     ``"nested_part"`` / ``"merge_part"`` by the scanner after
     cross-referencing with the AST's nested-ClassDef structure.
 
+    ``base_lineno`` is the file line on which the string starts.
+
     Returns (pk_fields, non_pk_fields, fk_edges).
     """
-    flat = _flatten_multiline_projections(definition)
-    lines = flat.splitlines()
     in_pk = True
     pk_fields: list[FieldSpec] = []
     non_pk_fields: list[FieldSpec] = []
     fk_edges: list[FKEdge] = []
-    for offset, line in enumerate(lines):
+    for offset, line in _flatten_multiline_projections(definition):
         # DataJoint accepts any run of 3+ dashes as the PK / non-PK divider.
         # Real Spyglass source uses both `---` and `----` styles (e.g. four
         # dashes in `ripple/v1/ripple.py:140` for `RippleParameters`).
@@ -810,7 +815,7 @@ def parse_definition(
             in_pk = False
             continue
         if is_foreign_key(line):
-            edge = _parse_fk_line(line, in_pk, base_lineno, offset)
+            edge = _parse_fk_line(line, in_pk, base_lineno + offset)
             if edge is not None:
                 fk_edges.append(edge)
             continue
@@ -821,8 +826,8 @@ def parse_definition(
     return tuple(pk_fields), tuple(non_pk_fields), tuple(fk_edges)
 
 
-def _extract_definition(class_node: ast.ClassDef) -> str | None:
-    """Return the literal `definition` string assigned in a class body.
+def _extract_definition(class_node: ast.ClassDef) -> tuple[str, int] | None:
+    """The literal `definition` string in a class body, and the line it starts on.
 
     Handles plain single-quoted and triple-quoted ``definition = "..."``
     assignments. Returns None if no such assignment exists or the value
@@ -839,7 +844,7 @@ def _extract_definition(class_node: ast.ClassDef) -> str | None:
             continue
         value = stmt.value
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            return value.value
+            return value.value, value.lineno
     return None
 
 
@@ -912,9 +917,9 @@ def _walk_class_defs(
         master = parent_chain[-1] if parent_chain else None
         bases = tuple(_base_to_str(b) for b in stmt.bases)
         tier = _tier_from_bases(bases)
-        definition = _extract_definition(stmt)
+        definition, definition_line = _extract_definition(stmt) or (None, 0)
         if definition is not None:
-            pk, non_pk, fks = parse_definition(definition, stmt.lineno)
+            pk, non_pk, fks = parse_definition(definition, definition_line)
         else:
             pk, non_pk, fks = (), (), ()
         # Promote FK kind for nested-part references when the parent is one
