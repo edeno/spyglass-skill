@@ -11,6 +11,7 @@ Exit 0 if every fixture is still caught, 1 otherwise.
 """
 
 import argparse
+import json
 import sys
 import tempfile
 import textwrap
@@ -32,34 +33,38 @@ def _write_md(body):
 
 
 @contextmanager
-def _with_md_files(md_path):
-    """Temporarily point `v.collect_md_files` at one synthetic file.
+def _with_patched_attr(module, name, value):
+    """Temporarily replace `module.name` with `value`, restoring on exit.
 
-    Restores the original binding on exit so a fixture that forgets to
-    patch can't inherit the previous fixture's synthetic file. Use this
-    anywhere a check reads through `collect_md_files`.
+    A context manager, so a fixture that forgets to restore can't poison
+    the ones after it.
     """
-    saved = v.collect_md_files
-    v.collect_md_files = lambda: [md_path]
+    saved = getattr(module, name)
+    setattr(module, name, value)
     try:
         yield
     finally:
-        v.collect_md_files = saved
+        setattr(module, name, saved)
 
 
-@contextmanager
-def _with_md_file_list(md_paths):
-    """Variant of `_with_md_files` accepting multiple synthetic files.
+def _with_md_files(*md_paths):
+    """Temporarily point `v.collect_md_files` at synthetic files."""
+    return _with_patched_attr(v, "collect_md_files", lambda: list(md_paths))
 
-    Used by cross-file checks (like the duplication detector) that must
-    see >1 file to produce a finding. Same restoration semantics.
-    """
-    saved = v.collect_md_files
-    v.collect_md_files = lambda: list(md_paths)
-    try:
-        yield
-    finally:
-        v.collect_md_files = saved
+
+def _with_evals(evals_obj):
+    """Temporarily point the validator at a synthetic evals.json."""
+    evals_dir = Path(tempfile.mkdtemp())
+    (evals_dir / "evals.json").write_text(json.dumps(evals_obj))
+    return _with_patched_attr(v, "EVALS_DIR", evals_dir)
+
+
+def _write_tree(tmp, files):
+    """Write ``{path under spyglass/: source}`` as a synthetic Spyglass tree."""
+    for rel, body in files.items():
+        path = tmp / "spyglass" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(body))
 
 
 def _write_named_md(dir_path, name, body):
@@ -241,7 +246,7 @@ def fixture_unresolved_uppercase_warns(src_root):
     )
     with _with_md_files(md):
         results = v.ValidationResult()
-        registry = v._ClassRegistry(src_root, results)
+        registry = v._ClassRegistry(src_root)
         v.check_methods(src_root, results, registry=registry)
     return _assert_warn_contains(
         results,
@@ -496,7 +501,7 @@ def fixture_aliased_merge_classmethod_discard(src_root):
     still fire the classmethod-discard anti-pattern.
 
     Regression: the check originally compared `left.id` directly to
-    MERGE_TABLE_CLASSES, missing aliased imports like
+    the merge-table names, missing aliased imports like
     `from ... import PositionOutput as PO`. Fixed by routing the receiver
     name through `build_alias_map` before the membership test.
     """
@@ -531,14 +536,8 @@ def fixture_eval_hallucinated_method(src_root):
     3. forbidden_substrings entries must be SKIPPED entirely, since
        they're adversarial wrong-by-design patterns the eval rejects.
     """
-    import json
-    import tempfile
-    from pathlib import Path as P
-    tmp = P(tempfile.mkdtemp())
-    evals_dir = tmp / "evals"
-    evals_dir.mkdir()
-    evals_file = evals_dir / "evals.json"
-    evals_file.write_text(json.dumps({
+    results = v.ValidationResult()
+    with _with_evals({
         "evals": [{
             "id": 999,
             "eval_name": "synthetic-hallucination",
@@ -555,14 +554,8 @@ def fixture_eval_hallucinated_method(src_root):
                 "behavioral_checks": [],
             },
         }],
-    }))
-    original = v.EVALS_DIR
-    v.EVALS_DIR = tmp / "evals"
-    try:
-        results = v.ValidationResult()
+    }):
         v.check_evals_content(src_root, results)
-    finally:
-        v.EVALS_DIR = original
 
     hits_hallucinated = [m for m in results.failed if "totally_fake_method" in m]
     # The instance-method failure message includes "instance method" in the
@@ -590,12 +583,8 @@ def fixture_eval_hallucinated_method(src_root):
 def fixture_eval_citation_lines_out_of_range(src_root):
     """Eval prose with `file.py:NNN` citing a line past EOF should fail.
     Mirrors check_citation_lines (markdown) onto evals.json."""
-    import json
-    import tempfile
-    from pathlib import Path as P
-    tmp = P(tempfile.mkdtemp())
-    (tmp / "evals").mkdir()
-    (tmp / "evals" / "evals.json").write_text(json.dumps({
+    results = v.ValidationResult()
+    with _with_evals({
         "evals": [{
             "id": 999,
             "eval_name": "synthetic-citation-out-of-range",
@@ -609,14 +598,8 @@ def fixture_eval_citation_lines_out_of_range(src_root):
                 "behavioral_checks": [],
             },
         }],
-    }))
-    original = v.EVALS_DIR
-    v.EVALS_DIR = tmp / "evals"
-    try:
-        results = v.ValidationResult()
-        v.check_eval_citation_lines(src_root, results)
-    finally:
-        v.EVALS_DIR = original
+    }):
+        v.check_citation_lines(src_root, results)
     hits = [
         m for m in results.failed
         if "evals.json[id=999]" in m and "out of range" in m
@@ -632,12 +615,8 @@ def fixture_eval_citation_lines_out_of_range(src_root):
 def fixture_eval_pr_citation_warns(src_root):
     """Eval prose with `PR #nnn` should warn — same rule as markdown.
     Mirrors check_no_pr_citations onto evals.json."""
-    import json
-    import tempfile
-    from pathlib import Path as P
-    tmp = P(tempfile.mkdtemp())
-    (tmp / "evals").mkdir()
-    (tmp / "evals" / "evals.json").write_text(json.dumps({
+    results = v.ValidationResult()
+    with _with_evals({
         "evals": [{
             "id": 999,
             "eval_name": "synthetic-pr-citation",
@@ -650,14 +629,8 @@ def fixture_eval_pr_citation_warns(src_root):
                 "behavioral_checks": [],
             },
         }],
-    }))
-    original = v.EVALS_DIR
-    v.EVALS_DIR = tmp / "evals"
-    try:
-        results = v.ValidationResult()
-        v.check_eval_no_pr_citations(results)
-    finally:
-        v.EVALS_DIR = original
+    }):
+        v.check_no_pr_citations(results)
     hits = [
         m for m in results.warnings
         if "evals.json[id=999]" in m and "PR #1234" in m
@@ -673,12 +646,8 @@ def fixture_eval_pr_citation_warns(src_root):
 def fixture_eval_prose_path_missing(src_root):
     """Eval prose with `src/spyglass/...` pointing at a non-existent
     path should fail. Mirrors check_prose_paths onto evals.json."""
-    import json
-    import tempfile
-    from pathlib import Path as P
-    tmp = P(tempfile.mkdtemp())
-    (tmp / "evals").mkdir()
-    (tmp / "evals" / "evals.json").write_text(json.dumps({
+    results = v.ValidationResult()
+    with _with_evals({
         "evals": [{
             "id": 999,
             "eval_name": "synthetic-stale-path",
@@ -692,14 +661,8 @@ def fixture_eval_prose_path_missing(src_root):
                 "behavioral_checks": [],
             },
         }],
-    }))
-    original = v.EVALS_DIR
-    v.EVALS_DIR = tmp / "evals"
-    try:
-        results = v.ValidationResult()
-        v.check_eval_prose_paths(src_root, results)
-    finally:
-        v.EVALS_DIR = original
+    }):
+        v.check_prose_paths(src_root, results)
     hits = [
         m for m in results.failed
         if "evals.json[id=999]" in m and "does not exist" in m
@@ -720,18 +683,12 @@ def fixture_eval_citation_content_drift_warns(src_root):
     closing the gap that let the round-3 'position_merge.py:16 (registers
     IntervalPositionInfo)' off-by-one ship — actual entry was line 15.
     """
-    import json
-    import tempfile
-    from pathlib import Path as P
-    tmp = P(tempfile.mkdtemp())
-    evals_dir = tmp / "evals"
-    evals_dir.mkdir()
-    evals_file = evals_dir / "evals.json"
     # Cite common_session.py:1 (top of file: imports / module docstring),
     # then back-tick a class name from far below it. The real Session class
     # in spyglass starts well below line 9; line 1 is import area, so the
     # ±8 window can't see it and the warn must fire.
-    evals_file.write_text(json.dumps({
+    results = v.ValidationResult()
+    with _with_evals({
         "evals": [{
             "id": 999,
             "eval_name": "synthetic-citation-drift",
@@ -746,14 +703,8 @@ def fixture_eval_citation_content_drift_warns(src_root):
                 "behavioral_checks": [],
             },
         }],
-    }))
-    original = v.EVALS_DIR
-    v.EVALS_DIR = tmp / "evals"
-    try:
-        results = v.ValidationResult()
-        v.check_eval_citation_content(src_root, results)
-    finally:
-        v.EVALS_DIR = original
+    }):
+        v.check_citation_content(src_root, results)
 
     drift_hits = [
         m for m in results.warnings
@@ -924,7 +875,7 @@ def fixture_alias_import_resolves(src_root):
     )
     with _with_md_files(md):
         results = v.ValidationResult()
-        registry = v._ClassRegistry(src_root, results)
+        registry = v._ClassRegistry(src_root)
         v.check_methods(src_root, results, registry=registry)
     bad = [m for m in results.failed if "nonexistent_method" in m]
     good = [m for m in results.passed if "insert_selection" in m]
@@ -960,7 +911,7 @@ def fixture_module_qualified_resolves(src_root):
     )
     with _with_md_files(md):
         results = v.ValidationResult()
-        registry = v._ClassRegistry(src_root, results)
+        registry = v._ClassRegistry(src_root)
         v.check_methods(src_root, results, registry=registry)
     bad = [m for m in results.failed if "nonexistent_method" in m]
     good = [m for m in results.passed if "insert_selection" in m]
@@ -990,7 +941,7 @@ def fixture_alias_kwarg_validation(src_root):
     )
     with _with_md_files(md):
         results = v.ValidationResult()
-        registry = v._ClassRegistry(src_root, results)
+        registry = v._ClassRegistry(src_root)
         v.check_kwargs(src_root, results, registry=registry)
     return _assert_contains(
         results, "totally_fake_kwarg",
@@ -1021,7 +972,7 @@ def fixture_binop_receiver_not_false_positive(src_root):
     )
     with _with_md_files(md):
         results = v.ValidationResult()
-        registry = v._ClassRegistry(src_root, results)
+        registry = v._ClassRegistry(src_root)
         v.check_methods(src_root, results, registry=registry)
     bad = [m for m in results.failed if "PositionOutput" in m]
     if not bad:
@@ -1243,12 +1194,8 @@ def fixture_insert1_diamond_projection(src_root):
     Spyglass having this exact shape — today it doesn't, which is why
     the bug stayed latent.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         files = {
             "fakepipe/d.py": '''
                 class D:
@@ -1280,10 +1227,7 @@ def fixture_insert1_diamond_projection(src_root):
                     """
             ''',
         }
-        for rel, body in files.items():
-            path = tmp / "spyglass" / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(textwrap.dedent(body))
+        _write_tree(tmp, files)
 
         v.clear_caches()
         try:
@@ -1335,12 +1279,8 @@ def fixture_partial_populate_pk_warns(src_root):
     row paired with that curation. Synthetic schema mirrors the shape:
     PK is {a, b}, populate restricts only by {a}.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         files = {
             "fakepipe/t.py": '''
                 class T:
@@ -1351,10 +1291,7 @@ def fixture_partial_populate_pk_warns(src_root):
                     """
             ''',
         }
-        for rel, body in files.items():
-            path = tmp / "spyglass" / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(textwrap.dedent(body))
+        _write_tree(tmp, files)
 
         md = _write_md(
             """
@@ -1393,12 +1330,8 @@ def fixture_definition_divider_dashes_variants(src_root):
     P's PK via `-> P`. A populate restricted to T's PK fields must
     NOT emit a partial-PK warning that demands the blob.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         files = {
             "fakepipe/p.py": '''
                 class P:
@@ -1417,10 +1350,7 @@ def fixture_definition_divider_dashes_variants(src_root):
                     """
             ''',
         }
-        for rel, body in files.items():
-            path = tmp / "spyglass" / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(textwrap.dedent(body))
+        _write_tree(tmp, files)
 
         md = _write_md(
             """
@@ -1458,12 +1388,8 @@ def fixture_full_populate_pk_no_warn(src_root):
     check doesn't fire false positives on correctly-scoped populate
     calls. Same synthetic schema; restricts every PK field.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         files = {
             "fakepipe/t.py": '''
                 class T:
@@ -1474,10 +1400,7 @@ def fixture_full_populate_pk_no_warn(src_root):
                     """
             ''',
         }
-        for rel, body in files.items():
-            path = tmp / "spyglass" / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(textwrap.dedent(body))
+        _write_tree(tmp, files)
 
         md = _write_md(
             """
@@ -1545,7 +1468,7 @@ def fixture_duplicated_block_across_files(src_root):
     tmp = Path(tempfile.mkdtemp())
     md_a = _write_named_md(tmp, "a.md", block)
     md_b = _write_named_md(tmp, "b.md", block)
-    with _with_md_file_list([md_a, md_b]):
+    with _with_md_files(*[md_a, md_b]):
         results = v.ValidationResult()
         v.check_duplicated_blocks(results)
     return _assert_warn_contains(
@@ -1609,7 +1532,7 @@ def fixture_shared_imports_not_dup(src_root):
     tmp = Path(tempfile.mkdtemp())
     md_a = _write_named_md(tmp, "a.md", imports_only)
     md_b = _write_named_md(tmp, "b.md", imports_only)
-    with _with_md_file_list([md_a, md_b]):
+    with _with_md_files(*[md_a, md_b]):
         results = v.ValidationResult()
         v.check_duplicated_blocks(results)
     hits = [w for w in results.warnings if "duplication:" in w]
@@ -1618,24 +1541,6 @@ def fixture_shared_imports_not_dup(src_root):
         return True
     print(f"  [FAIL] import-only blocks wrongly flagged: {hits}")
     return False
-
-
-@contextmanager
-def _with_patched_attr(module, name, value):
-    """Temporarily replace `module.name` with `value`, restoring on exit.
-
-    Fixtures below patch `_discover_merge_masters_in_source` or
-    `_parse_merge_registry_from_markdown` to simulate upstream drift
-    without having to scaffold a synthetic Spyglass checkout. Using a
-    context manager so a fixture that forgets to restore can't poison
-    downstream fixtures.
-    """
-    saved = getattr(module, name)
-    setattr(module, name, value)
-    try:
-        yield
-    finally:
-        setattr(module, name, saved)
 
 
 def fixture_merge_registry_baseline_passes(src_root):
@@ -1920,7 +1825,7 @@ def fixture_link_landing_negative(src_root):
         This file talks about shoes and boats. Completely unrelated words.
         """,
     )
-    with _with_md_file_list([source_md, target_md]):
+    with _with_md_files(*[source_md, target_md]):
         # check_link_landing resolves relative paths against md_file.parent,
         # so both files living in the same tmp dir resolves correctly.
         results = v.ValidationResult()
@@ -1950,7 +1855,7 @@ def fixture_link_landing_positive(src_root):
         The cardinality discovery step is described here.
         """,
     )
-    with _with_md_file_list([source_md, target_md]):
+    with _with_md_files(*[source_md, target_md]):
         results = v.ValidationResult()
         v.check_link_landing(results)
     hits = [w for w in results.warnings if "link" in w]
@@ -1974,7 +1879,7 @@ def fixture_link_landing_bare_filename(src_root):
     target_md = _write_named_md(
         tmp, "feedback_loops.md", "This file talks about shoes and boats."
     )
-    with _with_md_file_list([source_md, target_md]):
+    with _with_md_files(*[source_md, target_md]):
         results = v.ValidationResult()
         v.check_link_landing(results)
     hits = [w for w in results.warnings if "link" in w]
@@ -2129,23 +2034,13 @@ def _run_eval_hygiene_on(evals_obj, src_root):
     """Shared scaffolding: write a synthetic evals.json, run the two
     new eval-assertion rules against it, return the ValidationResult.
     """
-    import json
-    import tempfile
-    from pathlib import Path as P
-    tmp = P(tempfile.mkdtemp())
-    (tmp / "evals").mkdir()
-    (tmp / "evals" / "evals.json").write_text(json.dumps(evals_obj))
-    original = v.EVALS_DIR
-    v.EVALS_DIR = tmp / "evals"
-    try:
-        results = v.ValidationResult()
-        registry = v._ClassRegistry(src_root, results)
+    results = v.ValidationResult()
+    with _with_evals(evals_obj):
+        registry = v._ClassRegistry(src_root)
         v.check_eval_required_substring_hygiene(
             src_root, results, registry=registry,
         )
-        return results
-    finally:
-        v.EVALS_DIR = original
+    return results
 
 
 def fixture_eval_bare_word_required_substring(src_root):
@@ -2264,17 +2159,13 @@ def fixture_schema_resolution_fails_loud_on_ambiguity(src_root):
     Explicit prose fixes ambiguity at the source rather than at
     validate-time guessing.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     if "_index" not in dir(v):
         print("  [FAIL] validate_skill does not expose `_index`")
         return False
 
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
-        for name, body in {
+        tmp = Path(tmp_str)
+        _write_tree(tmp, {
             "fakepipe/v0/main.py": '''
                 class FakeMultiVerSel:
                     definition = """
@@ -2289,10 +2180,7 @@ def fixture_schema_resolution_fails_loud_on_ambiguity(src_root):
                     ---
                     """
             ''',
-        }.items():
-            path = tmp / "spyglass" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(textwrap.dedent(body))
+        })
 
         v.clear_caches()
         try:
@@ -2337,13 +2225,9 @@ def fixture_check_restriction_emits_ambiguity_warning(src_root):
     pass ``fixture_schema_resolution_fails_loud_on_ambiguity`` (unit
     contract) but fail this fixture (warning dispatch).
     """
-    import tempfile
-    import textwrap as tw
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
-        for name, body in {
+        tmp = Path(tmp_str)
+        _write_tree(tmp, {
             "fakepipe/v0/main.py": '''
                 class AmbigSel:
                     definition = """
@@ -2360,10 +2244,7 @@ def fixture_check_restriction_emits_ambiguity_warning(src_root):
                     other_v1_only: varchar(8)
                     """
             ''',
-        }.items():
-            path = tmp / "spyglass" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(tw.dedent(body))
+        })
 
         v.clear_caches()
 
@@ -2396,8 +2277,8 @@ def fixture_check_restriction_emits_ambiguity_warning(src_root):
 
     # Same synth dir + a marked md file → no ambiguity warning.
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
-        for name, body in {
+        tmp = Path(tmp_str)
+        _write_tree(tmp, {
             "fakepipe/v0/main.py": '''
                 class AmbigSel:
                     definition = """
@@ -2412,10 +2293,7 @@ def fixture_check_restriction_emits_ambiguity_warning(src_root):
                     ---
                     """
             ''',
-        }.items():
-            path = tmp / "spyglass" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(tw.dedent(body))
+        })
 
         v.clear_caches()
 
@@ -2458,12 +2336,8 @@ def fixture_resolve_table_fields_propagates_ambiguity_to_parents(src_root):
     child happens to be single-version but its parent is multi-version
     in unmarked prose.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         files = {
             "fakepipe/child.py": '''
                 class ChildOnlyV1:
@@ -2488,10 +2362,7 @@ def fixture_resolve_table_fields_propagates_ambiguity_to_parents(src_root):
                     """
             ''',
         }
-        for rel, body in files.items():
-            path = tmp / "spyglass" / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(textwrap.dedent(body))
+        _write_tree(tmp, files)
 
         v.clear_caches()
         try:
@@ -2527,16 +2398,12 @@ def fixture_index_scan_parses_projection_rename(src_root):
     field-name lookup via ``ClassIndex.fields_for`` that returns the
     new name (post-projection) but not the old one.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     if "_index" not in dir(v):
         print("  [FAIL] validate_skill does not expose `_index`")
         return False
 
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         synth = tmp / "spyglass" / "merge_pipe" / "tables.py"
         synth.parent.mkdir(parents=True, exist_ok=True)
         synth.write_text(textwrap.dedent('''
@@ -2610,17 +2477,13 @@ def fixture_class_registry_picks_version_by_filename(src_root):
       * v0: set_group_by_electrode_group + make
       * v1: set_group_by_shank + make
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     if "_index" not in dir(v):
         print("  [FAIL] validate_skill does not expose `_index`")
         return False
 
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
-        for name, body in {
+        tmp = Path(tmp_str)
+        _write_tree(tmp, {
             "spikesorting/v0/recording.py": '''
                 class FakeMultiVerTable:
                     def set_group_by_electrode_group(self): pass
@@ -2631,13 +2494,10 @@ def fixture_class_registry_picks_version_by_filename(src_root):
                     def set_group_by_shank(self): pass
                     def make(self): pass
             ''',
-        }.items():
-            path = tmp / "spyglass" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(textwrap.dedent(body))
+        })
 
         v.clear_caches()
-        registry = v._ClassRegistry(tmp, v.ValidationResult())
+        registry = v._ClassRegistry(tmp)
 
         # Unversioned location — union across versions. Both v0-only and
         # v1-only methods should be accepted as available.
@@ -2705,16 +2565,12 @@ def fixture_class_registry_uses_code_graph_index(src_root):
     integration so that a synth Spyglass tree resolves classes by name
     and surfaces their body-level methods.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     if "_index" not in dir(v):
         print("  [FAIL] validate_skill does not expose `_index` — integration missing")
         return False
 
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         synth = tmp / "spyglass" / "synth_pipe" / "tables.py"
         synth.parent.mkdir(parents=True, exist_ok=True)
         synth.write_text(textwrap.dedent('''
@@ -2727,8 +2583,7 @@ def fixture_class_registry_uses_code_graph_index(src_root):
                 def make(self, key): pass
         '''))
         v.clear_caches()
-        results = v.ValidationResult()
-        registry = v._ClassRegistry(tmp, results)
+        registry = v._ClassRegistry(tmp)
         methods = registry.methods("FreshlyMintedTable")
         if methods is None:
             print(f"  [FAIL] _ClassRegistry could not resolve FreshlyMintedTable: {methods!r}")
@@ -2753,11 +2608,8 @@ def fixture_marker_hygiene_warnings(src_root):
     that drops `results.warn(...)` on either branch would silently pass
     everything green.
     """
-    import tempfile
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         # Case 1: filename says v0, body marker says v1.
         conflict = tmp / "fakepipe_v0_legacy.md"
         conflict.write_text(
@@ -2826,12 +2678,8 @@ def fixture_resolve_insert_fields_propagates_version(src_root):
     regression that drops the `version` propagation arg in only one
     would slip through if only the table-fields side were tested.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         files = {
             "fakepipe/child.py": '''
                 class ChildOnlyV1:
@@ -2856,10 +2704,7 @@ def fixture_resolve_insert_fields_propagates_version(src_root):
                     """
             ''',
         }
-        for rel, body in files.items():
-            path = tmp / "spyglass" / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(textwrap.dedent(body))
+        _write_tree(tmp, files)
 
         v.clear_caches()
         try:
@@ -2888,12 +2733,8 @@ def fixture_find_ambiguous_chain_version_mismatch(src_root):
     Pre-fix, only the ambiguous case fired; a wrongly-marked file
     would silently fail-open.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         files = {
             "fakepipe/v0/main.py": '''
                 class MultiVer:
@@ -2915,10 +2756,7 @@ def fixture_find_ambiguous_chain_version_mismatch(src_root):
                     """
             ''',
         }
-        for rel, body in files.items():
-            path = tmp / "spyglass" / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(textwrap.dedent(body))
+        _write_tree(tmp, files)
 
         v.clear_caches()
         try:
@@ -2954,12 +2792,8 @@ def fixture_placeholder_shadow_filtered(src_root):
     `parse_definition` regression that produces empty pk/attrs/fks for
     a real class would NOT be silenced by the same filter.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         # File 1: real DataJoint class.
         real = tmp / "spyglass" / "common" / "real_table.py"
         real.parent.mkdir(parents=True, exist_ok=True)
@@ -3011,12 +2845,8 @@ def fixture_clear_caches_invalidates_index(src_root):
     contract — without the clear, a fresh scan against an updated
     source tree would return the stale prior result.
     """
-    import tempfile
-    import textwrap
-    from pathlib import Path as P
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = P(tmp_str)
+        tmp = Path(tmp_str)
         synth = tmp / "spyglass" / "fakepipe" / "main.py"
         synth.parent.mkdir(parents=True, exist_ok=True)
         synth.write_text(textwrap.dedent('''
@@ -3253,96 +3083,7 @@ def fixture_lazy_module_exports(src_root):
     return ok
 
 
-FIXTURES = [
-    fixture_spread_carries_foreign_fields,
-    fixture_explicit_selection_key_ok,
-    fixture_merge_session_filter_skips_sources,
-    fixture_merge_session_filter_in_a_variable,
-    fixture_merge_session_filter_ok_when_all_parts_have_field,
-    fixture_lazy_module_exports,
-    fixture_folded_description_measured_in_full,
-    fixture_single_line_description_still_measured,
-    fixture_multibyte_description_under_character_cap_passes,
-    fixture_description_over_character_cap_fails,
-    fixture_class_registry_picks_version_by_filename,
-    fixture_class_registry_uses_code_graph_index,
-    fixture_marker_hygiene_warnings,
-    fixture_resolve_insert_fields_propagates_version,
-    fixture_find_ambiguous_chain_version_mismatch,
-    fixture_placeholder_shadow_filtered,
-    fixture_clear_caches_invalidates_index,
-    fixture_index_scan_parses_projection_rename,
-    fixture_schema_resolution_fails_loud_on_ambiguity,
-    fixture_check_restriction_emits_ambiguity_warning,
-    fixture_resolve_table_fields_propagates_ambiguity_to_parents,
-    fixture_syntax_ellipsis_after_kwargs,
-    fixture_trailing_underscore_nwb,
-    fixture_skip_duplicates_raw_ingestion,
-    fixture_broken_anchor,
-    fixture_broken_file_link,
-    fixture_stale_prose_path,
-    fixture_glob_not_false_positive,
-    fixture_unresolved_uppercase_warns,
-    fixture_missing_notebook,
-    fixture_spyglassmixin_not_first,
-    fixture_spyglassmixin_ordering_ok,
-    fixture_merge_classmethod_discard,
-    fixture_merge_classmethod_correct_form_ok,
-    fixture_alias_import_resolves,
-    fixture_module_qualified_resolves,
-    fixture_alias_kwarg_validation,
-    fixture_binop_receiver_not_false_positive,
-    fixture_merge_classmethod_multiline,
-    fixture_required_claim_alternatives,
-    fixture_wrong_field_name_warns,
-    fixture_correct_field_name_no_warn,
-    fixture_merge_restriction_not_false_positive,
-    fixture_eval_hallucinated_method,
-    fixture_eval_citation_content_drift_warns,
-    fixture_eval_citation_lines_out_of_range,
-    fixture_eval_pr_citation_warns,
-    fixture_eval_prose_path_missing,
-    fixture_bogus_citation_line,
-    fixture_valid_citation_passes,
-    fixture_multi_line_citation,
-    fixture_harness_restores_collect_md_files,
-    fixture_dash_range_citation,
-    fixture_aliased_merge_classmethod_discard,
-    fixture_duplicated_block_across_files,
-    fixture_duplicated_within_file_ok,
-    fixture_shared_imports_not_dup,
-    fixture_insert1_wrong_pk_field,
-    fixture_insert1_extraneous_field,
-    fixture_insert1_proj_renamed_ok,
-    fixture_insert1_spread_kwargs,
-    fixture_insert_key_changed_after_assignment,
-    fixture_insert1_unknown_class,
-    fixture_insert1_diamond_projection,
-    fixture_singular_plural_hint_added,
-    fixture_partial_populate_pk_warns,
-    fixture_full_populate_pk_no_warn,
-    fixture_definition_divider_dashes_variants,
-    fixture_link_landing_positive,
-    fixture_link_landing_negative,
-    fixture_link_landing_bare_filename,
-    fixture_citation_content_direct_match,
-    fixture_citation_content_enclosing_def,
-    fixture_citation_content_stale,
-    fixture_pr_citation_in_prose_warns,
-    fixture_pr_citation_in_code_block_ok,
-    fixture_skip_methods_spyglass_subset_still_exists,
-    fixture_known_classes_eval_targets_registered,
-    fixture_merge_registry_baseline_passes,
-    fixture_merge_registry_source_addition_caught,
-    fixture_merge_registry_md_misclassification_caught,
-    fixture_merge_registry_inverse_misclassification_caught,
-    fixture_merge_registry_marker_missing_caught,
-    fixture_eval_bare_word_required_substring,
-    fixture_eval_known_class_not_flagged_as_bare,
-    fixture_eval_trailing_paren_required_substring,
-    fixture_eval_backtick_wrapped_required_substring,
-    fixture_eval_required_substrings_exempt_silences_warning,
-]
+FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
 def main():

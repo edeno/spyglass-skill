@@ -49,9 +49,6 @@ EVALS_DIR = REPO_ROOT / "evals"
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 import _index  # noqa: E402
 
-# No hardcoded default — use --spyglass-src or run from the repo root
-DEFAULT_SPYGLASS_SRC = None
-
 # Method-call and kwarg extraction go through `iter_python_blocks` →
 # `resolve_receiver` → `check_methods` / `check_kwargs`. AST-based so
 # aliased imports (`from spyglass.common import Session as Sess`) and
@@ -342,7 +339,7 @@ def resolve_receiver(call_node, alias_map):
     return None
 
 
-def parse_class_from_file(filepath, class_name, include_inherited=True):
+def parse_class_from_file(filepath, class_name):
     """Return ``{method_name: {params, has_kwargs, is_classmethod, is_staticmethod}}``
     for ``class_name`` defined at ``filepath``, or ``None`` if not found.
 
@@ -372,24 +369,23 @@ def parse_class_from_file(filepath, class_name, include_inherited=True):
     if rec is None:
         return None
     methods = {m.name: _method_spec_to_dict(m) for m in rec.methods}
-    if include_inherited:
-        # Walk MIXIN_REGISTRY so AnalysisMixin / IngestionMixin and any
-        # future entries are automatically inherited. _index.resolve_base
-        # would do this transitively from rec's own bases, but the
-        # validator's contract is "any registered Spyglass mixin's
-        # methods are considered available," not strictly "inherited via
-        # this class's MRO" — keeps the validator permissive in the
-        # face of mixin chains that haven't been fully registered yet.
-        for base_name, base_rel_path in _index.MIXIN_REGISTRY.items():
-            base_records = index.get(base_name, ())
-            base_rec = next(
-                (b for b in base_records if b.file == base_rel_path), None,
-            )
-            if base_rec is None:
-                continue
-            for m in base_rec.methods:
-                if m.name not in methods:
-                    methods[m.name] = _method_spec_to_dict(m)
+    # Walk MIXIN_REGISTRY so AnalysisMixin / IngestionMixin and any
+    # future entries are automatically inherited. _index.resolve_base
+    # would do this transitively from rec's own bases, but the
+    # validator's contract is "any registered Spyglass mixin's
+    # methods are considered available," not strictly "inherited via
+    # this class's MRO" — keeps the validator permissive in the
+    # face of mixin chains that haven't been fully registered yet.
+    for base_name, base_rel_path in _index.MIXIN_REGISTRY.items():
+        base_records = index.get(base_name, ())
+        base_rec = next(
+            (b for b in base_records if b.file == base_rel_path), None,
+        )
+        if base_rec is None:
+            continue
+        for m in base_rec.methods:
+            if m.name not in methods:
+                methods[m.name] = _method_spec_to_dict(m)
     return methods
 
 
@@ -482,18 +478,7 @@ def _is_lazy_export(filepath, source, name):
 
 def check_module_exports(src_root, module_path, names, results, location):
     """Check that a module exports the given names."""
-    parts = module_path.split(".")
-    # Try as module file, then as package __init__
-    candidates = [
-        src_root / "/".join(parts[:-1]) / f"{parts[-1]}.py",
-        src_root / "/".join(parts) / "__init__.py",
-    ]
-    mod_file = None
-    for c in candidates:
-        if c.exists():
-            mod_file = c
-            break
-
+    mod_file = _resolve_module_file(src_root, module_path)
     if mod_file is None:
         for name in names:
             if name and name.isidentifier():
@@ -560,50 +545,6 @@ def check_imports(src_root, results):
                                 f"{location}: import {alias.name} — "
                                 f"module not found"
                             )
-
-
-def discover_classes(src_root):
-    """Return ``(discovered, collisions)`` for top-level classes in
-    ``src_root``.
-
-    * ``discovered``: ``{class_name: repo-relative path}``. When a name
-      is declared in multiple files, the alphabetically-first path wins
-      — deterministic across machines and runs.
-    * ``collisions``: ``{class_name: [path1, path2, ...]}`` for names
-      declared in >1 file. The list includes the winner stored in
-      ``discovered``; ``collisions[name][0] == discovered[name]``.
-
-    Collisions are returned but not warned about here — the caller
-    scopes warnings to classes the skill actually references.
-
-    Nested parts (qualname like ``LFPOutput.LFPV1``) are intentionally
-    excluded; consumers reach those via the part lookup in
-    ``_index.scan``.
-    """
-    discovered = {}
-    collisions = {}
-    if not (src_root / "spyglass").is_dir():
-        return discovered, collisions
-    index = _index.scan(src_root)
-    for name, records in index.items():
-        # Filter out placeholder/shadow records (e.g. `custom_nwbfile.py`'s
-        # `AnalysisNwbfile` shadow with a "managed by SpyglassAnalysis"
-        # sentinel definition). Without this, real-vs-shadow pairs would
-        # be reported as multi-file collisions and the shadow's empty
-        # `methods` could shadow the real record on downstream lookups.
-        # Mirrors `code_graph.py`'s `_resolve_class` filter and
-        # `ClassIndex.schema_records`.
-        top_level = [
-            r for r in records
-            if r.qualname == name and not _index.is_placeholder(r)
-        ]
-        if not top_level:
-            continue
-        sorted_top = sorted(top_level, key=lambda r: r.file)
-        discovered[name] = sorted_top[0].file
-        if len(sorted_top) > 1:
-            collisions[name] = [r.file for r in sorted_top]
-    return discovered, collisions
 
 
 def clear_caches():
@@ -742,10 +683,8 @@ class _ClassRegistry:
       v1 ships and the skill serves both.
     """
 
-    def __init__(self, src_root, results):
+    def __init__(self, src_root):
         self.src_root = src_root
-        self.results = results
-        self.auto_registry, self.collisions = discover_classes(src_root)
         self._index = _index.scan(src_root)
         # Cache key includes version context so unversioned-union and
         # versioned-strict don't collide.
@@ -798,17 +737,6 @@ class _ClassRegistry:
                 union.update(parsed)
         self._cache[cache_key] = union if union else None
         return self._cache[cache_key]
-
-    def report_referenced_collisions(self):
-        """Method-side multi-version references are intentionally permissive
-        (union semantics — a method valid on any version is valid in
-        unversioned prose). The fail-loud signal lives on the SCHEMA
-        side, where ``check_restriction_fields`` and
-        ``check_insert_key_shape`` warn explicitly when an ambiguous
-        ``Class & {field: ...}`` or ``Class.insert(...)`` mention can't
-        be resolved to a single version's schema. Method-side noise
-        would just duplicate that signal at coarser granularity."""
-        return  # intentional no-op; schema-side handles the fail-loud
 
 
 def _classify_method_call(
@@ -876,6 +804,26 @@ def _classify_method_call(
         results.ok(f"{location}: {class_name}.{method_name}() valid")
 
 
+def _iter_method_calls():
+    """Yield each `Class.method(...)` / `Class().method(...)` call in the
+    skill's Python blocks, as ``(md_file, block_start, tree, alias_map, node,
+    resolved)``; ``resolved`` comes from resolve_receiver.
+
+    Calls whose receiver isn't a class name (a restriction, a lowercase
+    variable, a complex expression) are left out.
+    """
+    for md_file in collect_md_files():
+        for block_start, tree in iter_python_blocks(md_file):
+            alias_map = build_alias_map(tree)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(
+                    node.func, ast.Attribute
+                ):
+                    resolved = resolve_receiver(node, alias_map)
+                    if resolved is not None:
+                        yield md_file, block_start, tree, alias_map, node, resolved
+
+
 def check_methods(src_root, results, registry=None):
     """Check that documented method calls reference real methods.
 
@@ -885,32 +833,16 @@ def check_methods(src_root, results, registry=None):
     check_evals_content can share it.
     """
     if registry is None:
-        registry = _ClassRegistry(src_root, results)
+        registry = _ClassRegistry(src_root)
 
-    for md_file in collect_md_files():
-        for block_start, tree in iter_python_blocks(md_file):
-            alias_map = build_alias_map(tree)
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                if not isinstance(node.func, ast.Attribute):
-                    continue
-                method_name = node.func.attr
-                if method_name in SKIP_METHODS or method_name.startswith("_"):
-                    continue
-
-                resolved = resolve_receiver(node, alias_map)
-                if resolved is None:
-                    # Unresolvable receiver (BinOp restriction, lowercase var,
-                    # complex expression). Match prior regex behavior: skip.
-                    continue
-                class_name, instance_call, call_line = resolved
-                line_num = block_start + call_line - 1
-                location = f"{md_file.name}:{line_num}"
-                _classify_method_call(
-                    class_name, method_name, instance_call,
-                    registry, results, location,
-                )
+    for md_file, block_start, _tree, _aliases, node, resolved in _iter_method_calls():
+        class_name, instance_call, call_line = resolved
+        line_num = block_start + call_line - 1
+        location = f"{md_file.name}:{line_num}"
+        _classify_method_call(
+            class_name, node.func.attr, instance_call,
+            registry, results, location,
+        )
 
 
 def check_kwargs(src_root, results, registry=None):
@@ -921,57 +853,41 @@ def check_kwargs(src_root, results, registry=None):
     with a regex.
     """
     if registry is None:
-        registry = _ClassRegistry(src_root, results)
+        registry = _ClassRegistry(src_root)
 
-    def get_class_methods(class_name):
-        return registry.methods(class_name)
+    for md_file, block_start, _tree, _aliases, node, resolved in _iter_method_calls():
+        method_name = node.func.attr
+        if method_name in SKIP_METHODS or method_name.startswith("_"):
+            continue
+        class_name, _, call_line = resolved
+        line_num = block_start + call_line - 1
+        location = f"{md_file.name}:{line_num}"
 
-    for md_file in collect_md_files():
-        for block_start, tree in iter_python_blocks(md_file):
-            alias_map = build_alias_map(tree)
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                if not isinstance(node.func, ast.Attribute):
-                    continue
-                method_name = node.func.attr
-                if method_name in SKIP_METHODS:
-                    continue
-                if method_name.startswith("_"):
-                    continue
+        methods = registry.methods(class_name)
+        if methods is None or method_name not in methods:
+            continue  # method existence handled by check_methods
 
-                resolved = resolve_receiver(node, alias_map)
-                if resolved is None:
-                    continue
-                class_name, _, call_line = resolved
-                line_num = block_start + call_line - 1
-                location = f"{md_file.name}:{line_num}"
-
-                methods = get_class_methods(class_name)
-                if methods is None or method_name not in methods:
-                    continue  # method existence handled by check_methods
-
-                method_info = methods[method_name]
-                for kw in node.keywords:
-                    if kw.arg is None:  # **kwargs unpacking
-                        continue
-                    if kw.arg in SKIP_KWARGS:
-                        continue
-                    if (
-                        kw.arg in method_info["params"]
-                        or method_info["has_kwargs"]
-                    ):
-                        results.ok(
-                            f"{location}: "
-                            f"{class_name}.{method_name}({kw.arg}=) valid"
-                        )
-                    else:
-                        results.fail(
-                            f"{location}: "
-                            f"{class_name}.{method_name}() has no parameter "
-                            f"'{kw.arg}' "
-                            f"(has: {method_info['params']})"
-                        )
+        method_info = methods[method_name]
+        for kw in node.keywords:
+            if kw.arg is None:  # **kwargs unpacking
+                continue
+            if kw.arg in SKIP_KWARGS:
+                continue
+            if (
+                kw.arg in method_info["params"]
+                or method_info["has_kwargs"]
+            ):
+                results.ok(
+                    f"{location}: "
+                    f"{class_name}.{method_name}({kw.arg}=) valid"
+                )
+            else:
+                results.fail(
+                    f"{location}: "
+                    f"{class_name}.{method_name}() has no parameter "
+                    f"'{kw.arg}' "
+                    f"(has: {method_info['params']})"
+                )
 
 
 def _extract_arg_list(line, open_paren_idx):
@@ -1052,7 +968,7 @@ def check_restriction_fields(src_root, results):
                 # which we can't cheaply resolve statically. Skip to avoid
                 # false positives on the canonical
                 # `(PositionOutput & {"nwb_file_name": f})` pattern.
-                if canonical in MERGE_TABLE_CLASSES:
+                if canonical in MERGE_MASTERS:
                     continue
                 fields = idx.fields_for(canonical, file_version)
                 if fields is None:
@@ -1259,52 +1175,45 @@ def check_merge_session_filters(src_root, results):
     source table's own primary key, so ``nwb_file_name`` never reaches them.
     """
     idx = _index.scan(src_root)
-    for md_file in collect_md_files():
-        for block_start, tree in iter_python_blocks(md_file):
-            alias_map = build_alias_map(tree)
-            for node in ast.walk(tree):
-                if not (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in ("merge_restrict", "merge_get_part")
-                ):
-                    continue
-                resolved = resolve_receiver(node, alias_map)
-                if resolved is None or resolved[0] not in MERGE_MASTERS:
-                    continue
-                args = node.args[:1] + [
-                    k.value for k in node.keywords if k.arg == "restriction"
-                ]
-                if not args:
-                    continue
-                if isinstance(args[0], ast.Name):
-                    keys = _spread_keys(
-                        ast.Dict(keys=[None], values=[args[0]]),
-                        tree, node.lineno, alias_map, idx, None,
-                    ) or set()
-                elif isinstance(args[0], ast.Dict):
-                    keys = {
-                        k.value for k in args[0].keys if isinstance(k, ast.Constant)
-                    }
-                else:
-                    continue
-                if keys - _SESSION_FIELDS:
-                    continue  # narrowed to one pipeline on purpose
-                fields = keys
-                master = resolved[0]
-                skipped = []
-                for rec in idx.schema_records(master):
-                    for part in (p.rsplit(".", 1)[-1] for p in rec.parts):
-                        part_fields = idx.fields_for(f"{master}.{part}")
-                        if part_fields is not None and fields - part_fields:
-                            skipped.append(part)
-                if fields and skipped:
-                    results.warn(
-                        f"{md_file.name}:{block_start + resolved[2] - 1}: "
-                        f"{master}.{node.func.attr}({sorted(fields)}) silently "
-                        f"skips {sorted(skipped)}, which lack those fields — "
-                        f"resolve through the source pipeline instead"
-                    )
+    for md_file, block_start, tree, alias_map, node, resolved in _iter_method_calls():
+        if (
+            node.func.attr not in ("merge_restrict", "merge_get_part")
+            or resolved[0] not in MERGE_MASTERS
+        ):
+            continue
+        args = node.args[:1] + [
+            k.value for k in node.keywords if k.arg == "restriction"
+        ]
+        if not args:
+            continue
+        if isinstance(args[0], ast.Name):
+            keys = _spread_keys(
+                ast.Dict(keys=[None], values=[args[0]]),
+                tree, node.lineno, alias_map, idx, None,
+            ) or set()
+        elif isinstance(args[0], ast.Dict):
+            keys = {
+                k.value for k in args[0].keys if isinstance(k, ast.Constant)
+            }
+        else:
+            continue
+        if keys - _SESSION_FIELDS:
+            continue  # narrowed to one pipeline on purpose
+        fields = keys
+        master = resolved[0]
+        skipped = []
+        for rec in idx.schema_records(master):
+            for part in (p.rsplit(".", 1)[-1] for p in rec.parts):
+                part_fields = idx.fields_for(f"{master}.{part}")
+                if part_fields is not None and fields - part_fields:
+                    skipped.append(part)
+        if fields and skipped:
+            results.warn(
+                f"{md_file.name}:{block_start + resolved[2] - 1}: "
+                f"{master}.{node.func.attr}({sorted(fields)}) silently "
+                f"skips {sorted(skipped)}, which lack those fields — "
+                f"resolve through the source pipeline instead"
+            )
 
 
 def check_insert_key_shape(src_root, results):
@@ -1468,19 +1377,6 @@ def check_insert_key_shape(src_root, results):
                                 )
 
 
-# Pattern for `class Foo(_Merge, ...)` — the canonical shape for Spyglass
-# merge masters. Tolerates whitespace and additional base classes. Does NOT
-# match `class Foo(Merge, ...)` because merge_masters uniformly use the
-# `_Merge` alias; if upstream changes that convention we'll see both
-# directions fail in check_merge_registry and can update intentionally.
-# Assumes `_Merge` is the FIRST base class — the invariant holds across
-# all current Spyglass merge files. A future `class Foo(SpyglassMixin,
-# _Merge, ...)` would silently evade this regex; if that style lands
-# upstream the check_merge_registry failure mode is a spurious "merge
-# master in MERGE_MASTERS but not in source" and the fix is to broaden
-# the pattern.
-_MERGE_SUBCLASS_RE = re.compile(r"^class\s+(\w+)\s*\(\s*_Merge\s*[,)]", re.M)
-
 # Pattern for `_Merge` imports so we can confirm the alias resolves before
 # scanning for subclasses. If upstream drops the alias entirely the grep
 # returns nothing and the subsequent mismatch is the correct failure shape.
@@ -1488,24 +1384,13 @@ _MERGE_ALIAS_ASSIGN_RE = re.compile(r"^_Merge\s*=\s*Merge\b", re.M)
 
 
 def _discover_merge_masters_in_source(src_root):
-    """Return the set of class names that inherit `_Merge` in Spyglass source.
-
-    Scans every .py file under src_root/spyglass/. Uses a regex on the
-    `class Foo(_Merge, ...)` shape rather than AST parsing — this is
-    stable across Spyglass versions (the pattern hasn't changed in years)
-    and avoids paying ast.parse cost on every src file. The regex is
-    anchored at line start with MULTILINE so nested/sample code in
-    docstrings doesn't produce false positives.
-    """
-    found = set()
-    for py in (src_root / "spyglass").rglob("*.py"):
-        try:
-            text = py.read_text()
-        except (OSError, UnicodeDecodeError):
-            continue
-        for m in _MERGE_SUBCLASS_RE.finditer(text):
-            found.add(m.group(1))
-    return found
+    """Return the set of class names that inherit `_Merge` in Spyglass source."""
+    return {
+        rec.name
+        for records in _index.scan(src_root).values()
+        for rec in records
+        if _index.MERGE_BASE_NAMES.intersection(rec.bases)
+    }
 
 
 def _parse_merge_registry_from_markdown():
@@ -1837,18 +1722,26 @@ def _strip_fenced_blocks(content):
 PR_CITATION_PATTERN = re.compile(r"\bPR\s+#\d+\b")
 
 
-def _scan_pr_citations_in_text(text, location, results):
-    """Shared body: warn on PR #nnn citations in `text`. Used by both
-    the markdown variant (check_no_pr_citations) and the evals variant
-    (check_eval_no_pr_citations)."""
-    for m in PR_CITATION_PATTERN.finditer(text):
-        results.warn(
-            f"{location}: avoid `{m.group(0)}` in prose — "
-            f"cite current source state (e.g. 'current pyproject.toml pins "
-            f"X, earlier releases pinned Y') rather than PR history; PR "
-            f"numbers are frozen in time and prior audits twice reversed "
-            f"the direction of a PR narrative"
-        )
+def _prose_matches(pattern, results, skip_code=False):
+    """Yield ``(location, text, match)`` for ``pattern`` in the markdown files
+    and in the evals' expected_output and behavioral_checks.
+
+    ``skip_code`` leaves out fenced blocks. Required and forbidden substrings
+    are not prose.
+    """
+    for md_file in collect_md_files():
+        text = md_file.read_text()
+        if skip_code:
+            text = _strip_fenced_blocks(text)
+        for m in pattern.finditer(text):
+            line_num = text[: m.start()].count("\n") + 1
+            yield f"{md_file.name}:{line_num}", text, m
+    for entry in _load_evals_for_check(results):
+        parts = [entry.get("expected_output", "") or ""]
+        parts.extend(entry.get("assertions", {}).get("behavioral_checks", []) or [])
+        text = "\n\n".join(p for p in parts if isinstance(p, str))
+        for m in pattern.finditer(text):
+            yield f"evals.json[id={entry.get('id', '?')}]", text, m
 
 
 def check_no_pr_citations(results: ValidationResult):
@@ -1857,33 +1750,16 @@ def check_no_pr_citations(results: ValidationResult):
     Code blocks are stripped before scanning so example comments don't
     trigger. SKILL.md and every reference .md are scanned.
     """
-    for md_file in collect_md_files():
-        content = md_file.read_text()
-        prose = _strip_fenced_blocks(content)
-        for m in PR_CITATION_PATTERN.finditer(prose):
-            line_num = prose[: m.start()].count("\n") + 1
-            location = f"{md_file.name}:{line_num}"
-            # Single-citation slice keeps the message format consistent
-            _scan_pr_citations_in_text(m.group(0), location, results)
-
-
-def check_eval_no_pr_citations(results: ValidationResult):
-    """Warn on `PR #nnn` citations in evals.json prose.
-
-    Same rationale as check_no_pr_citations — reference current source
-    state instead of in-flight PR numbers. The round-3 plan caught 5
-    of these in evals.json by hand (`Step 13`); this check makes the
-    sweep automatic.
-    """
-    for eval_entry in _load_evals_for_check(results):
-        eval_id = eval_entry.get("id", "?")
-        location = f"evals.json[id={eval_id}]"
-        parts = [eval_entry.get("expected_output", "") or ""]
-        parts.extend(
-            eval_entry.get("assertions", {}).get("behavioral_checks", []) or []
+    for location, _text, m in _prose_matches(
+        PR_CITATION_PATTERN, results, skip_code=True
+    ):
+        results.warn(
+            f"{location}: avoid `{m.group(0)}` in prose — "
+            f"cite current source state (e.g. 'current pyproject.toml pins "
+            f"X, earlier releases pinned Y') rather than PR history; PR "
+            f"numbers are frozen in time and prior audits twice reversed "
+            f"the direction of a PR narrative"
         )
-        text = "\n\n".join(p for p in parts if isinstance(p, str))
-        _scan_pr_citations_in_text(text, location, results)
 
 
 # Duplication detector: 5-line rolling window over stripped, non-import,
@@ -2202,17 +2078,23 @@ def _identifier_candidates(ident):
         yield ident.rsplit(".", 1)[-1]
 
 
-def _scan_citation_content_in_text(
-    text, location, src_root, bare_to_path, results,
-):
-    """Scan `text` for `file.py:N` citations and warn on identifier drift.
+def check_citation_content(src_root, results: ValidationResult):
+    """Warn when a `file.py:N` prose citation's cited line range doesn't
+    contain the identifier mentioned in the preceding backticks.
 
-    Shared body for `check_citation_content` (markdown files) and
-    `check_eval_citation_content` (evals.json prose) so the heuristic
-    stays in one place. `location` prefixes any emitted message — for
-    markdown that's the file name; for evals it's `evals.json[id=N]`.
+    Complement to check_citation_lines, which only verifies N is in range.
+    This check verifies that line N (±8, to tolerate decorators, blank lines,
+    and docstrings) *contains* the symbol the prose says is there.
+
+    Heuristic. Skips citations without a backtick identifier in the 120
+    preceding characters, bare-filename citations that resolve to multiple
+    files (ambiguous), and generic identifiers like `self`/`cls`/`key`.
     """
-    for m in _CITATION_CONTENT_PATTERN.finditer(text):
+    bare_to_path = {}
+    for p in src_root.rglob("*.py"):
+        bare_to_path.setdefault(p.name, []).append(p)
+
+    for location, text, m in _prose_matches(_CITATION_CONTENT_PATTERN, results):
         path_s = m.group("path")
         lines_s = m.group("lines")
 
@@ -2256,69 +2138,6 @@ def _scan_citation_content_in_text(
                 f"within ±8 lines or inside the enclosing def/class — "
                 f"citation may be stale"
             )
-
-
-def check_citation_content(src_root, results: ValidationResult):
-    """Warn when a `file.py:N` prose citation's cited line range doesn't
-    contain the identifier mentioned in the preceding backticks.
-
-    Complement to check_citation_lines, which only verifies N is in range.
-    This check verifies that line N (±8, to tolerate decorators, blank lines,
-    and docstrings) *contains* the symbol the prose says is there.
-
-    Heuristic. Skips citations without a backtick identifier in the 120
-    preceding characters, bare-filename citations that resolve to multiple
-    files (ambiguous), and generic identifiers like `self`/`cls`/`key`.
-    """
-    # Build a bare-filename -> absolute-path map once. Ambiguous names
-    # (same filename in multiple dirs) are dropped from the map.
-    bare_to_path = {}
-    for p in src_root.rglob("*.py"):
-        bare_to_path.setdefault(p.name, []).append(p)
-
-    for md_file in collect_md_files():
-        content = md_file.read_text()
-        # Per-citation md-line numbering: we recompute on the fly inside
-        # the helper-friendly variant by re-locating the match offset.
-        for m in _CITATION_CONTENT_PATTERN.finditer(content):
-            md_line_num = content[:m.start()].count("\n") + 1
-            location = f"{md_file.name}:{md_line_num}"
-            # Run the shared helper on a single-citation slice. The helper
-            # re-finds the citation, but that's cheap and keeps the call
-            # path uniform with the eval entry point below.
-            _scan_citation_content_in_text(
-                content[max(0, m.start() - 200):m.end() + 1],
-                location, src_root, bare_to_path, results,
-            )
-
-
-def check_eval_citation_content(src_root, results: ValidationResult):
-    """Same drift check as check_citation_content, but over evals.json
-    expected_output and behavioral_checks.
-
-    The reference-only scope of check_citation_content was missing
-    eval-prose citations like 'position_merge.py:16 (registers ...)'
-    where the named identifier sits at line 15, not 16 — caught by code
-    review instead of CI.
-    """
-    bare_to_path = {}
-    for p in src_root.rglob("*.py"):
-        bare_to_path.setdefault(p.name, []).append(p)
-
-    for eval_entry in _load_evals_for_check(results):
-        eval_id = eval_entry.get("id", "?")
-        location = f"evals.json[id={eval_id}]"
-        # Concatenate the prose fields with separators so the helper's
-        # 120-char preceding-identifier window doesn't accidentally cross
-        # a field boundary. Citations live in expected_output and
-        # behavioral_checks; required/forbidden substrings are wrong-by-
-        # design or substring-only and don't carry citations.
-        parts = [eval_entry.get("expected_output", "") or ""]
-        parts.extend(eval_entry.get("assertions", {}).get("behavioral_checks", []) or [])
-        text = "\n\n".join(p for p in parts if isinstance(p, str))
-        _scan_citation_content_in_text(
-            text, location, src_root, bare_to_path, results,
-        )
 
 
 def _citation_matches_identifier(all_lines, lo, hi, ident):
@@ -2426,32 +2245,6 @@ PROSE_PATH_PATTERN = re.compile(
 )
 
 
-def _scan_prose_paths_in_text(text, location_prefix, src_root, results, seen):
-    """Shared body: scan `text` for `src/spyglass/...` paths and verify
-    each exists under the Spyglass repo. `seen` is the dedup set
-    (location_prefix, path) shared across the calling loop. Used by both
-    the markdown variant (check_prose_paths) and evals variant
-    (check_eval_prose_paths)."""
-    repo_root = src_root.parent
-    for m in PROSE_PATH_PATTERN.finditer(text):
-        raw = m.group("p")
-        path = raw.rstrip(".,:;)")
-        key = (location_prefix, path)
-        if key in seen:
-            continue
-        seen.add(key)
-        if "*" in path:
-            continue
-        target = repo_root / path
-        if target.exists():
-            results.ok(f"path: {location_prefix} -> {path} exists")
-        else:
-            results.fail(
-                f"{location_prefix}: referenced path '{path}' does not "
-                f"exist under {repo_root}"
-            )
-
-
 def check_prose_paths(src_root, results: ValidationResult):
     """Verify that repo paths mentioned in prose actually exist.
 
@@ -2461,38 +2254,24 @@ def check_prose_paths(src_root, results: ValidationResult):
     root (one level above --spyglass-src).
     """
     seen = set()
-    for md_file in collect_md_files():
-        content = md_file.read_text()
-        # Per-match line numbering: scan the same regex here to compute
-        # md_line_num for the location prefix, then hand each citation
-        # to the helper as a single-match slice.
-        for m in PROSE_PATH_PATTERN.finditer(content):
-            line_num = content[: m.start()].count("\n") + 1
-            location = f"{md_file.name}:{line_num}"
-            _scan_prose_paths_in_text(
-                content[m.start():m.end() + 1],
-                location, src_root, results, seen,
+    repo_root = src_root.parent
+    for location, _text, m in _prose_matches(PROSE_PATH_PATTERN, results):
+        raw = m.group("p")
+        path = raw.rstrip(".,:;)")
+        key = (location, path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if "*" in path:
+            continue
+        target = repo_root / path
+        if target.exists():
+            results.ok(f"path: {location} -> {path} exists")
+        else:
+            results.fail(
+                f"{location}: referenced path '{path}' does not "
+                f"exist under {repo_root}"
             )
-
-
-def check_eval_prose_paths(src_root, results: ValidationResult):
-    """Verify that repo paths mentioned in evals.json prose actually
-    exist under the Spyglass repo. Same rationale as check_prose_paths.
-
-    Evals carry many `src/spyglass/...` citations alongside the eval's
-    expected_output — a path that has rotted away upstream points the
-    grader's response at fiction. Catch the rot at validation time.
-    """
-    seen = set()
-    for eval_entry in _load_evals_for_check(results):
-        eval_id = eval_entry.get("id", "?")
-        location = f"evals.json[id={eval_id}]"
-        parts = [eval_entry.get("expected_output", "") or ""]
-        parts.extend(
-            eval_entry.get("assertions", {}).get("behavioral_checks", []) or []
-        )
-        text = "\n\n".join(p for p in parts if isinstance(p, str))
-        _scan_prose_paths_in_text(text, location, src_root, results, seen)
 
 
 # Notebook filename pattern: `NN_Word_Word.py`. The prefix number and
@@ -2536,12 +2315,18 @@ def _parse_cited_lines(expr):
     return out
 
 
-def _scan_citation_lines_in_text(text, location, src_root, results):
-    """Shared body: verify each `file.py:N` citation in `text` points
-    at a line that exists in the cited file. Used by both the markdown
-    variant (check_citation_lines) and the evals variant
-    (check_eval_citation_lines)."""
-    for m in PROSE_CITATION_PATTERN.finditer(text):
+def check_citation_lines(src_root, results: ValidationResult):
+    """Verify that `file.py:N[, M][, A-B]` citations in prose point at real lines.
+
+    Catches stale citations after refactors: if the skill says
+    `dj_merge_tables.py:499, 505` but the file has been truncated or
+    rewritten, the citations no longer land on relevant code. Supports
+    comma lists and dash ranges — for ranges, both endpoints are checked
+    (the classic failure mode is an upper bound that rotted past EOF).
+    Semantic accuracy (does line N contain the claimed symbol) is still
+    out of scope; bounds only.
+    """
+    for location, _text, m in _prose_matches(PROSE_CITATION_PATTERN, results):
         path = m.group("path")
         lines_str = m.group("lines")
         target = src_root.parent / path
@@ -2563,50 +2348,6 @@ def _scan_citation_lines_in_text(text, location, src_root, results):
             results.ok(
                 f"{location}: citation '{path}:{lines_str}' in range"
             )
-
-
-def check_citation_lines(src_root, results: ValidationResult):
-    """Verify that `file.py:N[, M][, A-B]` citations in prose point at real lines.
-
-    Catches stale citations after refactors: if the skill says
-    `dj_merge_tables.py:499, 505` but the file has been truncated or
-    rewritten, the citations no longer land on relevant code. Supports
-    comma lists and dash ranges — for ranges, both endpoints are checked
-    (the classic failure mode is an upper bound that rotted past EOF).
-    Semantic accuracy (does line N contain the claimed symbol) is still
-    out of scope; bounds only.
-    """
-    for md_file in collect_md_files():
-        content = md_file.read_text()
-        for m in PROSE_CITATION_PATTERN.finditer(content):
-            md_line_num = content[: m.start()].count("\n") + 1
-            location = f"{md_file.name}:{md_line_num}"
-            # Hand the helper a single-match slice so it scans only this
-            # citation and emits with the right md location label.
-            _scan_citation_lines_in_text(
-                content[m.start():m.end() + 1],
-                location, src_root, results,
-            )
-
-
-def check_eval_citation_lines(src_root, results: ValidationResult):
-    """Verify that `file.py:N` citations in evals.json prose point at
-    real lines. Same rationale as check_citation_lines but scoped to
-    eval expected_output / behavioral_checks.
-
-    Out-of-range citations are a `fail` (not a warn) because they
-    name a line that physically does not exist in the file — the grader
-    response would be pointing at fiction.
-    """
-    for eval_entry in _load_evals_for_check(results):
-        eval_id = eval_entry.get("id", "?")
-        location = f"evals.json[id={eval_id}]"
-        parts = [eval_entry.get("expected_output", "") or ""]
-        parts.extend(
-            eval_entry.get("assertions", {}).get("behavioral_checks", []) or []
-        )
-        text = "\n\n".join(p for p in parts if isinstance(p, str))
-        _scan_citation_lines_in_text(text, location, src_root, results)
 
 
 # Pattern matches `ClassName.method(` or `ClassName().method(` appearing in
@@ -2713,7 +2454,7 @@ def check_eval_required_substring_hygiene(
     the substring discriminates despite being bare.
     """
     if registry is None:
-        registry = _ClassRegistry(src_root, results)
+        registry = _ClassRegistry(src_root)
     for eval_entry in _load_evals_for_check(results):
         eid = eval_entry.get("id", "?")
         a = eval_entry.get("assertions", {}) or {}
@@ -2780,7 +2521,7 @@ def check_evals_content(src_root, results: ValidationResult, registry=None):
     otherwise trigger false positives on `Uses .fetch()` constructs.
     """
     if registry is None:
-        registry = _ClassRegistry(src_root, results)
+        registry = _ClassRegistry(src_root)
 
     for eval_entry in _load_evals_for_check(results, fail_on_parse=True):
         eval_id = eval_entry.get("id", "?")
@@ -2969,11 +2710,6 @@ MERGE_CLASSMETHODS = frozenset({
     "merge_get_part", "merge_get_parent", "merge_view", "merge_html",
 })
 
-MERGE_TABLE_CLASSES = frozenset({
-    "PositionOutput", "LFPOutput", "SpikeSortingOutput",
-    "DecodingOutput", "LinearizedPositionOutput",
-})
-
 
 def _iter_merge_classmethod_discard(body):
     """Yield (offset, desc) for each `(MergeTable & ...).merge_method()`.
@@ -3026,7 +2762,7 @@ def _iter_merge_classmethod_discard(body):
         # Bare class: `PositionOutput & key` or `PO & key` (PO aliased)
         if isinstance(left, ast.Name):
             canonical = resolve(left.id)
-            if canonical in MERGE_TABLE_CLASSES:
+            if canonical in MERGE_MASTERS:
                 yield (
                     offset_of(node),
                     f"({left.id} & ...).{node.func.attr}(...)",
@@ -3034,19 +2770,17 @@ def _iter_merge_classmethod_discard(body):
         # Instance form: `PositionOutput() & key` or `PO() & key`
         elif isinstance(left, ast.Call) and isinstance(left.func, ast.Name):
             canonical = resolve(left.func.id)
-            if canonical in MERGE_TABLE_CLASSES:
+            if canonical in MERGE_MASTERS:
                 yield (
                     offset_of(node),
                     f"({left.func.id}() & ...).{node.func.attr}(...)",
                 )
 
 
-# Each anti-pattern: (rule_id, description, matcher_fn, scope).
-# matcher_fn(body_or_content) -> iterator of (start_offset, matched_repr).
-# scope="code": run matcher on ```python block bodies only.
-# scope="any": run matcher on the full markdown (prose + code). Avoid this
-#   scope when the skill prose legitimately quotes the pattern to warn
-#   against it — use scope="code" instead, which is the default.
+# Each anti-pattern: (rule_id, description, matcher_fn).
+# matcher_fn(body) -> iterator of (start_offset, matched_repr), run on the
+# bodies of ```python blocks only, because the prose quotes some of these
+# patterns to warn against them.
 #
 # Note: these matchers are deliberately structural (find `insert_sessions(`
 # then inspect balanced args) rather than one flat regex. A flat regex
@@ -3061,7 +2795,6 @@ ANTI_PATTERNS = [
             for start, args in _iter_insert_sessions_calls(body)
             if re.search(r'["\'][^"\']*_\.nwb["\']', args)
         ],
-        "code",
     ),
     (
         "skip-duplicates-raw-ingestion",
@@ -3072,7 +2805,6 @@ ANTI_PATTERNS = [
             for start, args in _iter_insert_sessions_calls(body)
             if re.search(r"skip_duplicates\s*=\s*True", args)
         ],
-        "code",
     ),
     (
         "merge-classmethod-discard",
@@ -3087,7 +2819,6 @@ ANTI_PATTERNS = [
         # comments don't appear in the AST so no explicit comment filter
         # is needed.
         lambda body: list(_iter_merge_classmethod_discard(body)),
-        "code",
     ),
     (
         "spyglassmixin-not-first",
@@ -3109,7 +2840,6 @@ ANTI_PATTERNS = [
                 body,
             )
         ],
-        "code",
     ),
 ]
 
@@ -3121,29 +2851,18 @@ def check_anti_patterns(results: ValidationResult):
     makes sure no code example slips past and contradicts the guidance.
     """
     for md_file in collect_md_files():
-        content = md_file.read_text()
-        # Precompute code-block spans so we can scope checks to code only
         code_bodies = [
             (start, body)
-            for start, lang, body in extract_fenced_blocks(content)
+            for start, lang, body in extract_fenced_blocks(md_file.read_text())
             if lang == "python"
         ]
-        for rule_id, description, matcher, scope in ANTI_PATTERNS:
+        for rule_id, description, matcher in ANTI_PATTERNS:
             matched = False
-            if scope == "code":
-                for start_line, body in code_bodies:
-                    for offset_pos, _text in matcher(body):
-                        line_offset = body[:offset_pos].count("\n")
-                        results.fail(
-                            f"{md_file.name}:{start_line + line_offset}: "
-                            f"anti-pattern[{rule_id}]: {description}"
-                        )
-                        matched = True
-            elif scope == "any":
-                for offset_pos, _text in matcher(content):
-                    line_num = content[:offset_pos].count("\n") + 1
+            for start_line, body in code_bodies:
+                for offset_pos, _text in matcher(body):
+                    line_offset = body[:offset_pos].count("\n")
                     results.fail(
-                        f"{md_file.name}:{line_num}: "
+                        f"{md_file.name}:{start_line + line_offset}: "
                         f"anti-pattern[{rule_id}]: {description}"
                     )
                     matched = True
@@ -3367,7 +3086,7 @@ def main():
     check_imports(src_root, results)
 
     # Build the class registry once and share it across method + kwarg checks
-    registry = _ClassRegistry(src_root, results)
+    registry = _ClassRegistry(src_root)
 
     print("[2/21] Checking method references...")
     check_methods(src_root, results, registry=registry)
@@ -3386,7 +3105,6 @@ def main():
 
     print("[7/21] Verifying prose path references exist in repo...")
     check_prose_paths(src_root, results)
-    check_eval_prose_paths(src_root, results)
 
     print("[8/21] Verifying notebook names exist in repo...")
     check_notebook_names(src_root, results)
@@ -3402,14 +3120,12 @@ def main():
 
     print("[12/21] Verifying citation line numbers are in range...")
     check_citation_lines(src_root, results)
-    check_eval_citation_lines(src_root, results)
 
     print("[13/21] Scanning evals.json for hallucinated class/method refs...")
     check_evals_content(src_root, results, registry=registry)
 
     print("[14/21] Scanning prose for banned PR-number citations...")
     check_no_pr_citations(results)
-    check_eval_no_pr_citations(results)
 
     print("[15/21] Enforcing reference-file and section size budgets...")
     check_section_budgets(results)
@@ -3419,7 +3135,6 @@ def main():
 
     print("[17/21] Verifying citation lines contain cited identifiers...")
     check_citation_content(src_root, results)
-    check_eval_citation_content(src_root, results)
 
     print("[18/21] Detecting duplicated code blocks across references...")
     check_duplicated_blocks(results)
@@ -3434,9 +3149,6 @@ def main():
     print("[21/21] Checking eval required_substring hygiene (bare-word / literal-format)...")
     check_eval_required_substring_hygiene(src_root, results, registry=registry)
 
-
-    # Intentional no-op; see report_referenced_collisions docstring.
-    registry.report_referenced_collisions()
 
     # Report
     print("\n" + "=" * 60)
