@@ -98,16 +98,18 @@ Compare the counts with what the file should contain. `Session.Experimenter` mat
 
 ## Re-ingesting a File
 
-`reinsert=True` deletes the `Nwbfile` row **without asking**, then ingests again. The delete cascades to everything computed from the session, in every pipeline and for every user, and removes unused tracked files from disk. Treat it as a session-wide delete:
+Re-ingesting means deleting the `Nwbfile` row first. That cascades to everything computed from the session, in every pipeline and for every user, and removes unused tracked files from disk. `insert_sessions(..., reinsert=True)` does it **without asking** or comparing it with a preview, so delete the session yourself:
 
 1. **Inspect.** If the file was corrected, check that the correction is in the original file, not the `_` copy, which gets overwritten. [Import the merge masters](merge_methods.md#import-merge-masters-before-cascade-deleting-upstream-keys) so the permission check can run, and stay in that Python session. Then count what depends on the session, as in [destructive_operations.md § Required workflow](destructive_operations.md#required-workflow), with `Nwbfile() & {"nwb_file_name": nwb_copy_file_name}` as the target. That workflow also lists the files that would be removed.
 
 2. **Show** the user the counts and files, and say that sorting, curation, and decoding results for the session will be lost.
 3. **Wait for a clear yes** to this specific call.
-4. **Run it:**
+4. **Run it.** `checked_delete` is defined in that workflow. If it stops, nothing was deleted; follow the advice there.
 
     ```python
-    sgi.insert_sessions("my_session.nwb", reinsert=True)
+    checked_delete(target, preview)
+    # only after the delete was committed:
+    sgi.insert_sessions("my_session.nwb")
     ```
 
 5. **Verify** with the counts above.

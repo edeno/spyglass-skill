@@ -188,7 +188,8 @@ keys and no `merge_*` methods:
 Spyglass checks permissions through its own table graph, which only knows
 imported classes, and `spyglass.common` does not import the merge masters.
 **The delete itself reaches every dependent table in the database, imported or
-not**, so a missing import protects nothing. Deleting from `Nwbfile`,
+not**, so a missing import protects nothing. (It can still
+[leave merge entries behind](destructive_operations.md#two-sources-in-one-merge-table).) Deleting from `Nwbfile`,
 `Session` or `IntervalList` without them can raise `NetworkXError: The node ...
 is not in the digraph` or `ValueError: ... not found in graph. Please import
 this table and rerun`. Import them first, plus any lab module that extends a
