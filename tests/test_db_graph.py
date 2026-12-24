@@ -1554,7 +1554,7 @@ def fixture_find_instance_fakes_safe_serialization_envelopes(
                     "            'blob_data': 'varchar(64)',",
                     "            'ts': 'timestamp',",
                     "            'uid': 'uuid',",
-                    "            'maybe_nan': 'float',",
+                    "            'maybe_nan': 'longblob',",
                     "        },",
                     "    )",
                     "    _rows = [",
@@ -1925,6 +1925,199 @@ def fixture_group_by_table_joins_on_the_right_fields(args: argparse.Namespace) -
                 print(f"  [FAIL] {grouping}: {got} on {joined_on}, expected {want}")
                 return False
     print("  [ok] --group-by-table counts every row linked to each group")
+    return True
+
+
+_FAKE_QUIRKY_TABLES = '''
+from datajoint import Manual, Part
+from fakes import FakeHeading, FakeRelation
+
+
+class OperationalError(Exception):
+    """Named like the pymysql class, which DataJoint passes on unchanged."""
+
+
+def table(name, primary_key, secondary, rows, base=Manual, error=None, **extra):
+    types = {**primary_key, **secondary}
+    heading = FakeHeading(
+        primary_key=tuple(primary_key), names=tuple(types), attributes=types,
+    )
+
+    def new(cls):
+        rel = FakeRelation(heading=heading, rows=[dict(zip(types, r)) for r in rows])
+        if error:
+            def fail(*args, **kwargs):
+                raise OperationalError(*error)
+            rel.fetch = fail
+        return rel
+
+    return type(name, (base,), {"__new__": new, "__module__": __name__, **extra})
+
+
+TEXT = "varchar(32)"
+Subject = table("Subject", {"subject_id": TEXT}, {}, [("s1",), ("s2",)])
+Session = table("Session", {"nwb": TEXT}, {"subject_id": TEXT},
+                [("a", "s1"), ("b", None), ("c", None), ("d", "s9")])
+Interval = table("Interval", {"nwb": TEXT, "interval": TEXT}, {},
+                 [("a", "1"), ("a", "2"), ("b", "1")])
+Epoch = table("Epoch", {"nwb": TEXT, "epoch": "int"}, {"interval": TEXT},
+              [("a", 1, "1"), ("a", 2, "2"), ("b", 1, "1")])
+Raw = table("Raw", {"nwb": TEXT}, {"interval": TEXT}, [("a", "1"), ("b", "1")])
+Electrode = table("Electrode", {"e": "int"}, {"x": "float", "z": "double", "n": "int"},
+                  [(1, 12.34567928314209, 0.5, 5), (2, None, None, None)])
+Contact = table("Contact", {"c": "int"}, {"n": "int"}, [(1, 5)])
+Log = table("Log", {"day": "date"}, {"at": "timestamp", "u": "uuid", "movie": "attach"}, [])
+Rejected = table("Rejected", {"day": "date"}, {}, [],
+                 error=(1525, "Incorrect DATE value: 'x'"))
+Group = table("Group", {"g": "int"}, {"k": "int"}, [(1, 0)])
+Member = table("Member", {"g": "int", "k": "int"}, {}, [(1, 0), (1, 1)],
+               base=Part, master=Group)
+'''
+
+
+def _run_quirky(args: argparse.Namespace, tmp: Path, *flags: str) -> tuple[int, dict]:
+    rc, out, _ = _run_db_graph(
+        ["find-instance", "--import", "quirky", *flags],
+        python_env=args.python_env,
+        extra_env={"PYTHONPATH": str(tmp)},
+    )
+    return rc, _parse_json_or_fail(out, " ".join(flags)) or {}
+
+
+def _setup_quirky_sandbox(tmp: Path) -> None:
+    _setup_setop_sandbox(tmp)
+    (tmp / "quirky.py").write_text(_FAKE_QUIRKY_TABLES)
+
+
+def fixture_null_links_and_values(args: argparse.Namespace) -> bool:
+    """NULL links count as "no match", and NULL numbers are shown as null.
+
+    ``Session - Subject.proj()`` becomes ``NOT IN``, which drops the sessions
+    without a subject: the ones the question is about.
+    """
+    cases = [
+        (["--class", "quirky:Session", "--except", "quirky:Subject",
+          "--fields", "nwb"], [{"nwb": "b"}, {"nwb": "c"}, {"nwb": "d"}]),
+        (["--class", "quirky:Session", "--intersect", "quirky:Subject",
+          "--fields", "nwb"], [{"nwb": "a"}]),
+        (["--class", "quirky:Session", "--except", "quirky:Subject",
+          "--key", "nwb=b", "--fields", "nwb"], [{"nwb": "b"}]),
+        (["--class", "quirky:Electrode", "--fields", "e,x,z,n"],
+         [{"e": 1, "x": 12.34567928314209, "z": 0.5, "n": 5},
+          {"e": 2, "x": None, "z": None, "n": None}]),
+        (["--class", "quirky:Electrode", "--join", "quirky:Electrode2",
+          "--fields", "e,x"], None),
+        # The part's own key field ``k`` is not the master's ``k``.
+        (["--merge-master", "quirky:Group", "--part", "quirky:Member",
+          "--key", "k=1", "--fields", "KEY"], [{"g": 1}]),
+    ]
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _setup_quirky_sandbox(tmp)
+        with (tmp / "quirky.py").open("a") as module:
+            module.write(
+                'Electrode2 = table("Electrode2", {"e": "int"}, {}, [(1,), (2,)])\n'
+            )
+        for flags, want in cases:
+            want = want or [{"e": 1, "x": 12.34567928314209}, {"e": 2, "x": None}]
+            rc, payload = _run_quirky(args, tmp, *flags)
+            got = (rc, payload.get("count"), payload.get("rows"))
+            if got != (0, len(want), want):
+                print(f"  [FAIL] {flags}: {got}, expected {want}")
+                return False
+    print("  [ok] rows with a NULL link are kept by --except; NULL numbers are null")
+    return True
+
+
+def fixture_queries_mysql_would_reject_are_invalid(args: argparse.Namespace) -> bool:
+    """A mistake in the request exits 2, not 5 as a connection problem would."""
+    cases = [
+        (["--class", "quirky:Log", "--key", "u=abc"], "not_a_uuid"),
+        (["--class", "quirky:Log", "--key-json", "day=2023"], "text_column_needs_text"),
+        (["--class", "quirky:Log", "--key-json", "at=2023"], "text_column_needs_text"),
+        (["--class", "quirky:Rejected"], "bad_value"),
+        (["--class", "quirky:Electrode", "--join", "quirky:Contact"], "dependent_attribute"),
+        (["--class", "quirky:Subject", "--join", "quirky:Subject"], "same_table"),
+        (["--class", "quirky:Log", "--group-by", "movie", "--count-distinct", "day"],
+         "attachment_fetch_refused"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _setup_quirky_sandbox(tmp)
+        for flags, want in cases:
+            rc, payload = _run_quirky(args, tmp, *flags)
+            got = (rc, payload.get("kind"), payload.get("error", {}).get("kind"))
+            if got != (2, "invalid_query", want):
+                print(f"  [FAIL] {flags}: {got}, expected {want}")
+                return False
+    print("  [ok] requests MySQL would reject come back as invalid_query")
+    return True
+
+
+def fixture_only_network_errors_are_connection_errors(args: argparse.Namespace) -> bool:
+    """MySQL reports many server-side errors with the same class as a lost link."""
+    code = textwrap.dedent(
+        """
+        import json, sys; sys.path.insert(0, sys.argv[1]); import db_graph
+        class OperationalError(Exception): pass
+        class LostConnectionError(Exception): pass
+        print(json.dumps([db_graph._classify_dj_error(exc) for exc in (
+            OperationalError(2003, "Can't connect to MySQL server"),
+            OperationalError(1040, "Too many connections"),
+            OperationalError("no code"),
+            LostConnectionError("Connection timed out"),
+            OperationalError(1045, "Access denied for user"),
+            OperationalError(1049, "Unknown database 'x'"),
+            OperationalError(1205, "Lock wait timeout exceeded"),
+            OperationalError(3024, "maximum statement execution time exceeded"),
+        )]))
+        """
+    )
+    want = ["connection"] * 4 + ["auth", "schema", "runtime", "runtime"]
+    result = subprocess.run(
+        [args.python_env or sys.executable, "-c", code, str(DB_GRAPH.parent)],
+        capture_output=True, text=True, timeout=60,
+    )
+    got = json.loads(result.stdout or "null")
+    if got != want:
+        print(f"  [FAIL] {got}, expected {want}; {result.stderr[-300:]}")
+        return False
+    print("  [ok] only network errors are reported as connection errors")
+    return True
+
+
+def fixture_warnings_explain_a_misleading_count(args: argparse.Namespace) -> bool:
+    """Groups that share their rows, and float columns, come with a warning."""
+    by_table = ["--class", "quirky:Interval", "--count-distinct", "interval",
+                "--group-by-table"]
+    cases = [
+        ([*by_table, "quirky:Epoch"], 3, "epoch", ["epoch"], ["interval"]),
+        ([*by_table, "quirky:Raw"], 2, None, [], ["interval"]),
+        (["--class", "quirky:Electrode", "--key", "x=12.3457"], 0, "x", None, None),
+        (["--class", "quirky:Electrode", "--key", "x=1e39"], 0, "x", None, None),
+        (["--class", "quirky:Electrode", "--key", "e=1"], 1, None, None, None),
+        (["--class", "quirky:Electrode", "--intersect", "quirky:Electrode",
+          "--key", "x=12.3457"], 0, "x", None, None),
+        (["--merge-master", "quirky:Group", "--part", "quirky:Member"], 1,
+         None, None, None),
+    ]
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _setup_quirky_sandbox(tmp)
+        for flags, count, about, unlinked, unused in cases:
+            rc, payload = _run_quirky(args, tmp, *flags)
+            query = payload.get("query", {})
+            warnings = query.get("warnings")
+            as_expected = (
+                warnings == [] if about is None
+                else len(warnings or []) == 1 and repr(about) in warnings[0]
+            )
+            got = (rc, payload.get("count"), query.get("unlinked_group_fields"),
+                   query.get("unused_shared_fields"))
+            if got != (0, count, unlinked, unused) or not as_expected:
+                print(f"  [FAIL] {flags}: {got}, warnings {warnings}")
+                return False
+    print("  [ok] shared group counts and float restrictions carry a warning")
     return True
 
 
@@ -6226,6 +6419,10 @@ FIXTURES = [
     fixture_merge_mode_refuses_flags_it_ignores,
     fixture_group_by_table_needs_a_shared_field,
     fixture_group_by_table_joins_on_the_right_fields,
+    fixture_null_links_and_values,
+    fixture_queries_mysql_would_reject_are_invalid,
+    fixture_only_network_errors_are_connection_errors,
+    fixture_warnings_explain_a_misleading_count,
     fixture_truncated_results_report_the_full_count,
     fixture_find_instance_fakes_db_error_classification,
     fixture_merge_fakes_routes_part_only_field_to_part,

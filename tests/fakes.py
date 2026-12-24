@@ -89,6 +89,14 @@ class _FakeAttribute:
         self.is_attachment = type_str.startswith("attach")
 
 
+def _sql_equal(row: dict, other: dict, fields: list[str]) -> bool | None:
+    """Compare ``fields`` as SQL does: None (unknown) when a NULL decides it."""
+    pairs = [(row.get(f), other.get(f)) for f in fields]
+    if any(None not in pair and pair[0] != pair[1] for pair in pairs):
+        return False
+    return None if any(None in pair for pair in pairs) else True
+
+
 class FakeRelation:
     """Stand-in for a DataJoint ``UserTable`` instance / query expression.
 
@@ -156,13 +164,10 @@ class FakeRelation:
             if not shared:
                 kept = self._rows if restriction._rows else []
                 return FakeRelation(heading=self.heading, rows=kept)
-            other_keys = {
-                tuple(r.get(f) for f in shared) for r in restriction._rows
-            }
             filtered = [
                 r
                 for r in self._rows
-                if tuple(r.get(f) for f in shared) in other_keys
+                if any(_sql_equal(r, o, shared) for o in restriction._rows)
             ]
         elif isinstance(restriction, list):
             filtered = [
@@ -197,7 +202,20 @@ class FakeRelation:
             keys = self.heading.primary_key
         else:
             keys = fields
-        return [{k: row.get(k) for k in keys} for row in rows]
+        # Given field names, DataJoint fetches through a numpy array, which
+        # turns NULL into NaN in float and double columns.
+        real = {
+            k for k in fields
+            if k in self.heading.attributes
+            and self.heading.attributes[k].type.startswith(("float", "double"))
+        }
+        return [
+            {
+                k: float("nan") if k in real and row.get(k) is None else row.get(k)
+                for k in keys
+            }
+            for row in rows
+        ]
 
     def proj(self, *fields: str) -> FakeRelation:
         """Project onto the primary key plus ``fields``.
@@ -238,7 +256,7 @@ class FakeRelation:
         out_rows: list[dict] = []
         for r1 in self._rows:
             for r2 in other._rows:
-                if all(r1.get(f) == r2.get(f) for f in shared):
+                if _sql_equal(r1, r2, shared):
                     merged = {**r1, **r2}
                     out_rows.append(merged)
         all_names = tuple(
@@ -262,16 +280,15 @@ class FakeRelation:
     def __sub__(self, other: FakeRelation) -> FakeRelation:
         """Antijoin: rows in self whose shared-attr tuple is not in other.
 
-        With no shared attribute, a non-empty ``other`` removes every row.
+        DataJoint writes this as ``NOT IN``, which also removes a row when a
+        NULL leaves the comparison undecided. With no shared attribute, a
+        non-empty ``other`` removes every row.
         """
         shared = sorted(set(self.heading.names) & set(other.heading.names))
-        other_keys = {
-            tuple(r.get(f) for f in shared) for r in other._rows
-        }
         out_rows = [
             r
             for r in self._rows
-            if tuple(r.get(f) for f in shared) not in other_keys
+            if all(_sql_equal(r, o, shared) is False for o in other._rows)
         ]
         return FakeRelation(heading=self.heading, rows=out_rows)
 

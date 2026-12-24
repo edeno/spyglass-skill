@@ -1429,7 +1429,8 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "--intersect / --except / --join CLASS. DB-side "
                     "relational operations along shared attribute "
                     "names: intersect → `L & R.proj()`, except → "
-                    "`L - R.proj()`, join → `L * R`. Refuses with "
+                    "`L - (L & R.proj()).proj()`, which keeps rows of L "
+                    "whose link to R is NULL, join → `L * R`. Refuses with "
                     "kind=invalid_query / no_shared_attributes when "
                     "the actual operator's shared attributes are "
                     "empty: for intersect/except this is "
@@ -1452,8 +1453,11 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "`dj.U(*G.primary_key).aggr(C * G.proj(), "
                     "n=count(distinct FIELD))` — one row per matching G "
                     "primary-key tuple. `query.joined_on` lists the fields "
-                    "that link C to G. If they are only part of G's primary "
-                    "key, groups that share them get the same count. The "
+                    "that link C to G: those of G's primary key that C has, "
+                    "or, if there are none, G's other fields that are in C's "
+                    "primary key. `query.unlinked_group_fields` lists the rest "
+                    "of G's primary key; groups that differ only in those get "
+                    "the same count, and `query.warnings` says so. The "
                     "FIELD must exist on the COUNTED relation C, not "
                     "the grouping table."
                 ),
@@ -1465,6 +1469,7 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "--key values are read as numbers for numeric columns and as "
                     "text for the others. `null` and `none` are refused."
                 ),
+                "Read `query.warnings` before citing a count.",
                 (
                     "--merge-master requires --part, and exits 2 with set "
                     "operations, grouping or --count-distinct."
@@ -1868,6 +1873,37 @@ def _emit_not_a_table(
     return EXIT_NOT_FOUND
 
 
+def _emit_query_error(
+    *,
+    args: argparse.Namespace,
+    timer: _Timer,
+    exc: Exception,
+    src_root: Path | None,
+    resolved: _Resolved,
+) -> int:
+    """Report an exception raised while running the query.
+
+    A value that MySQL can't convert to the column's type is a mistake in the
+    request (exit 2); anything else is a database error (exit 5).
+    """
+    if _mysql_error_code(exc) == 1525:  # e.g. Incorrect DATE value: 'x'
+        return _emit_invalid_query(
+            args=args,
+            timer=timer,
+            resolved=resolved,
+            exc=_InvalidQuery("bad_value", str(exc.args[-1])),
+            src_root=src_root,
+        )
+    return _emit_db_error(
+        args=args,
+        timer=timer,
+        error_kind=_classify_dj_error(exc),
+        message=_scrub_secrets(str(exc)),
+        src_root=src_root,
+        resolved=resolved,
+    )
+
+
 def _emit_db_error(
     *,
     args: argparse.Namespace,
@@ -1944,8 +1980,9 @@ _NUMERIC_TYPE_RE = re.compile(
     re.IGNORECASE,
 )
 _FLOAT_TYPE_RE = re.compile(r"float", re.IGNORECASE)
+_REAL_TYPE_RE = re.compile(r"float|double|real", re.IGNORECASE)
 _TEXT_TYPE_RE = re.compile(
-    r"(var)?char|enum|set\b|(tiny|medium|long)?text|uuid", re.IGNORECASE
+    r"(var)?char|enum|set\b|(tiny|medium|long)?text|uuid|date|time", re.IGNORECASE
 )
 
 
@@ -1986,7 +2023,7 @@ def _coerce_key_values(
                 "text_column_needs_text",
                 (
                     f"{field!r} is a {column_type} column, and {value!r} is not "
-                    "text. MySQL would convert the column to numbers and match "
+                    "text. MySQL would compare them as numbers and match "
                     f"the wrong rows. Pass --key {field}=VALUE instead."
                 ),
                 field=field,
@@ -2001,10 +2038,43 @@ def _coerce_key_values(
                 ),
                 field=field,
             )
+        if isinstance(value, str) and column_type.lower() == "uuid":
+            _check_uuid(field, value)
         if _FLOAT_TYPE_RE.match(column_type) and isinstance(value, (int, float)):
             value = _as_single_precision(value)
         out[field] = value
     return out
+
+
+def _check_uuid(field: str, value: str) -> None:
+    import uuid
+
+    try:
+        uuid.UUID(value)
+    except ValueError as exc:
+        raise _InvalidQuery(
+            "not_a_uuid",
+            f"{field!r} is a uuid column, but {value!r} is not a UUID.",
+            field=field,
+            received=value,
+        ) from exc
+
+
+def _restriction_warnings(restriction: dict, heading_attributes: dict) -> list[str]:
+    """Say when a restriction can match fewer rows than its value suggests."""
+    fields = [
+        field for field in restriction
+        if _FLOAT_TYPE_RE.match(
+            str(getattr(heading_attributes.get(field), "type", "") or "")
+        )
+    ]
+    if not fields:
+        return []
+    return [
+        f"{fields!r}: MySQL shows a float column rounded to about 6 digits but "
+        "compares the stored value, so a value copied from a result may match "
+        "nothing. Restrict on another field, or fetch the rows and compare them."
+    ]
 
 
 def _as_single_precision(value: float) -> float:
@@ -2014,7 +2084,8 @@ def _as_single_precision(value: float) -> float:
     ``f = 0.1`` matches nothing.
     """
     try:
-        return struct.unpack("f", struct.pack("f", value))[0]
+        # "<f", because the native "f" turns a too large value into inf.
+        return struct.unpack("<f", struct.pack("<f", value))[0]
     except OverflowError:  # too large for the column, so no row can hold it
         return value
 
@@ -2477,6 +2548,26 @@ def _safe_serialize_value(
     return value
 
 
+def _serialize_rows(rows: list[dict], heading_attributes: dict) -> list[dict]:
+    """Rows as JSON-safe dicts, with NULL numbers as null.
+
+    DataJoint fetches a NULL in a float or double column as NaN, which such a
+    column can't hold.
+    """
+    real = {
+        name for name, attr in heading_attributes.items()
+        if _REAL_TYPE_RE.match(str(getattr(attr, "type", "") or ""))
+    }
+    return [
+        {
+            k: None if k in real and v is not None and math.isnan(v)
+            else _safe_serialize_value(v)
+            for k, v in row.items()
+        }
+        for row in rows
+    ]
+
+
 def _build_db_envelope() -> dict:
     """Populate the ``db`` field with sanitized DataJoint config + versions.
 
@@ -2774,32 +2865,28 @@ def _cmd_find_instance_merge(
     timer.mark("query")
     try:
         restricted_part = part_rel & restriction if restriction else part_rel
-        # Compute the true master-row count DB-side from the FULL
-        # restricted part (no pagination), so ``count`` is unbounded
-        # by ``--limit``. Pagination below only governs how many master
+        import datajoint as dj  # ty: ignore[unresolved-import]
+
+        # The DISTINCT master keys of the restricted part. ``proj`` would keep
+        # the part's own primary key: its duplicates, and its other key
+        # fields, which would then be matched against the master's.
+        distinct_master_keys_rel = dj.U(*master_key_fields) & restricted_part
+        # Counted without pagination, so ``count`` is unbounded by
+        # ``--limit``. Pagination below only governs how many master
         # rows we round-trip back to the caller.
-        master_count_relation = master_rel & restricted_part.proj(
-            *master_key_fields
-        )
-        count = len(master_count_relation)
+        count = len(master_rel & distinct_master_keys_rel)
 
         if args.count:
             fetched_master_keys: list[dict] = []
             fetched_rows: list[dict] = []
             truncated = False
         else:
-            # Paginate from the DISTINCT master keys of the restricted
-            # part. ``proj`` would keep the part's own primary key and so
-            # its duplicates; ``dj.U(...) & part`` collapses part rows that
-            # share a master key, so an underfilled page can never hide
-            # distinct master IDs that would have fit under ``--limit``.
+            # Paginate the distinct keys, so an underfilled page can never
+            # hide master IDs that would have fit under ``--limit``.
             # (Paginating raw part rows would: 150 part rows for the
             # same merge_id followed by one row for a different
             # merge_id would fill the page with the first merge_id and
             # silently drop the second.)
-            import datajoint as dj  # ty: ignore[unresolved-import]
-
-            distinct_master_keys_rel = dj.U(*master_key_fields) & restricted_part
             fetched_master_keys = distinct_master_keys_rel.fetch(
                 *master_key_fields, as_dict=True, limit=args.limit + 1
             )
@@ -2825,20 +2912,12 @@ def _cmd_find_instance_merge(
             exc=exc, src_root=src_root_used,
         )
     except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=part,
+        return _emit_query_error(
+            args=args, timer=timer, exc=exc, src_root=src_root_used, resolved=part
         )
 
     timer.mark("serialize")
-    serialized_rows = [
-        {k: _safe_serialize_value(v) for k, v in row.items()}
-        for row in fetched_rows
-    ]
+    serialized_rows = _serialize_rows(fetched_rows, dict(master_heading.attributes))
     # Multiple part rows can point to the same master-key tuple (a
     # part typically has its own primary key on top of the master FK).
     # The ``merge_ids`` payload field names a SET of master keys, so
@@ -2865,6 +2944,7 @@ def _cmd_find_instance_merge(
         "merge_master_resolved": f"{master.module}.{master.qualname}",
         "part_resolved": f"{part.module}.{part.qualname}",
         "restriction": restriction,
+        "warnings": _restriction_warnings(restriction, part_heading_attrs),
         "fields": fetch_fields,
         "mode": "count" if args.count else "rows",
     }
@@ -2901,7 +2981,7 @@ def _set_op_canonical_form(op: str) -> str:
     """
     return {
         "intersect": "L & R.proj()",
-        "except": "L - R.proj()",
+        "except": "L - (L & R.proj()).proj()",
         "join": "L * R",
     }[op]
 
@@ -2947,8 +3027,9 @@ def _cmd_find_instance_setop(
 
     * intersect: ``L & R.proj()`` — DataJoint natural restriction along
       shared attribute names.
-    * except:    ``L - R.proj()`` — DataJoint antijoin along shared
-      attributes.
+    * except:    ``L - (L & R.proj()).proj()`` — the rows of L that the
+      intersection leaves out. ``L - R.proj()`` would become ``NOT IN``,
+      which also drops the rows of L whose link to R is NULL.
     * join:      ``L * R`` — DataJoint natural join.
 
     Shared-attribute requirement: at least one heading attribute name
@@ -3032,6 +3113,36 @@ def _cmd_find_instance_setop(
                 partner_heading=list(partner_heading_names),
                 partner_primary_key=list(partner_primary_key),
                 op=op,
+            ),
+            src_root=src_root_used,
+        )
+
+    if op == "join" and base.cls is partner.cls:
+        return _emit_invalid_query(
+            args=args,
+            timer=timer,
+            resolved=base,
+            exc=_InvalidQuery(
+                "same_table", "--join needs two different tables."
+            ),
+            src_root=src_root_used,
+        )
+    dependent = sorted(
+        set(shared) - {*base_rel.heading.primary_key, *partner_primary_key}
+    )
+    if dependent:
+        return _emit_invalid_query(
+            args=args,
+            timer=timer,
+            resolved=base,
+            exc=_InvalidQuery(
+                "dependent_attribute",
+                (
+                    f"{args.class_name!r} and {partner_name!r} share "
+                    f"{dependent!r}, which is in neither primary key. DataJoint "
+                    "refuses to join on such a field."
+                ),
+                fields=dependent,
             ),
             src_root=src_root_used,
         )
@@ -3141,7 +3252,7 @@ def _cmd_find_instance_setop(
         if op == "intersect":
             result = base_rel & partner_rel.proj()
         elif op == "except":
-            result = base_rel - partner_rel.proj()
+            result = base_rel - (base_rel & partner_rel.proj()).proj()
         else:  # join
             result = base_rel * partner_rel
 
@@ -3157,20 +3268,13 @@ def _cmd_find_instance_setop(
             count = len(result) if truncated else len(fetched)
             fetched = fetched[: args.limit]
     except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=base,
+        return _emit_query_error(
+            args=args, timer=timer, exc=exc, src_root=src_root_used, resolved=base
         )
 
     timer.mark("serialize")
-    serialized_rows = [
-        {k: _safe_serialize_value(v) for k, v in row.items()}
-        for row in fetched
-    ]
+    heading_attrs = {**partner_heading_attrs, **base_heading_attrs}
+    serialized_rows = _serialize_rows(fetched, heading_attrs)
 
     payload = _stamp_envelope("find-instance", source_root=base.src_root)
     payload["db"] = _build_db_envelope()
@@ -3187,6 +3291,7 @@ def _cmd_find_instance_setop(
         "shared_attributes": shared,
         "restriction": restriction,
         "restriction_applied_to": application_map,
+        "warnings": _restriction_warnings(restriction, heading_attrs),
         "fields": fetch_fields,
         "mode": "count" if args.count else "rows",
     }
@@ -3236,7 +3341,8 @@ def _cmd_find_instance_grouped_count(
     enumerated under ``groups``. ``count-distinct`` field must exist on
     the counted relation (``C``); group-by fields must exist on C; the
     grouping table (when supplied) is resolved separately. ``joined_on``
-    lists the fields that link the two tables.
+    lists the fields that link the two tables, and ``unlinked_group_fields``
+    the rest of G's primary key, on which the count can't depend.
     """
     timer.mark("resolve")
     base_or_rc = _handle_resolve(
@@ -3264,6 +3370,8 @@ def _cmd_find_instance_grouped_count(
         grouping_rel = None
         grouping_pk: tuple[str, ...] = ()
         joined_on: list[str] = []
+        unlinked: list[str] = []
+        unused: list[str] = []
         if grouping is not None:
             grouping_callable = grouping.cls
             grouping_rel = grouping_callable()  # ty: ignore[call-non-callable]
@@ -3271,6 +3379,11 @@ def _cmd_find_instance_grouped_count(
             joined_on = [f for f in grouping_pk if f in base_heading_names] or [
                 f for f in grouping_rel.heading.names
                 if f in base_rel.heading.primary_key
+            ]
+            unlinked = [f for f in grouping_pk if f not in joined_on]
+            unused = [
+                f for f in grouping_rel.heading.names
+                if f in base_rel.heading.primary_key and f not in joined_on
             ]
     except Exception as exc:
         return _emit_db_error(
@@ -3348,6 +3461,9 @@ def _cmd_find_instance_grouped_count(
 
     # Validate restriction.
     try:
+        _validate_fetch_fields(
+            explicit_group_fields, base_heading_names, base_heading_attrs
+        )
         _validate_restriction_fields(restriction, base_heading_names)
         _validate_blob_restrictions(restriction, base_heading_attrs)
         restriction = _coerce_key_values(restriction, base_heading_attrs)
@@ -3394,20 +3510,26 @@ def _cmd_find_instance_grouped_count(
         count = len(result) if truncated else len(groups_data)
         groups_data = groups_data[: args.limit]
     except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=base,
+        return _emit_query_error(
+            args=args, timer=timer, exc=exc, src_root=src_root_used, resolved=base
         )
 
     timer.mark("serialize")
-    serialized_groups = [
-        {k: _safe_serialize_value(v) for k, v in row.items()}
-        for row in groups_data
-    ]
+    serialized_groups = _serialize_rows(
+        groups_data,
+        dict((grouping_rel if grouping_rel is not None else base_rel).heading.attributes),
+    )
+    warnings = _restriction_warnings(restriction, base_heading_attrs)
+    if unlinked:
+        warnings.append(
+            f"{args.class_name} is linked to {args.group_by_table} only by "
+            f"{joined_on!r}, so groups that differ only in {unlinked!r} get the "
+            "same rows and the same count."
+            + (
+                f" {args.group_by_table} also has {unused!r}, which was not used."
+                if unused else ""
+            )
+        )
 
     payload = _stamp_envelope("grouped_count", source_root=base.src_root)
     payload["db"] = _build_db_envelope()
@@ -3426,9 +3548,12 @@ def _cmd_find_instance_grouped_count(
         ),
         "group_key_fields": list(group_key_fields),
         "joined_on": joined_on,
+        "unlinked_group_fields": unlinked if grouping is not None else None,
+        "unused_shared_fields": unused if grouping is not None else None,
         "count_distinct_field": args.count_distinct,
         "count_distinct_alias": agg_name,
         "restriction": restriction,
+        "warnings": warnings,
         "mode": "grouped_count",
     }
     payload["count"] = count
@@ -4150,10 +4275,7 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
             count = len(restricted) if truncated else len(fetched)
             fetched = fetched[: args.limit]
             timer.mark("serialize")
-            rows = [
-                {k: _safe_serialize_value(v) for k, v in row.items()}
-                for row in fetched
-            ]
+            rows = _serialize_rows(fetched, heading_attributes)
     except _InvalidQuery as exc:
         return _emit_invalid_query(
             args=args,
@@ -4163,13 +4285,8 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
             src_root=src_root_used,
         )
     except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=resolved,
+        return _emit_query_error(
+            args=args, timer=timer, exc=exc, src_root=src_root_used, resolved=resolved
         )
 
     # Build the success payload. Shape and field order match
@@ -4184,6 +4301,7 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
         "qualname": resolved.qualname,
         "resolution_source": resolved.source,
         "restriction": restriction,
+        "warnings": _restriction_warnings(restriction, heading_attributes),
         "fields": fetch_fields,
         "mode": "count" if args.count else "rows",
     }
@@ -4225,13 +4343,28 @@ def _classify_dj_error(exc: BaseException) -> str:
             return cause.kind
     name = type(exc).__name__
     msg = str(exc).lower()
+    code = _mysql_error_code(exc)
     if name == "AccessError" or "access denied" in msg:
         return "auth"
-    if name in ("LostConnectionError", "OperationalError", "InterfaceError"):
+    if name in ("LostConnectionError", "OperationalError", "InterfaceError") and (
+        code is None or 2000 <= code < 3000 or code in _SERVER_CONNECTION_ERRORS
+    ):
         return "connection"
-    if "schema" in msg or "table" in msg:
+    if "schema" in msg or "table" in msg or "unknown database" in msg:
         return "schema"
     return "runtime"
+
+
+# Too many connections, handshake failed, shutting down, host blocked or not
+# allowed, idle connection closed. Codes 2000 to 2999 come from the client and
+# are all about the connection; pymysql raises OperationalError for many
+# other server codes too, such as a lock timeout or a bad date.
+_SERVER_CONNECTION_ERRORS = frozenset({0, 1040, 1043, 1053, 1129, 1130, 4031})
+
+
+def _mysql_error_code(exc: BaseException) -> int | None:
+    code = exc.args[0] if exc.args else None
+    return code if isinstance(code, int) else None
 
 
 def _scrub_secrets(text: str) -> str:
