@@ -3397,6 +3397,190 @@ def fixture_path_follows_import_alias(src_root: Path) -> bool:
     return True
 
 
+def _parent_files(src: Path, child: str) -> dict[str, str]:
+    """``{parent qualname: file}`` one hop up from ``child``, without warnings."""
+    rc, out, err = _run_code_graph(
+        ["--src", str(src), "path", "--up", child, "--max-depth", "1",
+         "--fail-on-heuristic", "--json"]
+    )
+    if rc != 0:
+        print(f"  [FAIL] --up {child} rc={rc}: {(err or out)[:300]!r}")
+        return {}
+    payload = _parse_json_or_fail(out, f"--up {child}") or {"nodes": []}
+    return {n["qualname"]: n["file"] for n in payload["nodes"]}
+
+
+def fixture_import_alias_keeps_its_module(src_root: Path) -> bool:
+    """Two versions imported under two names stay two tables."""
+    selection = """
+        class Sel(Base):
+            definition = \"\"\"
+            {field}: int
+            \"\"\"
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "pipe/v0/sel.py": selection.format(field="old_id"),
+            "pipe/v1/sel.py": selection.format(field="new_id"),
+            "pipe/out.py": '''
+                from spyglass.pipe.v0.sel import Sel as SelV0
+                from .v1 import Sel as SelV1
+                class UsesV0(Base):
+                    definition = """
+                    -> SelV0
+                    """
+                class UsesV1(Base):
+                    definition = """
+                    -> SelV1
+                    """
+            ''',
+        })
+        index = _import_index().scan(tmp)
+        for child, version, field in (("UsesV0", "v0", "old_id"), ("UsesV1", "v1", "new_id")):
+            want = {"Sel": f"spyglass/pipe/{version}/sel.py"}
+            if not _check_equal(f"--up {child}", _parent_files(tmp, child), want):
+                return False
+            if not _check_equal(f"fields_for {child}", index.fields_for(child), {field}):
+                return False
+    print("  [ok] an import alias resolves to the class in the module it came from")
+    return True
+
+
+def fixture_local_class_replaces_import_alias(src_root: Path) -> bool:
+    """A later class or import with the alias's name is what ``->`` means."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "pipe/a.py": '''
+                class Old(Base):
+                    definition = """
+                    old_id: int
+                    """
+                class Third(Base):
+                    definition = """
+                    third_id: int
+                    """
+            ''',
+            "pipe/b.py": '''
+                from spyglass.pipe.a import Old as Bar
+                class Before(Base):
+                    definition = """
+                    -> Bar
+                    """
+                class Bar(Base):
+                    definition = """
+                    bar_id: int
+                    """
+                class After(Base):
+                    definition = """
+                    -> Bar
+                    """
+            ''',
+            "pipe/c.py": '''
+                from spyglass.pipe.a import Old as Third
+                from spyglass.pipe.a import Third
+                class Reimported(Base):
+                    definition = """
+                    -> Third
+                    """
+            ''',
+        })
+        index = _import_index().scan(tmp)
+        for child, want in (
+            ("Before", "old_id"), ("After", "bar_id"), ("Reimported", "third_id"),
+        ):
+            if not _check_equal(f"fields_for {child}", index.fields_for(child), {want}):
+                return False
+    print("  [ok] a class or import that reuses an alias's name replaces it")
+    return True
+
+
+def fixture_path_keeps_class_with_computed_definition(src_root: Path) -> bool:
+    """A table whose definition can't be read is still a table, not a stub."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "pipe/v0/sel.py": '''
+                class Sel(Base):
+                    definition = """
+                    old_id: int
+                    """
+            ''',
+            "pipe/v1/sel.py": '''
+                class Sel(Base):
+                    definition = f"""
+                    new_id: varchar({SIZE})
+                    """
+                class Result(Base):
+                    definition = """
+                    -> Sel
+                    """
+            ''',
+        })
+        rc, out, _ = _run_code_graph(
+            ["--src", str(tmp), "path", "--up", "Result", "--json"]
+        )
+        payload = _parse_json_or_fail(out, "--up Result")
+        if payload is None:
+            return False
+        files = [n["file"] for n in payload["nodes"]]
+        if not _check_equal("--up Result", (rc, files), (0, ["spyglass/pipe/v1/sel.py"])):
+            return False
+    print("  [ok] a definition that isn't a plain string doesn't hide the class")
+    return True
+
+
+def fixture_alias_with_part_is_a_part_edge(src_root: Path) -> bool:
+    """``-> Alias.Part`` points at the real master's part."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "pipe/a.py": '''
+                class Group(Base):
+                    definition = """
+                    group_id: int
+                    """
+                    class Member(Base, dj.Part):
+                        definition = """
+                        -> master
+                        member_id: int
+                        """
+            ''',
+            "pipe/b.py": '''
+                from spyglass.pipe.a import Group as G
+                class Uses(Base):
+                    definition = """
+                    -> G.Member
+                    """
+            ''',
+        })
+        edge = _import_index().scan(tmp)["Uses"][0].fk_edges[0]
+        if not _check_equal(
+            "edge", (edge.qualname_target, edge.kind), ("Group.Member", "nested_part")
+        ):
+            return False
+    print("  [ok] a foreign key to a part of an aliased class keeps the part")
+    return True
+
+
+def fixture_path_keeps_placeholder_when_it_is_all_there_is(src_root: Path) -> bool:
+    """A foreign key to a class known only as a stub still shows the class."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = _write_fakepipe(Path(tmp_str), {
+            "pipe/a.py": '''
+                class Stub(Base):
+                    definition = """This definition is managed by SpyglassAnalysis"""
+                class Result(Base):
+                    definition = """
+                    -> Stub
+                    """
+            ''',
+        })
+        if not _check_equal(
+            "--up Result", _parent_files(tmp, "Result"), {"Stub": "spyglass/pipe/a.py"}
+        ):
+            return False
+    print("  [ok] a placeholder is kept when no real class has its name")
+    return True
+
+
 def fixture_real_spyglass_placeholder_and_alias_targets(src_root: Path) -> bool:
     """Real Spyglass: AnalysisNwbfile has children, and LFP reaches LFPOutput."""
     if not _real_spyglass_available(src_root):
@@ -3615,6 +3799,11 @@ def fixture_scripts_postpone_annotations(src_root: Path) -> bool:
 
 
 FIXTURES = [
+    fixture_import_alias_keeps_its_module,
+    fixture_local_class_replaces_import_alias,
+    fixture_path_keeps_class_with_computed_definition,
+    fixture_alias_with_part_is_a_part_edge,
+    fixture_path_keeps_placeholder_when_it_is_all_there_is,
     fixture_path_ignores_placeholder_class,
     fixture_path_follows_import_alias,
     fixture_real_spyglass_placeholder_and_alias_targets,

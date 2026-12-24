@@ -617,6 +617,7 @@ def _resolve_target_record(
     qualname: str,
     anchor_rec: _index.ClassRecord,
     log: _HeuristicLog | None = None,
+    edge: _index.FKEdge | None = None,
 ) -> _index.ClassRecord | None:
     """Pick the record matching ``qualname`` with longest shared package
     prefix to ``anchor_rec.file``.
@@ -627,6 +628,8 @@ def _resolve_target_record(
     runtime resolution most reliably (lab-internal pipelines tend to
     import their own package's class, not a same-named one in a
     sibling package). Tiebreaker: alphabetical file path (deterministic).
+    When the foreign key ``edge`` names an import alias, the module it was
+    imported from decides instead, and nothing is guessed.
 
     When ``log`` is provided AND multiple candidates exist, the
     resolution is recorded so the caller can surface it as a top-level
@@ -638,6 +641,9 @@ def _resolve_target_record(
         return None
     if len(candidates) == 1:
         return candidates[0]
+    imported = _index.imported_record(candidates, edge) if edge is not None else None
+    if imported is not None:
+        return imported
     selected = max(
         candidates,
         key=lambda c: (_shared_path_components(c.file, anchor_rec.file), c.file),
@@ -755,7 +761,7 @@ def _resolve_consumers(
     out: list[tuple[_index.ClassRecord, _index.FKEdge]] = []
     for child, edge in consumers_index.get(target_rec.qualname, ()):
         resolved = _resolve_target_record(
-            idx, edge.qualname_target, anchor_rec=child, log=log,
+            idx, edge.qualname_target, anchor_rec=child, log=log, edge=edge,
         )
         if resolved is not None and resolved == target_rec:
             out.append((child, edge))
@@ -781,7 +787,7 @@ def _record_ancestors(
     out: list[tuple[_index.ClassRecord, str, str]] = []
     for edge in rec.fk_edges:
         parent_rec = _resolve_target_record(
-            idx, edge.qualname_target, anchor_rec=rec, log=log,
+            idx, edge.qualname_target, anchor_rec=rec, log=log, edge=edge,
         )
         if parent_rec is not None:
             out.append((parent_rec, edge.kind, edge.evidence))
@@ -1096,11 +1102,11 @@ def _replay_on_path_heuristics(
         # on-path edge only.
         for edge in next_rec.fk_edges:
             silent_resolved = _resolve_target_record(
-                idx, edge.qualname_target, anchor_rec=next_rec, log=None,
+                idx, edge.qualname_target, anchor_rec=next_rec, log=None, edge=edge,
             )
             if silent_resolved is prev_rec:
                 _resolve_target_record(
-                    idx, edge.qualname_target, anchor_rec=next_rec, log=log,
+                    idx, edge.qualname_target, anchor_rec=next_rec, log=log, edge=edge,
                 )
                 break
 
@@ -1120,7 +1126,7 @@ def _hop_in_pk(
         return None
     for edge in rec.fk_edges:
         if edge.evidence == evidence and previous == _resolve_target_record(
-            idx, edge.qualname_target, anchor_rec=rec,
+            idx, edge.qualname_target, anchor_rec=rec, edge=edge,
         ):
             return edge.in_pk
     return None
@@ -1189,10 +1195,13 @@ def _records_for_qualname(
 
     A placeholder is left out when a real class has the same name, so it
     can't take over that class's foreign keys. It stays when it is the only
-    match: some classes simply have no literal ``definition``."""
+    match. A class whose ``definition`` isn't a plain string is not a
+    placeholder: it may be the very table the foreign key means."""
     short = qualname.rsplit(".", 1)[-1]
     records = tuple(r for r in idx.get(short, ()) if r.qualname == qualname)
-    real = tuple(r for r in records if not _index.is_placeholder(r))
+    real = tuple(
+        r for r in records if r.definition is None or not _index.is_placeholder(r)
+    )
     return real or records
 
 
