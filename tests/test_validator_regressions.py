@@ -3233,6 +3233,58 @@ def fixture_links_resolve_from_the_page_they_are_on(src_root):
     return ok
 
 
+def fixture_correct_text_is_not_reported(src_root):
+    """Correct pages that a check could mistake for a problem."""
+    ok = True
+    for check, text in [
+        (v.check_anti_patterns, "class A(SpyglassIngestion, dj.Imported): pass"),
+        (v.check_anti_patterns, "class A(SpyglassAnalysis, dj.Manual): pass"),
+        (v.check_imports, "from spyglass.common import common_nwbfile"),
+        (v.check_methods, "AnalysisNwbfile().get_abs_path(name)"),
+        (v.check_methods, "Interval(times).union(other)"),
+        (v.check_prose_paths, "# run scripts/db_graph.py"),
+    ]:
+        args = () if check is v.check_anti_patterns else (src_root,)
+        md = _write_named_md(
+            Path(tempfile.mkdtemp()), "position_v1_page.md",
+            f"# Test\n\n```python\n{text}\n```\n",
+        )
+        r = _run(check, md, *args)
+        ok &= _expect(
+            not r.failed and not r.warnings, f"not reported: {text!r}",
+            f"{r.failed + r.warnings}",
+        )
+    for text in ["Use LFPBandV1. Check (carefully) first.", "See Session (nwb)."]:
+        with _with_evals({"evals": [{"id": 1, "expected_output": text}]}):
+            r = v.ValidationResult()
+            v.check_evals_content(src_root, r)
+        ok &= _expect(not r.failed, f"not reported: {text!r}", f"{r.failed}")
+    return ok
+
+
+def fixture_calls_in_running_text_are_checked(src_root):
+    """A call quoted in a sentence is checked; a quoted misuse is allowed."""
+    md = _write_md(
+        """
+        # Test
+
+        Call `Session().bogus()`, then `PositionOutput.merge_get_part(key, no=1)`.
+        Never `(PositionOutput & key).merge_delete()`. Use `*Group.create_group()`
+        or `obj['a'](x)`, whose output is `x = {`.
+        """
+    )
+    r = _run(v.check_methods, md, src_root)
+    kwargs = _run(v.check_kwargs, md, src_root)
+    misuse = _run(v.check_anti_patterns, md)
+    return _expect(
+        [len(r.failed), len(r.warnings), len(kwargs.failed), len(misuse.failed)]
+        == [1, 0, 1, 0]
+        and "fixture.md:4: Session.bogus()" in r.failed[0],
+        "inline code: wrong method and keyword caught, quoted misuse allowed",
+        f"{r.failed + r.warnings + kwargs.failed + misuse.failed}",
+    )
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 

@@ -90,7 +90,7 @@ DOC_PLACEHOLDERS = {
     "Table", "Table1", "Table2", "MergeTable",
     "MyTable", "SomeTable", "UpstreamTable", "UpstreamA", "UpstreamB",
     "ParamTable", "SelectionTable", "MySelection", "DownstreamSelection",
-    "MyComputed", "Master",
+    "MyComputed", "AnyTable", "Master",
     # Loop variable (`for T in [...]: T().insert_from_nwbfile(...)`)
     "T",
 }
@@ -406,7 +406,9 @@ def check_module_exports(src_root, module_path, names, results, location):
     for name in names:
         if not name or not name.isidentifier():
             continue
-        if _search_name_in_file(src_root, mod_file, name):
+        if _search_name_in_file(
+            src_root, mod_file, name
+        ) or _resolve_module_file(src_root, f"{module_path}.{name}"):
             results.ok(f"{location}: {name} found in {module_path}")
         else:
             results.fail(f"{location}: '{name}' NOT FOUND in {module_path}")
@@ -615,7 +617,8 @@ class _ClassRegistry:
         self._index = _index.scan(src_root)
 
     def _records(self, class_name):
-        return [
+        # A class can have a stand-in elsewhere that only refers to the table.
+        return self._index.schema_records(class_name) or [
             r for r in self._index.get(class_name.rsplit(".", 1)[-1], ())
             if r.qualname == class_name
         ]
@@ -748,12 +751,36 @@ class MethodCall(NamedTuple):
     receiver: Receiver
 
 
-def _iter_method_calls():
+def _iter_inline_code(md_file):
+    """Yield ``(line, tree, {})`` for each code span that parses as Python.
+
+    A span that starts with a wildcard (`*Group.create_group()`) is skipped.
+    """
+    prose = _strip_fenced_blocks(md_file.read_text())
+    for m in _CODE_SPAN_PATTERN.finditer(prose):
+        code = m[0].strip("`").strip()
+        if code.startswith("*"):
+            continue
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            continue
+        yield prose[: m.start()].count("\n") + 1, tree, {}
+
+
+def _iter_method_calls(inline=False):
     """Yield a ``MethodCall`` for each call in the skill's Python blocks whose
-    receiver ``resolve_table`` can name."""
+    receiver ``resolve_table`` can name.
+
+    ``inline`` adds the calls quoted in running text. Leave them out of a check
+    for misuse, since the text quotes a misuse to warn against it.
+    """
     for md_file in collect_md_files():
         version = _version_from_markdown_file(md_file)
-        for block_start, tree, alias_map in _iter_aliased_blocks(md_file):
+        blocks = list(_iter_aliased_blocks(md_file))
+        if inline:
+            blocks.extend(_iter_inline_code(md_file))
+        for block_start, tree, alias_map in blocks:
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call) or not isinstance(
                     node.func, ast.Attribute
@@ -781,7 +808,7 @@ def check_methods(src_root, results, registry=None):
     if registry is None:
         registry = _ClassRegistry(src_root)
 
-    for call in _iter_method_calls():
+    for call in _iter_method_calls(inline=True):
         _classify_method_call(
             call.receiver.class_name, call.node.func.attr,
             call.receiver.is_instance, registry, results, call.location,
@@ -799,7 +826,7 @@ def check_kwargs(src_root, results, registry=None):
     if registry is None:
         registry = _ClassRegistry(src_root)
 
-    for call in _iter_method_calls():
+    for call in _iter_method_calls(inline=True):
         node, location = call.node, call.location
         method_name = node.func.attr
         if method_name in DATAJOINT_METHODS or method_name.startswith("_"):
@@ -2129,8 +2156,8 @@ def check_prose_paths(src_root, results: ValidationResult):
         seen.add(key)
         if "*" in path:
             continue
-        target = repo_root / path
-        if target.exists():
+        # `scripts/` names the skill's own scripts or Spyglass's.
+        if (repo_root / path).exists() or (SKILL_DIR / path).exists():
             results.ok(f"path: {location} -> {path} exists")
         else:
             results.fail(
@@ -2220,7 +2247,7 @@ def check_citation_lines(src_root, results: ValidationResult):
 # The leading \b and uppercase requirement on class_name avoid matching
 # lowercase variable refs like `rel.fetch()` in a discovery-step example.
 _EVAL_METHOD_CALL_PATTERN = re.compile(
-    r"\b([A-Z]\w+)\s*(\(\))?\s*\.\s*(\w+)\s*\("
+    r"\b([A-Z]\w+)(\(\))?\.(\w+)\("
 )
 
 
@@ -2638,10 +2665,10 @@ ANTI_PATTERNS = [
     (
         "spyglassmixin-not-first",
         "class inherits from dj.{Manual,Lookup,Computed,Imported,Part} "
-        "without SpyglassMixin/SpyglassMixinPart as the first parent — "
+        "without a Spyglass mixin as the first parent — "
         "required for Spyglass method overrides to work correctly",
-        # Match `class Foo(..., dj.Manual):` where SpyglassMixin /
-        # SpyglassMixinPart is NOT the first parent. Handles multi-line
+        # Match `class Foo(..., dj.Manual):` where the first parent is not a
+        # Spyglass mixin. Handles multi-line
         # class declarations — the negative lookahead spans leading
         # whitespace so `class Foo(\n    SpyglassMixin, dj.X):` correctly
         # passes (earlier `(?!SpyglassMixin\b)` at a fixed position would
@@ -2650,7 +2677,8 @@ ANTI_PATTERNS = [
             (m.start(), m.group(0))
             for m in re.finditer(
                 r"class\s+\w+\s*\("
-                r"(?!\s*(?:SpyglassMixin|SpyglassMixinPart)\b)"
+                r"(?!\s*(?:SpyglassMixin|SpyglassMixinPart|SpyglassIngestion"
+                r"|SpyglassAnalysis)\b)"
                 r"[^)]*\bdj\.(?:Manual|Lookup|Computed|Imported|Part)\b",
                 body,
             )

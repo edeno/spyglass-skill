@@ -35,7 +35,7 @@ python -c "import importlib.util as u, os; print(os.path.dirname(os.path.dirname
 - **Ambiguous class name.** Many names exist in both v0 and v1. Add `--file spyglass/<pipeline>/<version>/<file>.py` for `describe`, `--up`, and `--down`, or `--from-file` / `--to-file` with `--to`.
 - **Give the user DataJoint, not a path.** Turn the path into a runnable restriction or join, including renamed foreign keys and the merge hops, which need `merge_restrict` or `merge_get_part`.
 - **`describe` shows who declares a field; `heading` shows who exposes it.** An inherited key field appears downstream without being declared there. See [datajoint_api.md](datajoint_api.md#field-ownership).
-- **A declared path is not everything `make()` needs.** `LFPV1.make()` reads the raw ElectricalSeries through `Raw`, which an LFP band path may not suggest. For "what do I need to recreate this?", read `make()` too.
+- **A declared path is not everything `make()` needs.** `LFPV1().make()` reads the raw ElectricalSeries through `Raw`, which an LFP band path may not suggest. For "what do I need to recreate this?", read `make()` too.
 - **No database access?** Give the user the query to run. Don't invent row values.
 
 ## Identifiers that sound right but don't exist
