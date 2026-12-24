@@ -455,6 +455,9 @@ def _resolve_class(
     * ``(None, "not_found", [])`` — name not in the index.
     * ``(None, "ambiguous", candidates)`` — multiple matches; caller
       formats the candidate list for exit-3 output.
+
+    The record may be a class without a schema, such as a mixin; check
+    ``_index.is_placeholder`` where that matters.
     """
     # Accept dotted-qualname input (e.g., "LFPOutput.LFPV1",
     # "LFPBandSelection.LFPBandElectrode") by splitting on the last dot
@@ -473,9 +476,7 @@ def _resolve_class(
     # resolution does the same via `idx.schema_records`; without filtering
     # here the path/describe CLIs would surface a real-vs-shadow pair as
     # exit-3 ambiguous despite there being only one real record.
-    raw = [r for r in raw if not _index.is_placeholder(r)]
-    if not raw:
-        return None, "not_found", []
+    raw = [r for r in raw if not _index.is_placeholder(r)] or raw
     if file_hint:
         narrowed = [
             r for r in raw
@@ -1323,8 +1324,19 @@ def cmd_path(args: argparse.Namespace) -> int:
 
     def _resolve_or_emit(name: str, file_hint: str | None) -> _index.ClassRecord | int:
         rec, err, candidates = _resolve_class(name, idx, file_hint)
-        if rec is not None:
+        if rec is not None and not _index.is_placeholder(rec):
             return rec
+        if rec is not None:
+            payload = _not_found_payload(
+                name,
+                f"{rec.qualname} is defined at {rec.file}:{rec.line}, but it has no "
+                f"`definition` string of its own, so the source lists no foreign "
+                f"keys to follow. `describe` shows its bases and methods.",
+            )
+            return _finish(
+                payload, EXIT_NOT_FOUND,
+                human_render=lambda p: print(f"No path from source: {p['hint']}"),
+            )
         payload, exit_code, human_render = _unresolved(
             name, idx, err, candidates,
             "re-run with --from-file/--to-file (--to mode) or --file (--up/--down mode)",
@@ -1453,11 +1465,22 @@ def _describe_payload(
     # sub-mixin. Visited set guards diamond inheritance; max_depth keeps the
     # walk bounded.
     inherited: list[dict] = []
-    # Walk warnings surface in the JSON payload (top-level `warnings`
-    # field) so an agent reading only --json sees them. De-duped per
-    # (kind, base) within a single describe call: a wide diamond chain
-    # emits one warning per problematic base, not one per visiting path.
-    walk_warnings: list[dict] = []
+    # Warnings surface in the JSON payload (top-level `warnings`
+    # field) so an agent reading only --json sees them. Those of the walk are
+    # de-duped per (kind, base) within a single describe call: a wide diamond
+    # chain emits one warning per problematic base, not one per visiting path.
+    warnings: list[dict] = []
+    if _index.is_placeholder(rec):
+        warnings.append({
+            "kind": "no_schema",
+            "class": rec.qualname,
+            "message": (
+                "this class has no `definition` string of its own that lists "
+                "fields or keys: it may be a mixin or helper, inherit its "
+                "schema, or build it in code. The empty field and foreign-key "
+                "lists don't mean it has none."
+            ),
+        })
     if not no_inherited:
         # Per-call scope: multiple describe() invocations in the same
         # process must walk independently. A module-level visited set
@@ -1480,7 +1503,7 @@ def _describe_payload(
                 # otherwise.
                 if base_name not in warned_unresolved:
                     warned_unresolved.add(base_name)
-                    walk_warnings.append({
+                    warnings.append({
                         "kind": "unresolved_transitive_base",
                         "base": base_name,
                         "message": (
@@ -1499,7 +1522,7 @@ def _describe_payload(
                 # means a refactor extended the chain past the cap.
                 if base_name not in warned_truncated:
                     warned_truncated.add(base_name)
-                    walk_warnings.append({
+                    warnings.append({
                         "kind": "depth_truncated",
                         "base": base_name,
                         "max_depth": max_depth,
@@ -1583,11 +1606,11 @@ def _describe_payload(
         "body_methods": body_methods,
         "inherited_methods": inherited,
         "parts": parts_out,
-        # Inheritance-walk warnings (unresolved transitive bases or
-        # depth-truncation). Empty list when the walk completed cleanly.
-        # Lives in the JSON so an agent reading only --json sees it; the
-        # human renderer prints them under a "Warnings:" section too.
-        "warnings": walk_warnings,
+        # A missing schema, unresolved transitive bases or depth truncation.
+        # Empty list when there is nothing to warn about. Lives in the JSON so
+        # an agent reading only --json sees it; the human renderer prints them
+        # under a "warnings:" section too.
+        "warnings": warnings,
     }
 
 
@@ -1827,6 +1850,9 @@ def cmd_find_method(args: argparse.Namespace) -> int:
             "kind": "not_found",
             "method": args.method_name,
             "hint": (
+                "private methods (leading `_`) are not indexed, so this one may "
+                "still exist; search the source for it."
+                if args.method_name.startswith("_") else
                 "no class in this Spyglass index defines a method by this name. "
                 "The method may come from a datajoint base class (fetch, fetch1, "
                 "insert, populate, …) — check datajoint docs. Or it may live in "
@@ -1930,12 +1956,13 @@ def cmd_info(args: argparse.Namespace) -> int:
         # Warning kinds emitted in payload `warnings` arrays. Top-level
         # `warnings` on path/walk payloads carries `heuristic_resolution`
         # entries from same-package preference. The describe payload
-        # carries `unresolved_transitive_base` and `depth_truncated`
-        # entries from the inheritance walk.
+        # carries `no_schema`, and `unresolved_transitive_base` and
+        # `depth_truncated` from the inheritance walk.
         "warning_kinds": [
             "heuristic_resolution",       # path/walk: same-qualname disambiguated
             "unresolved_transitive_base", # describe: inheritance chain dead-end
             "depth_truncated",            # describe: inheritance walk hit depth cap
+            "no_schema",                  # describe: no literal `definition`
         ],
         # Every payload kind's top-level field set. ``info`` itself is
         # static, so ``source_root`` is always null on info payloads;

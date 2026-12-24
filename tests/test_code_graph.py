@@ -3916,6 +3916,39 @@ def fixture_registered_mixins_cover_the_whole_chain(src_root: Path) -> bool:
     return True
 
 
+def fixture_classes_without_a_schema_are_not_missing(src_root: Path) -> bool:
+    """A mixin exists: ``describe`` shows it and says it has no schema, and
+    ``path`` says why there is nothing to follow. Private methods aren't
+    indexed, which is not the same as not existing."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), _MIXIN_TREE)
+
+        def run(*args: str, rc: int) -> dict | None:
+            return _payload_or_fail(
+                _run_code_graph([*args, "--src", str(src), "--json"]), str(args), rc=rc,
+            )
+
+        mixin = run("describe", "SpyglassMixin", rc=0)
+        table = run("describe", "Group", rc=0)
+        path = run("path", "--down", "SpyglassMixin", rc=4)
+        private = run("find-method", "_secret", rc=4)
+        unknown = run("find-method", "secret", rc=4)
+    if None in (mixin, table, path, private, unknown):
+        return False
+    checks = [
+        ("describe mixin warnings", [w["kind"] for w in mixin["warnings"]], ["no_schema"]),
+        ("describe table warnings", table["warnings"], []),
+        ("path hint names the class", "spyglass/utils/dj_mixin.py:2" in path["hint"], True),
+        ("path suggestions", path["suggestions"], []),
+        ("private hint", "private" in private["hint"], True),
+        ("public hint", "private" in unknown["hint"], False),
+    ]
+    if not all(_check_equal(*check) for check in checks):
+        return False
+    print("  [ok] classes without a schema, and private methods, aren't called missing")
+    return True
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
