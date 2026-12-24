@@ -346,10 +346,12 @@ merge_groups=None, apply_merge=False, metrics=None, description="")`
   but filters and viewers ignore them.
 - `merge_groups`: `[[unit_a, unit_b], ...]`. They are recorded as suggestions
   unless `apply_merge=True`, which gives each merged unit a new ID (highest ID + 1).
-  Suggestions can't be read back reliably, so keep the list yourself.
+  To read suggestions back, use the `merge_groups` column of `CurationV1.get_sorting(key,
+  as_dataframe=True)`; `get_merged_sorting` raises `AttributeError` on them.
 - **Merged units have spike times out of order.** Use `np.sort` on each train from
   `fetch_spike_data`, `get_spike_times` or the unit table before computing intervals
-  or using `np.searchsorted`.
+  or using `np.searchsorted`. `MetricCuration` doesn't sort them, so its
+  `isi_violation` is too low for merged units; compute it from the sorted train.
 - **A child inherits nothing from its parent.** It starts from the original sort's
   units, so labels and earlier merges are lost unless you pass them again, including
   a label for each new merged ID. `exclude_noise` keeps every unit that has no label.
@@ -429,8 +431,9 @@ raises it, look for `spike_times_to_valid_samples` in the installed
 
 `BurstPair` scores unit pairs that may be one neuron split in two, using waveform
 similarity, ISI violations and cross-correlogram asymmetry. It only suggests; you
-decide which pairs to merge. Run it on a curation without applied merges: it needs
-unit IDs 1 to N with no gaps. Tutorial: `12_Burst_Merge_Curation.ipynb`.
+decide which pairs to merge. Run it on a curation made with `merge_groups=None`, such
+as the initial one: stored groups, even an empty list, raise `AttributeError`, and it
+needs unit IDs 1 to N, which applied merges break. Tutorial: `12_Burst_Merge_Curation.ipynb`.
 
 ```python
 from spyglass.spikesorting.v1.burst_curation import BurstPairSelection, BurstPair

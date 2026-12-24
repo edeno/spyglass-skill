@@ -84,8 +84,8 @@ keys, read `TrodesPosParams().default_params` or fetch an existing row with
 | `led1_is_front` | 1 | which LED is at the front |
 | `is_upsampled`, `upsampling_sampling_rate`, `upsampling_interpolation_method` | 0, `None`, `"linear"` | resample to a fixed rate |
 
-Reducing either smoothing value gives a noisier speed trace. Ripple, MUA and
-decoding steps threshold on speed, so a noisy trace crosses those thresholds more
+Reducing either smoothing value gives a noisier speed trace. Ripple and MUA
+detection threshold on speed, so a noisy trace crosses those thresholds more
 often. The values are used in `IntervalPositionInfo.calculate_position_info`
 (`common/common_position.py`).
 

@@ -56,12 +56,12 @@ CurationV1.insert_curation(
     sorting_id=sorting_id,
     parent_curation_id=curation_id,
     labels=labels,
-    merge_groups=merge_groups,
+    merge_groups=merge_groups or None,                        # [] would break BurstPair
     description="manual curation via FigURL",
 )
 ```
 
-Pass the URI string itself; the methods load it. This records merge groups without applying them, and Spyglass can't read them back: a link generated from that curation drops pairs and fails on larger groups. Keep the printed list, or apply the merges; see [spikesorting_v1_pipeline.md](spikesorting_v1_pipeline.md) for `apply_merge` and for registering the curation in `SpikeSortingOutput`.
+Pass the URI string itself; the methods load it. This records merge groups without applying them. `CurationV1.get_sorting(key, as_dataframe=True)` shows them: its `merge_groups` column lists, as text, the units to merge with each unit. `get_merged_sorting` and a link generated from that curation can't use them. To use the merges, apply them; see [spikesorting_v1_pipeline.md](spikesorting_v1_pipeline.md) for `apply_merge` and for registering the curation in `SpikeSortingOutput`.
 
 ### `Sorting object must have a 'curation_label' column`
 

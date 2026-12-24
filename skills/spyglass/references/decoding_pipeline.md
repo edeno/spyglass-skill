@@ -51,9 +51,11 @@ ClusterlessDecodingV1 ────────→ DecodingOutput ←────
 - **`PositionGroup`**, pointing to one or more `PositionOutput` entries.
 - **A `DecodingParameters` row**.
 - **`encoding_interval` and `decoding_interval`**, two `IntervalList` names. They
-  can be the same. Every sample in `encoding_interval` with a position trains the
-  model; there is no speed threshold. A whole epoch therefore includes rest and
-  sharp-wave ripples. For replay analysis, consider an interval of running periods.
+  can be the same. There is no speed threshold: `encoding_interval` is used as given.
+  **For sorted spikes, an interval that leaves out part of the data biases the place
+  fields** (`non_local_detector` 0.6.9). Spikes outside it are dropped, but the
+  animal's time there still counts as occupancy, so rates come out too low wherever
+  it spent that time. Clusterless models drop both.
 - **`estimate_decoding_params`**: 0 uses the parameters as given; 1 (the table
   default) also fits the initial conditions and the discrete state transitions to
   the data. It is part of the key, so always set it.
@@ -291,8 +293,8 @@ of `PositionOutput` rows in the session, and several members in a group are fine
   causal posterior in the results.
 - `interval_labels` `(time,)`: 0, 1, 2, ... for each decoding interval with position
   samples. Empty intervals are skipped, so a label can differ from the row in
-  `valid_times`. -1 marks
-  times outside every interval, and occurs only with `estimate_decoding_params=1`.
+  `valid_times`. With `estimate_decoding_params=1`, -1 marks times outside every
+  interval, and intervals with no position sample between them share a label.
 - `states`: state names. `initial_conditions` and `discrete_state_transitions` are
   the model values used.
 
@@ -322,7 +324,9 @@ decoded = pd.DataFrame(
 )
 
 # The animal's actual position. For a 1D model, use fetch_linear_position_info.
+# It covers the encoding interval too, so select the decoded times.
 position_df, position_names = DecodingOutput.fetch_position_info(merge_key)
+actual = position_df.loc[decoded.index, position_names]
 ```
 
 **The `nonlocal_*` models need one more check.** `Local` means "at the animal's
@@ -364,11 +368,19 @@ partial key:
 To list a session's decodings: `DecodingOutput.merge_restrict({"nwb_file_name":
 nwb_file})`, which is `None` when there are none.
 
-`(ClusterlessDecodingV1 & selection_key).get_ahead_behind_distance()` gives the
-decoded position relative to the animal. **Use it only with `contfrag_*` models.**
-For `nonlocal_*` models it counts the `Local` and `No-Spike` probability at the last
-position bin, so the animal looks far from its decoded position exactly when `Local`
-is likely. There, compare `decoded` with the animal's position as in the section above.
+`(ClusterlessDecodingV1 & selection_key).get_ahead_behind_distance(time_slice=
+slice(start, end))` gives the signed distance from the animal to its decoded position
+along the track, positive when ahead. It can be wrong without an error:
+
+- **Always pass a `time_slice` that lies inside one decoding interval.** Decoded and
+  actual positions are paired by row, not by time, and the actual ones also cover the
+  encoding interval and any gap between decoding intervals.
+- **Use it only with 1D `contfrag_*` models.** For `nonlocal_*` models it counts the
+  `Local` and `No-Spike` probability at the last position bin, so the animal looks far
+  from its decoded position exactly when `Local` is likely. 2D models raise
+  `TypeError: 'NoneType' object is not iterable`.
+
+For the other models, compare `decoded` with `actual` from the section above.
 
 ## JAX / XLA OOM on long sessions
 
