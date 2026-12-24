@@ -256,6 +256,14 @@ def test_import_check_reports_the_error_line(verify_module, install_spyglass):
     assert "WaveformExtractor" in result.message
 
 
+def test_import_check_hides_a_password_in_the_error(verify_module, install_spyglass):
+    install_spyglass("raise OSError(\"can't reach mysql://root:hunter2@lab.example\")\n")
+    result = verify_module.check_spyglass_importable()
+    assert result.status == "fail"
+    assert "OSError" in result.message
+    assert "hunter2" not in result.message + str(result.evidence)
+
+
 def test_import_check_times_out(verify_module, install_spyglass, monkeypatch):
     install_spyglass("import time\ntime.sleep(30)\n")
     monkeypatch.setattr(verify_module, "_IMPORT_TIMEOUT_S", 1)

@@ -37,6 +37,7 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -196,7 +197,8 @@ def check_spyglass_importable() -> CheckResult:
             )
     if proc.returncode != 0:
         stderr = proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"]
-        error = stderr[-1][:300]
+        # A database URL in the message can hold a password; it ends at the "@".
+        error = re.sub(r"\S+@", "***@", stderr[-1])[:300]
         return CheckResult(
             name="spyglass_importable",
             status="fail",

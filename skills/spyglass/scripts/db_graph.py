@@ -181,7 +181,10 @@ ERROR_KINDS = {
     "datajoint_import": "DataJoint is not installed for this Python.",
     "spyglass_import": "Spyglass is not installed for this Python.",
     "import_error": "The module exists but raised while being imported.",
-    "config": "No saved database user or password; DataJoint would prompt.",
+    "config": (
+        "No saved database user or password, so DataJoint would prompt; or "
+        "database.host is a URL and not a bare host name."
+    ),
     "auth": "The server rejected the credentials or privileges.",
     "connection": "The server could not be reached, or the connection dropped.",
     "schema": "The table or schema is not declared on this server.",
@@ -424,8 +427,16 @@ class _GuardState:
 _guard = _GuardState()
 
 
+def _is_url(host: object) -> bool:
+    """Whether a database.host value can hold more than a host, such as a password."""
+    return "@" in str(host) or "/" in str(host)
+
+
 def _install_read_only_guard() -> None:
     """Make DataJoint refuse writes for the rest of this process.
+
+    It also refuses to connect to a host that may contain a password, and to
+    ask for one on the terminal.
 
     See "Read-only enforcement" in the module docstring. Raises
     ``_ImportFailed`` when DataJoint is missing (``datajoint_import``) or has
@@ -445,6 +456,7 @@ def _install_read_only_guard() -> None:
             hint=_WRONG_PYTHON_HINT,
         ) from exc
     try:
+        original_connect = connection.Connection.__init__
         original_query = connection.Connection.query
         original_insert = table.Table.insert
         access_error = errors.AccessError
@@ -466,6 +478,18 @@ def _install_read_only_guard() -> None:
         def __init__(self, blocked: str) -> None:
             super().__init__(f"db_graph.py is read-only; refused: {blocked}")
             self.blocked = blocked
+
+    def connect(self, host, *args, **kwargs):  # noqa: ANN001, ANN202
+        # The client's error message would repeat the host, password included.
+        if _is_url(host):
+            raise _ImportFailed(
+                "config",
+                "database.host must be a bare host name, such as "
+                "db.example.org, not a URL. Put the user in database.user and "
+                "the password in database.password (DJ_HOST, DJ_USER and "
+                "DJ_PASS set the same three).",
+            )
+        original_connect(self, host, *args, **kwargs)
 
     def query(self, query, *args, **kwargs):  # noqa: ANN001, ANN202
         if not _READ_STATEMENT_RE.match(query):
@@ -491,6 +515,7 @@ def _install_read_only_guard() -> None:
             ),
         )
 
+    connection.Connection.__init__ = connect
     connection.Connection.query = query
     table.Table.insert = insert
     # ``conn()`` looks both names up in its own module.
@@ -2554,7 +2579,8 @@ def _build_db_envelope() -> dict:
         import datajoint as dj  # ty: ignore[unresolved-import]
 
         cfg = getattr(dj, "config", {}) or {}
-        info["host"] = cfg.get("database.host")
+        host = cfg.get("database.host")
+        info["host"] = "(hidden: a URL)" if _is_url(host) else host
         info["user"] = cfg.get("database.user")
         prefix = cfg.get("database.prefix")
         if not prefix:
@@ -4160,8 +4186,12 @@ def _scrub_secrets(text: str) -> str:
     Plan: never print raw passwords, connection URLs with credentials,
     or full tracebacks. DataJoint error text occasionally embeds parts
     of the connection string (especially ``OperationalError`` from
-    pymysql). Replace anything that looks like ``user:password@host``.
+    pymysql). Replace anything that looks like ``user:password@host``, and the
+    configured host if it is a URL.
     """
+    host = getattr(sys.modules.get("datajoint"), "config", {}).get("database.host")
+    if host and _is_url(host):
+        text = text.replace(str(host), "***")
     # Replace `name:secret@host` with `name:***@host`. Greedy, because a
     # password can itself contain "@".
     text = re.sub(r"([\w\-.]+):(?!//)\S+@", r"\1:***@", text)

@@ -522,6 +522,9 @@ def build_fake_datajoint_sandbox(target: Path) -> Path:
 
 
             class Connection:
+                def __init__(self, host, user, password):
+                    self.host = host
+
                 def query(self, query, args=(), **kwargs):
                     _record(query)
 
@@ -529,9 +532,12 @@ def build_fake_datajoint_sandbox(target: Path) -> Path:
             def conn():
                 import datajoint
 
-                if datajoint.config.get("database.password") is None:
+                config = datajoint.config
+                if config.get("database.password") is None:
                     getpass("Please enter DataJoint password: ")
-                return Connection()
+                return Connection(*(
+                    config[f"database.{key}"] for key in ("host", "user", "password")
+                ))
             '''
         )
     )

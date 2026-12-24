@@ -6495,6 +6495,40 @@ def fixture_path_lookup_error_keeps_the_known_step(args: argparse.Namespace) -> 
     return True
 
 
+def fixture_password_in_the_host_setting_is_not_shown(
+    args: argparse.Namespace,
+) -> bool:
+    """A URL as database.host can hold the password: refused before anything
+    connects, and never printed, wherever the module sets or uses it."""
+    connects = "dj.conn()"
+    opens_its_own = "raise OSError(f\"can't reach {dj.config['database.host']}\")"
+    for host in ("root:hunter2@lab.example", "hunter2@lab.example",
+                 "mysql://root:hunter2@lab.example"):
+        for label, statement, kind in (
+            ("connecting", connects, "config"),
+            ("own error", opens_its_own, "import_error"),
+            ("no error", "", None),
+        ):
+            source = textwrap.dedent(_LAB_CLASS) + (
+                f"\ndj.config['database.host'] = {host!r}\n{statement}\n"
+            )
+            result = _run_lab_module(args, source)
+            if "hunter2" in result[1] + result[2]:
+                print(f"  [FAIL] {label}, host={host}: password printed: {result[:3]!r}")
+                return False
+            if kind is not None and _expect_error(
+                f"{label}, host={host}", result, rc=5,
+                payload_kind="db_error", error_kind=kind,
+            ) is None:
+                return False
+    rc, out, _, _ = _run_lab_module(args, _LAB_CLASS)
+    if rc != 0 or json.loads(out)["db"]["host"] != "fake-host.example":
+        print(f"  [FAIL] a plain host is not reported: rc={rc}, {out[:300]!r}")
+        return False
+    print("  [ok] password in database.host: refused, and never printed")
+    return True
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
