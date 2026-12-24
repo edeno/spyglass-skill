@@ -203,6 +203,8 @@ class FakeRelation:
     def _holds(self, field: str, stored: object, value: object) -> bool:
         """Compare as MySQL does: decimals by value, enums ignoring case."""
         attr = self.heading.attributes.get(field)
+        if stored is None:
+            return False
         if attr is not None and attr.type.startswith("decimal"):
             return Decimal(str(stored)) == Decimal(str(value))
         if attr is not None and attr.type.startswith("enum"):

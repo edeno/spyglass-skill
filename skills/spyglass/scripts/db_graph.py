@@ -2070,25 +2070,33 @@ def _check_text_value(field: str, value: str, column_type: str) -> None:
                 field=field,
                 received=value,
             ) from exc
-    elif kind.startswith("enum("):
+    # MySQL's own comparison also ignores accents and trailing spaces, and the
+    # type shows a backslash escaped. Those are left to MySQL.
+    elif kind.startswith("enum(") and f"{column_type}{value}".isascii() and (
+        "\\" not in f"{column_type}{value}"
+    ):
         choices = [
             c.replace("''", "'") for c in re.findall(r"'((?:[^']|'')*)'", column_type)
         ]
         # MySQL ignores case here.
-        if value.lower() not in [c.lower() for c in choices]:
+        if value.rstrip().lower() not in [c.rstrip().lower() for c in choices]:
             raise _InvalidQuery(
                 "not_an_enum_value",
                 f"{field!r} can only be one of {choices!r}, not {value!r}.",
                 field=field,
                 received=value,
             )
-    # MySQL refuses a bad date or datetime itself, but reads a bad time as 0.
+    # MySQL refuses a bad date or datetime itself, but a bad time matches nothing.
     elif re.match(r"time\b", kind) and not re.fullmatch(
-        r"[-0-9:. ]*[0-9][-0-9:. ]*", value
+        r"-?([0-7]?[0-9]{1,2}|8[0-2][0-9]|83[0-8]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?",
+        value,
     ):
         raise _InvalidQuery(
             "bad_value",
-            f"{field!r} is a time column, but {value!r} is not a time.",
+            (
+                f"{field!r} is a time column, but {value!r} is not a time "
+                "between -838:59:59 and 838:59:59. Write it as HH:MM:SS."
+            ),
             field=field,
             received=value,
         )
@@ -2161,7 +2169,15 @@ def _parse_number(field: str, raw: str, column_type: str) -> int | float | str:
             received=raw,
         )
     if column_type.lower().startswith(("decimal", "numeric")):
-        return format(decimal.Decimal(raw), "f")
+        exact = decimal.Decimal(raw)
+        if abs(exact.adjusted()) > 65:
+            raise _InvalidQuery(
+                "bad_value",
+                f"{raw!r} has more digits than a decimal column can hold (65).",
+                field=field,
+                received=raw,
+            )
+        return format(exact, "f")
     return number
 
 
@@ -2230,8 +2246,29 @@ def _parse_key_args(
                         received=value,
                     )
 
+                def _exact_float(
+                    token: str, *, field: str = field, value: str = value
+                ) -> float:
+                    number = float(token)
+                    if math.isfinite(number) and (
+                        decimal.Decimal(repr(number)) != decimal.Decimal(token)
+                    ):
+                        raise _InvalidQuery(
+                            "bad_value",
+                            (
+                                f"--key-json {field}=... has more digits than "
+                                f"a JSON number keeps. Pass --key {field}={token}."
+                            ),
+                            field=field,
+                            received=value,
+                        )
+                    return number
+
                 try:
-                    parsed = json.loads(value, parse_constant=_refuse_constant)
+                    parsed = json.loads(
+                        value, parse_constant=_refuse_constant,
+                        parse_float=_exact_float,
+                    )
                 except json.JSONDecodeError as exc:
                     raise _InvalidQuery(
                         "malformed_key",

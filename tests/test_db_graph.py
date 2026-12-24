@@ -1644,7 +1644,8 @@ def _setup_typed_sandbox(tmp: Path) -> None:
     """``Typed``: text columns that hold number-like values, and number columns."""
     same_in_every_row = {
         "big": 9007199254740993, "wide": 0.1, "kind": "0",
-        "amount": "123456789012345.678", "at": "10:11:12",
+        "amount": "123456789012345.678", "at": "10:11:12", "due": "-01:30:00",
+        "place": "x,y", "blank": "", "accent": "Café",
         "tags": "0", "note": "0", "uid": "0", "path": "hash", "movie": "hash",
     }
     _setup_fakes_sandbox(
@@ -1663,6 +1664,10 @@ def _setup_typed_sandbox(tmp: Path) -> None:
             "wide": "double",
             "amount": "decimal(18,3)",
             "at": "time",
+            "due": "time",
+            "place": "enum('x,y','it''s','')",
+            "blank": "enum('x,y','it''s','')",
+            "accent": "enum('Café','bar')",
             "kind": "char(1)",
             "tags": "set('0','1')",
             "note": "text",
@@ -1723,6 +1728,17 @@ def fixture_key_values_follow_the_column_type(args: argparse.Namespace) -> bool:
         ("--key", "amount=123456789012345.678", 6),
         ("--key", "amount=123456789012345.67", 0),
         ("--key", "at=10:11:12", 6),
+        ("--key", "at=100:00:00", 0),
+        ("--key", "at=10:11:12.5", 0),
+        ("--key", "due=-01:30:00", 6),
+        ("--key", "place=x,y", 6),
+        ("--key", "place=it's", 0),
+        ("--key", "blank=", 6),
+        # MySQL also ignores accents and trailing spaces, so these can match.
+        ("--key", "accent=cafe", 0),
+        ("--key", "bad_channel=False ", 0),
+        ("--key", "amount=1.5e2", 0),
+        ("--key-json", "amount=1.50", 0),
         # MySQL ignores case in an enum.
         ("--key", "bad_channel=false", 5),
         ("--key", "kind=0", 6),
@@ -1751,7 +1767,14 @@ def fixture_key_values_follow_the_column_type(args: argparse.Namespace) -> bool:
         ("--key", "path=/data/a.nwb", "file_restriction_refused"),
         ("--key", "movie=a.mp4", "file_restriction_refused"),
         ("--key", "amount=abc", "not_a_number"),
+        ("--key", "amount=1e-99999999", "bad_value"),
+        ("--key-json", "amount=123456789012345.6789", "bad_value"),
         ("--key", "at=junk", "bad_value"),
+        ("--key", "at=25:99:99", "bad_value"),
+        ("--key", "at=10:75:00", "bad_value"),
+        ("--key", "at=839:00:00", "bad_value"),
+        ("--key", "at=10.11.12", "bad_value"),
+        ("--key", "place=x", "not_an_enum_value"),
         ("--key", "bad_channel=0", "not_an_enum_value"),
         ("--key", "wide=abc", "not_a_number"),
         ("--key-json", "bad_channel=false", "text_column_needs_text"),
