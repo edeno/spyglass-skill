@@ -61,6 +61,8 @@ import textwrap
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import fakes
+
 SCRIPT_DIR = Path(__file__).resolve().parent.parent / "skills" / "spyglass" / "scripts"
 DB_GRAPH = SCRIPT_DIR / "db_graph.py"
 
@@ -119,6 +121,17 @@ def _parse_json_or_fail(stdout: str, label: str) -> dict | None:
         print(f"  [FAIL] {label}: stdout is not valid JSON: {e}")
         print(f"         stdout: {stdout[:400]!r}")
         return None
+
+
+def _payload_or_fail(
+    result: tuple[int, str, str], label: str, *, rc: int
+) -> dict | None:
+    """The parsed payload if the run exited with ``rc``, else a fail line and None."""
+    got, out, err = result
+    if got != rc:
+        print(f"  [FAIL] {label}: expected rc={rc}, got {got}; stderr: {err[:300]!r}")
+        return None
+    return _parse_json_or_fail(out, label)
 
 
 # ---------------------------------------------------------------------------
@@ -1210,10 +1223,8 @@ def _setup_fakes_sandbox(
     one if installed, removing the live-DB dependency for fixtures
     that exercise restriction / fetch / heading paths.
     """
-    import fakes as _fakes_module
-
-    _fakes_module.prepare_sandbox(tmp)
-    _fakes_module.write_fake_test_module(
+    fakes.prepare_sandbox(tmp)
+    fakes.write_fake_test_module(
         tmp,
         module_name=module_name,
         class_name=class_name,
@@ -1283,10 +1294,7 @@ def fixture_find_instance_fakes_restriction_and_fetch(args: argparse.Namespace) 
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:300]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "fakes restriction+fetch")
+    payload = _payload_or_fail((rc, out, err), "fakes restriction+fetch", rc=0)
     if payload is None:
         return False
     if payload.get("kind") != "find-instance":
@@ -1530,9 +1538,7 @@ def fixture_find_instance_fakes_safe_serialization_envelopes(
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
         # Fake datajoint + fakes copy.
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         # Synthetic module written directly so the rows can construct
         # bytes / datetime / UUID / NaN values via real Python
         # expressions (write_fake_test_module's repr-based path can't
@@ -1594,10 +1600,7 @@ def fixture_find_instance_fakes_safe_serialization_envelopes(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:300]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "fakes serialization")
+    payload = _payload_or_fail((rc, out, err), "fakes serialization", rc=0)
     if payload is None:
         return False
     rows = payload.get("rows", [])
@@ -2376,9 +2379,7 @@ def fixture_merge_fakes_routes_part_only_field_to_part(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         _write_fake_merge_module(tmp)
         rc, out, err = _run_db_graph(
             [
@@ -2397,10 +2398,7 @@ def fixture_merge_fakes_routes_part_only_field_to_part(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:300]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "merge routing payload")
+    payload = _payload_or_fail((rc, out, err), "merge routing payload", rc=0)
     if payload is None:
         return False
     if payload.get("kind") != "merge":
@@ -2454,9 +2452,7 @@ def fixture_merge_fakes_count_unbounded_by_limit(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
 
         master_rows = ", ".join(
             f"{{'merge_id': 'm-{i:03d}', 'source': 'PartA'}}"
@@ -2603,9 +2599,7 @@ def fixture_merge_fakes_ids_dedup_when_part_rows_share_master(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         (tmp / "fakemerge_dup.py").write_text(
             "\n".join(
                 [
@@ -2675,10 +2669,7 @@ def fixture_merge_fakes_ids_dedup_when_part_rows_share_master(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "merge dedup payload")
+    payload = _payload_or_fail((rc, out, err), "merge dedup payload", rc=0)
     if payload is None:
         return False
     if payload.get("count") != 2:
@@ -2728,9 +2719,7 @@ def fixture_merge_fakes_rows_pagination_dedupes_master_keys(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         part_rows = ", ".join(
             [
                 f"{{'merge_id': 'm-1', 'subject_id': 'aj80', "
@@ -2801,10 +2790,7 @@ def fixture_merge_fakes_rows_pagination_dedupes_master_keys(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "merge skew payload")
+    payload = _payload_or_fail((rc, out, err), "merge skew payload", rc=0)
     if payload is None:
         return False
     if payload.get("count") != 2:
@@ -2908,9 +2894,7 @@ def fixture_find_instance_fakes_nested_non_finite_in_fetched_rows_envelopes(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         (tmp / "fakenest.py").write_text(
             "\n".join(
                 [
@@ -2954,12 +2938,7 @@ def fixture_find_instance_fakes_nested_non_finite_in_fetched_rows_envelopes(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(
-            f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}"
-        )
-        return False
-    payload = _parse_json_or_fail(out, "nested non-finite payload")
+    payload = _payload_or_fail((rc, out, err), "nested non-finite payload", rc=0)
     if payload is None:
         return False
     # Strict-JSON round-trip: this fails if any NaN / Inf leaked through.
@@ -3020,9 +2999,7 @@ def fixture_find_instance_fakes_blob_dict_with_non_string_keys_envelopes(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         (tmp / "fakebadkey.py").write_text(
             "\n".join(
                 [
@@ -3063,12 +3040,7 @@ def fixture_find_instance_fakes_blob_dict_with_non_string_keys_envelopes(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(
-            f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}"
-        )
-        return False
-    payload = _parse_json_or_fail(out, "tuple-key dict payload")
+    payload = _payload_or_fail((rc, out, err), "tuple-key dict payload", rc=0)
     if payload is None:
         return False
     rows = payload.get("rows", [])
@@ -3119,9 +3091,7 @@ def fixture_find_instance_fakes_pathological_blob_objects_envelope_per_field(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         (tmp / "fakehostile.py").write_text(
             "\n".join(
                 [
@@ -3175,12 +3145,7 @@ def fixture_find_instance_fakes_pathological_blob_objects_envelope_per_field(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(
-            f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}"
-        )
-        return False
-    payload = _parse_json_or_fail(out, "hostile blob payload")
+    payload = _payload_or_fail((rc, out, err), "hostile blob payload", rc=0)
     if payload is None:
         return False
     try:
@@ -3271,9 +3236,7 @@ def fixture_merge_fakes_master_only_field_silent_no_op_refused(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         _write_fake_merge_module(tmp)
         rc, out, err = _run_db_graph(
             [
@@ -3288,10 +3251,7 @@ def fixture_merge_fakes_master_only_field_silent_no_op_refused(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 2:
-        print(f"  [FAIL] expected rc=2, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "silent_no_op refusal payload")
+    payload = _payload_or_fail((rc, out, err), "silent_no_op refusal payload", rc=2)
     if payload is None:
         return False
     if payload.get("kind") != "invalid_query":
@@ -3322,9 +3282,7 @@ def fixture_merge_fakes_part_master_mismatch_exits_3(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         _write_fake_merge_module(tmp)
         # Add a second master that PartA does NOT point at; supply it
         # to --merge-master to trigger the mismatch.
@@ -3548,9 +3506,7 @@ def _write_fake_setop_module(target: Path) -> None:
 
 def _setup_setop_sandbox(tmp: Path) -> None:
     """Build a sandbox with the fake datajoint and the setop module."""
-    import fakes as _fakes_module
-
-    _fakes_module.prepare_sandbox(tmp)
+    fakes.prepare_sandbox(tmp)
     _write_fake_setop_module(tmp)
 
 
@@ -3580,10 +3536,7 @@ def fixture_setop_fakes_intersect_returns_shared_keys(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "intersect payload")
+    payload = _payload_or_fail((rc, out, err), "intersect payload", rc=0)
     if payload is None:
         return False
     query = payload.get("query", {})
@@ -3726,9 +3679,7 @@ def fixture_setop_fakes_intersect_secondary_only_overlap_refused(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         (tmp / "secondary_share.py").write_text(
             "\n".join(
                 [
@@ -3830,10 +3781,7 @@ def fixture_setop_fakes_restriction_routes_to_partner(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "partner-routed payload")
+    payload = _payload_or_fail((rc, out, err), "partner-routed payload", rc=0)
     if payload is None:
         return False
     routing = payload.get("query", {}).get("restriction_applied_to", {})
@@ -4041,9 +3989,7 @@ def _write_fake_grouping_module(target: Path) -> None:
 
 
 def _setup_grouping_sandbox(tmp: Path) -> None:
-    import fakes as _fakes_module
-
-    _fakes_module.prepare_sandbox(tmp)
+    fakes.prepare_sandbox(tmp)
     _write_fake_grouping_module(tmp)
 
 
@@ -4077,10 +4023,7 @@ def fixture_grouped_count_fakes_group_by_table_eval19_shape(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "grouped_count payload")
+    payload = _payload_or_fail((rc, out, err), "grouped_count payload", rc=0)
     if payload is None:
         return False
     if payload.get("kind") != "grouped_count":
@@ -4201,9 +4144,7 @@ def fixture_merge_error_payload_carries_merge_context(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         # Don't write fakemerge.py — both classes will fail to resolve.
         rc, out, _ = _run_db_graph(
             [
@@ -4249,9 +4190,7 @@ def fixture_merge_fakes_count_only(args: argparse.Namespace) -> bool:
     """Merge mode + ``--count`` returns count without rows."""
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         _write_fake_merge_module(tmp)
         rc, out, _ = _run_db_graph(
             [
@@ -4516,10 +4455,7 @@ def fixture_find_instance_blob_restriction_refused(args: argparse.Namespace) -> 
         ],
         python_env=args.python_env,
     )
-    if rc != 2:
-        print(f"  [FAIL] expected rc=2, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "blob_restriction payload")
+    payload = _payload_or_fail((rc, out, err), "blob_restriction payload", rc=2)
     if payload is None:
         return False
     if payload.get("kind") != "invalid_query":
@@ -4701,10 +4637,7 @@ def fixture_find_instance_unknown_fetch_field_refused(args: argparse.Namespace) 
         ],
         python_env=args.python_env,
     )
-    if rc != 2:
-        print(f"  [FAIL] expected rc=2, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "unknown_fetch_field payload")
+    payload = _payload_or_fail((rc, out, err), "unknown_fetch_field payload", rc=2)
     if payload is None:
         return False
     if payload.get("error", {}).get("kind") != "unknown_field":
@@ -4715,44 +4648,6 @@ def fixture_find_instance_unknown_fetch_field_refused(args: argparse.Namespace) 
         return False
     print("  [ok] unknown --fields entry is refused with kind=unknown_field")
     return True
-
-
-def _expect_find_instance_payload(
-    out: str, *, mode: str, expect_count_at_least: int = 0
-) -> dict | None:
-    """Common assertions for a successful find-instance call."""
-    payload = _parse_json_or_fail(out, "find-instance success")
-    if payload is None:
-        return None
-    if payload.get("kind") != "find-instance":
-        print(f"  [FAIL] kind != 'find-instance': {payload.get('kind')!r}")
-        return None
-    if payload.get("query", {}).get("mode") != mode:
-        print(
-            f"  [FAIL] query.mode != {mode!r}: "
-            f"{payload.get('query', {}).get('mode')!r}"
-        )
-        return None
-    count = payload.get("count")
-    if count is None or count < expect_count_at_least:
-        print(
-            f"  [FAIL] count {count!r} below expected lower bound "
-            f"{expect_count_at_least}"
-        )
-        return None
-    return payload
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def fixture_find_instance_empty_result_exit_zero_by_default(
@@ -4796,41 +4691,6 @@ def fixture_find_instance_empty_result_exit_zero_by_default(
     return True
 
 
-def _expect_merge_payload(out: str) -> dict | None:
-    """Common assertions for a successful merge-aware find-instance call."""
-    payload = _parse_json_or_fail(out, "merge payload")
-    if payload is None:
-        return None
-    if payload.get("kind") != "merge":
-        print(f"  [FAIL] kind != 'merge': {payload.get('kind')!r}")
-        return None
-    merge = payload.get("merge", {})
-    if merge.get("restriction_applied_to") != "part":
-        print(
-            f"  [FAIL] merge.restriction_applied_to != 'part': "
-            f"{merge.get('restriction_applied_to')!r}"
-        )
-        return None
-    if not merge.get("master_key_fields"):
-        print(f"  [FAIL] merge.master_key_fields empty: {merge!r}")
-        return None
-    return payload
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def fixture_describe_fakes_returns_heading_and_adjacency(
     args: argparse.Namespace,
 ) -> bool:
@@ -4842,9 +4702,7 @@ def fixture_describe_fakes_returns_heading_and_adjacency(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         (tmp / "describetest.py").write_text(
             "\n".join(
                 [
@@ -4892,10 +4750,7 @@ def fixture_describe_fakes_returns_heading_and_adjacency(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "describe payload")
+    payload = _payload_or_fail((rc, out, err), "describe payload", rc=0)
     if payload is None:
         return False
     if payload.get("kind") != "describe":
@@ -4964,9 +4819,7 @@ def fixture_describe_fakes_errored_metadata_reported_as_error(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         # Synthetic class whose returned relation has ``parents()``
         # raise — simulates an older DataJoint or a custom relation
         # whose schema metadata round-trip fails.  describe should
@@ -5054,9 +4907,7 @@ def fixture_describe_fakes_omits_count_by_default(
     """Without ``--count``, ``describe.count`` is null (no count(*) round-trip)."""
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         (tmp / "describenocnt.py").write_text(
             "\n".join(
                 [
@@ -5120,9 +4971,7 @@ def fixture_describe_fakes_unavailable_metadata_distinguished(
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        import fakes as _fakes_module
-
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         # Synthetic class returns a relation whose ``parents``
         # attribute is None — ``getattr(rel, "parents", None)`` then
         # falls into the unavailable path inside
@@ -5336,9 +5185,7 @@ def _write_fake_path_module(target: Path) -> None:
 
 
 def _setup_path_sandbox(tmp: Path) -> None:
-    import fakes as _fakes_module
-
-    _fakes_module.prepare_sandbox(tmp)
+    fakes.prepare_sandbox(tmp)
     _write_fake_path_module(tmp)
 
 
@@ -5361,10 +5208,7 @@ def fixture_path_fakes_to_finds_chain(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "path --to payload")
+    payload = _payload_or_fail((rc, out, err), "path --to payload", rc=0)
     if payload is None:
         return False
     if payload.get("kind") != "path":
@@ -5622,10 +5466,7 @@ def fixture_path_fakes_to_incomplete_when_traversal_errors(
             python_env=args.python_env,
             extra_env={"PYTHONPATH": str(tmp)},
         )
-    if rc != 0:
-        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:200]!r}")
-        return False
-    payload = _parse_json_or_fail(out, "path --to incomplete payload")
+    payload = _payload_or_fail((rc, out, err), "path --to incomplete payload", rc=0)
     if payload is None:
         return False
     if payload.get("hops") != []:
@@ -5733,11 +5574,9 @@ def fixture_path_fakes_schema_error_carries_input_context(
     command line — and it must NOT crash with an AttributeError when
     the path namespace has no ``--class``.
     """
-    import fakes as _fakes_module
-
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        _fakes_module.prepare_sandbox(tmp)
+        fakes.prepare_sandbox(tmp)
         (tmp / "nofull.py").write_text(
             "\n".join(
                 [
@@ -5909,10 +5748,8 @@ def _run_lab_module(
     Returns ``(returncode, stdout, stderr, sql_log)``, where ``sql_log`` is
     what reached the fake server.
     """
-    import fakes as _fakes_module
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = _fakes_module.prepare_sandbox(Path(tmp_str))
+        tmp = fakes.prepare_sandbox(Path(tmp_str))
         (tmp / "lab_module.py").write_text(textwrap.dedent(source))
         log = tmp / "sql.log"
         log.write_text("")
@@ -6030,10 +5867,8 @@ def fixture_guard_filters_statements_and_skips_import_inserts(
 
 def fixture_guard_missing_target_refuses(args: argparse.Namespace) -> bool:
     """A DataJoint without the guarded methods is refused, not run unguarded."""
-    import fakes as _fakes_module
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = _fakes_module.prepare_sandbox(Path(tmp_str))
+        tmp = fakes.prepare_sandbox(Path(tmp_str))
         (tmp / "datajoint" / "table.py").write_text("class Table:\n    pass\n")
         (tmp / "lab_module.py").write_text(textwrap.dedent(_LAB_CLASS))
         result = _run_db_graph(
@@ -6137,6 +5972,8 @@ def fixture_guard_holds_for_real_datajoint_declaration(
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             (tmp / "lab_module.py").write_text(textwrap.dedent(_REAL_DATAJOINT_LAB))
+            # DataJoint works without it, and a new HOME would rebuild its font cache.
+            (tmp / "matplotlib.py").write_text("raise ImportError\n")
             log = tmp / "sql.log"
             rc, out, err = _run_db_graph(
                 ["find-instance", "--class", "lab_module:Lab", "--count"],
@@ -6219,6 +6056,8 @@ def fixture_path_down_crosses_unimported_schemas(args: argparse.Namespace) -> bo
         (tmp / "lab_module.py").write_text(
             textwrap.dedent(_REAL_DATAJOINT_LAB) + textwrap.dedent(_CROSS_SCHEMA)
         )
+        # DataJoint works without it, and a new HOME would rebuild its font cache.
+        (tmp / "matplotlib.py").write_text("raise ImportError\n")
         rc, out, err = _run_db_graph(
             ["path", "--down", "lab_module:Lab"],
             python_env=args.python_env,
@@ -6280,10 +6119,8 @@ def fixture_write_at_import_hint_names_the_statement(args: argparse.Namespace) -
 
 def fixture_prepopulate_is_off_for_lab_modules(args: argparse.Namespace) -> bool:
     """A lab module can import spyglass.common, which loads entries.yaml."""
-    import fakes as _fakes_module
-
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = _fakes_module.prepare_sandbox(Path(tmp_str))
+        tmp = fakes.prepare_sandbox(Path(tmp_str))
         package = tmp / "spyglass"
         package.mkdir(exist_ok=True)
         (package / "__init__.py").touch()
@@ -6506,115 +6343,7 @@ def fixture_cli_conventions_match_code_graph(args: argparse.Namespace) -> bool:
 # ---------------------------------------------------------------------------
 
 
-FIXTURES = [
-    fixture_info_emits_valid_json,
-    fixture_info_field_order_is_stable,
-    fixture_info_advertises_required_contract_fields,
-    fixture_info_payload_envelopes_pin_field_order,
-    fixture_info_runs_without_datajoint,
-    fixture_find_instance_emits_db_error_when_datajoint_missing,
-    fixture_emitted_kind_always_appears_in_payload_envelopes,
-    fixture_merge_master_without_part_exits_2,
-    fixture_aggregate_modes_require_count_distinct,
-    fixture_count_distinct_requires_a_grouping,
-    fixture_group_by_and_group_by_table_are_mutually_exclusive,
-    fixture_limit_hard_max_enforced,
-    fixture_unknown_subcommand_exits_2,
-    fixture_resolve_stock_short_name,
-    fixture_resolve_dotted_qualname,
-    fixture_resolve_module_class_form,
-    fixture_resolve_dotted_module_path,
-    fixture_resolve_via_import_for_custom_class,
-    fixture_resolve_ambiguous_short_name_exits_3,
-    fixture_resolve_not_found_exits_4,
-    fixture_resolve_not_a_table_exits_4,
-    fixture_resolve_src_overrides_installed_package,
-    fixture_resolve_installed_package_overrides_env_var,
-    fixture_find_instance_fakes_restriction_and_fetch,
-    fixture_find_instance_fakes_count_only,
-    fixture_find_instance_fakes_truncation_marker,
-    fixture_find_instance_fakes_unknown_field_validation,
-    fixture_find_instance_fakes_blob_restriction_refused,
-    fixture_find_instance_fakes_safe_serialization_envelopes,
-    fixture_key_values_follow_the_column_type,
-    fixture_key_types_apply_in_every_mode,
-    fixture_merge_mode_refuses_flags_it_ignores,
-    fixture_group_by_table_needs_a_shared_field,
-    fixture_group_by_table_joins_on_the_right_fields,
-    fixture_null_links_and_values,
-    fixture_queries_mysql_would_reject_are_invalid,
-    fixture_only_network_errors_are_connection_errors,
-    fixture_warnings_explain_a_misleading_count,
-    fixture_set_operations_name_the_fields_compared,
-    fixture_truncated_results_report_the_full_count,
-    fixture_find_instance_fakes_db_error_classification,
-    fixture_merge_fakes_routes_part_only_field_to_part,
-    fixture_merge_fakes_count_unbounded_by_limit,
-    fixture_merge_fakes_ids_dedup_when_part_rows_share_master,
-    fixture_merge_fakes_rows_pagination_dedupes_master_keys,
-    fixture_merge_fakes_master_only_field_silent_no_op_refused,
-    fixture_merge_fakes_part_master_mismatch_exits_3,
-    fixture_merge_fakes_count_only,
-    fixture_setop_flags_mutually_exclusive,
-    fixture_setop_with_grouping_refused,
-    fixture_merge_error_payload_carries_merge_context,
-    fixture_setop_fakes_intersect_returns_shared_keys,
-    fixture_setop_fakes_except_returns_left_minus_right,
-    fixture_setop_fakes_join_validates_output_fields,
-    fixture_setop_fakes_intersect_secondary_only_overlap_refused,
-    fixture_setop_fakes_restriction_routes_to_partner,
-    fixture_setop_fakes_failure_carries_set_op_context,
-    fixture_setop_fakes_zero_overlap_set_op_refused,
-    fixture_grouped_count_fakes_group_by_table_eval19_shape,
-    fixture_grouped_count_fakes_group_by_explicit_fields,
-    fixture_grouped_count_fakes_count_distinct_field_must_be_on_counted,
-    fixture_describe_fakes_returns_heading_and_adjacency,
-    fixture_describe_fakes_omits_count_by_default,
-    fixture_describe_fakes_errored_metadata_reported_as_error,
-    fixture_describe_fakes_unavailable_metadata_distinguished,
-    fixture_describe_advertised_in_info,
-    fixture_path_fakes_to_finds_chain,
-    fixture_path_fakes_to_no_path_returns_empty,
-    fixture_path_fakes_up_walks_ancestors,
-    fixture_path_fakes_down_walks_descendants,
-    fixture_path_fakes_max_depth_truncates,
-    fixture_path_fakes_to_incomplete_when_traversal_errors,
-    fixture_path_fakes_walk_incomplete_when_neighbor_errors,
-    fixture_path_fakes_schema_error_carries_input_context,
-    fixture_path_max_depth_negative_refused,
-    fixture_path_advertised_in_info,
-    fixture_find_instance_no_restrgraph_or_tablechain_in_source,
-    fixture_find_instance_read_only_no_write_method_calls_in_source,
-    fixture_find_instance_unknown_restriction_field_refused,
-    fixture_find_instance_blob_restriction_refused,
-    fixture_find_instance_null_key_value_refused,
-    fixture_find_instance_null_keyjson_value_refused,
-    fixture_find_instance_keyjson_non_finite_value_refused,
-    fixture_find_instance_fakes_nested_non_finite_in_fetched_rows_envelopes,
-    fixture_find_instance_fakes_blob_dict_with_non_string_keys_envelopes,
-    fixture_find_instance_fakes_pathological_blob_objects_envelope_per_field,
-    fixture_find_instance_fields_key_mixed_with_explicit_fields_refused,
-    fixture_find_instance_malformed_key_argument_refused,
-    fixture_find_instance_unknown_fetch_field_refused,
-    fixture_find_instance_empty_result_exit_zero_by_default,
-    fixture_find_instance_empty_result_fail_on_empty_exit_seven,
-    fixture_guard_refuses_schema_creation_at_import,
-    fixture_guard_filters_statements_and_skips_import_inserts,
-    fixture_guard_missing_target_refuses,
-    fixture_guard_holds_for_real_datajoint_declaration,
-    fixture_path_down_crosses_unimported_schemas,
-    fixture_path_undeclared_table_is_an_error,
-    fixture_write_at_import_hint_names_the_statement,
-    fixture_prepopulate_is_off_for_lab_modules,
-    fixture_import_error_is_not_class_not_found,
-    fixture_missing_spyglass_names_the_interpreter,
-    fixture_missing_credentials_do_not_prompt,
-    fixture_export_id_not_inherited,
-    fixture_attachment_fetch_refused,
-    fixture_source_root_lookup_does_not_import_spyglass,
-    fixture_unexpected_error_stays_json,
-    fixture_cli_conventions_match_code_graph,
-]
+FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
 def main() -> int:

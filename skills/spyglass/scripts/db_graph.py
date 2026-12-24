@@ -331,6 +331,15 @@ class _Resolved:
     source: str  # "module_path" | "stock_index" | "imported_module"
     src_root: Path | None  # populated when source == "stock_index"
 
+    def query_fields(self) -> dict:
+        """The ``query`` fields that say which class this is."""
+        return {
+            "resolved_class": f"{self.module}.{self.qualname}",
+            "module": self.module,
+            "qualname": self.qualname,
+            "resolution_source": self.source,
+        }
+
 
 class _ClassResolutionError(Exception):
     """Base for class-resolution failures.
@@ -341,12 +350,8 @@ class _ClassResolutionError(Exception):
     short-circuit at the point of failure.
     """
 
-    exit_code: int = EXIT_NOT_FOUND
-
 
 class _AmbiguousClass(_ClassResolutionError):
-    exit_code = EXIT_AMBIGUOUS
-
     def __init__(self, name: str, candidates: list) -> None:
         super().__init__(f"{name!r} resolves to multiple classes")
         self.name = name
@@ -354,23 +359,17 @@ class _AmbiguousClass(_ClassResolutionError):
 
 
 class _ClassNotFound(_ClassResolutionError):
-    exit_code = EXIT_NOT_FOUND
-
     def __init__(
         self,
         name: str,
         hint: str = "",
-        suggestions: tuple[str, ...] = (),
     ) -> None:
         super().__init__(f"{name!r} not found")
         self.name = name
         self.hint = hint
-        self.suggestions = tuple(suggestions)
 
 
 class _NotADataJointTable(_ClassResolutionError):
-    exit_code = EXIT_NOT_FOUND
-
     def __init__(
         self, name: str, qualname: str, module: str, actual_kind: str
     ) -> None:
@@ -387,8 +386,6 @@ class _ImportFailed(_ClassResolutionError):
     Kept apart from ``_ClassNotFound`` because the recovery differs: fix the
     environment, not the class name. ``kind`` becomes ``error.kind``.
     """
-
-    exit_code = EXIT_DB
 
     def __init__(self, kind: str, message: str, hint: str = "") -> None:
         super().__init__(message)
@@ -640,13 +637,9 @@ def _select_src_root(arg_src: str | None) -> Path | None:
     fallback. The divergence is documented in ``info --json.comparison``.
     """
     if arg_src:
-        candidate = Path(arg_src).resolve()
-        if (candidate / "spyglass").is_dir():
-            return candidate
-        # User asked for a specific src_root that does not contain
-        # spyglass/ — fall through so the resolver can surface a clear
-        # error rather than silently swallowing the bogus path.
-        return candidate
+        # Returned even without a spyglass/ package in it, so that the resolver
+        # can report the wrong path instead of silently using another tree.
+        return Path(arg_src).resolve()
     # ``find_spec`` locates the package without running it: importing Spyglass
     # creates its directories, and a broken install would raise here.
     spec = importlib.util.find_spec("spyglass")
@@ -791,30 +784,21 @@ def resolve_class(
     # message that mis-blames an unset --src when the user actually
     # supplied a bogus one).
     src_root = _select_src_root(src)
-    index_attempted = False
-    src_root_invalid = False
-    if src_root is not None:
-        if (src_root / "spyglass").is_dir():
-            index_attempted = True
-            idx = _index.scan(src_root)
-            record, error_kind, candidates = code_graph._resolve_class(name, idx)
-            if error_kind is None and record is not None:
-                module_name = _record_module_path(record)
-                return _import_walk(
-                    name,
-                    module_name,
-                    record.qualname,
-                    source="stock_index",
-                    src_root=src_root,
-                )
-            if error_kind == "ambiguous":
-                raise _AmbiguousClass(name, list(candidates))
-            # `error_kind == "not_found"` — fall through to module-path attempt.
-        else:
-            # `src_root` resolved (from --src, installed package, or env)
-            # but does not actually contain a `spyglass/` package. Most
-            # commonly: user passed --src to a wrong directory.
-            src_root_invalid = True
+    has_index = src_root is not None and (src_root / "spyglass").is_dir()
+    if has_index:
+        idx = _index.scan(src_root)
+        record, error_kind, candidates = code_graph._resolve_class(name, idx)
+        if record is not None:
+            return _import_walk(
+                name,
+                _record_module_path(record),
+                record.qualname,
+                source="stock_index",
+                src_root=src_root,
+            )
+        if error_kind == "ambiguous":
+            raise _AmbiguousClass(name, list(candidates))
+        # `error_kind == "not_found"` — fall through to module-path attempt.
 
     # Dotted module-path fallback (only if no `:`, since that branch
     # already returned).
@@ -826,7 +810,7 @@ def resolve_class(
 
     # Genuine not_found. Pick the hint that describes what was
     # actually tried, not a generic "no source root" message.
-    if src_root_invalid:
+    if src_root is not None and not has_index:
         hint = (
             f"resolved source root {str(src_root)!r} does not contain "
             "a 'spyglass/' package. If --src was supplied, point it at "
@@ -835,7 +819,7 @@ def resolve_class(
             "MODULE plus module:Class (or a dotted module path) to "
             "resolve a non-stock class without an _index lookup."
         )
-    elif not index_attempted:
+    elif src_root is None:
         hint = (
             "No Spyglass source root resolved: --src not given, "
             "spyglass package not importable, $SPYGLASS_SRC unset. "
@@ -857,23 +841,16 @@ def resolve_class(
 # Payload envelope catalogue (the contract surfaced by ``info``)
 # ---------------------------------------------------------------------------
 
+_EVERY_PAYLOAD = ["schema_version", "kind", "graph", "authority", "source_root"]
+_ERROR_PAYLOAD = [*_EVERY_PAYLOAD, "db", "query", "error", "timings_ms"]
+
 # Every payload kind's top-level field set, in stable order. Field validation
 # errors (exit 2) and empty-success results (exit 0, count: 0) reuse the
 # ``find-instance`` envelope; the values differ but the shape does not.
 PAYLOAD_ENVELOPES: dict[str, list[str]] = {
-    "every_payload": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
-    ],
+    "every_payload": _EVERY_PAYLOAD,
     "find-instance": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         "count",
@@ -884,11 +861,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
         "rows",
     ],
     "merge": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         "merge",
@@ -900,11 +873,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
         "rows",
     ],
     "grouped_count": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         "count",
@@ -920,11 +889,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
     # shape compact and lets later additions extend the runtime view
     # without churn.
     "describe": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         "describe",
@@ -936,11 +901,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
     # with ``query.mode`` discriminating ("to" vs "ancestors" vs
     # "descendants").
     "path": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         # All three list fields are emitted on every path payload —
@@ -963,11 +924,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
         "timings_ms",
     ],
     "info": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "subcommands",
         "exit_codes",
         "error_kinds",
@@ -983,51 +940,17 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
     # the diagnostic value of seeing where time went outweighs the per-key
     # cost. db_error is the canonical example; the others mirror it for
     # contract symmetry.
-    "not_found": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
-        "db",
-        "query",
-        "error",
-        "timings_ms",
-    ],
+    "not_found": _ERROR_PAYLOAD,
     "ambiguous": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         "candidates",
         "hint",
         "timings_ms",
     ],
-    "db_error": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
-        "db",
-        "query",
-        "error",
-        "timings_ms",
-    ],
-    "unsafe": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
-        "db",
-        "query",
-        "error",
-        "timings_ms",
-    ],
+    "db_error": _ERROR_PAYLOAD,
+    "unsafe": _ERROR_PAYLOAD,
     # Field-validation / restriction-malformed shape: the class was
     # resolved successfully but the user-supplied query is malformed in
     # a way DataJoint would silently no-op (unknown field, blob
@@ -1035,17 +958,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
     # usage error in the same family as "argparse complained" — but the
     # structured payload lets an LLM see exactly which field was bad and
     # what the valid alternatives are.
-    "invalid_query": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
-        "db",
-        "query",
-        "error",
-        "timings_ms",
-    ],
+    "invalid_query": _ERROR_PAYLOAD,
 }
 
 
@@ -1840,7 +1753,7 @@ def _emit_not_found(
         "kind": "not_found",
         "message": f"class {exc.name!r} not found",
         "hint": exc.hint,
-        "suggestions": list(exc.suggestions),
+        "suggestions": [],
     }
     payload["timings_ms"] = timer.finalize()
     print(json.dumps(payload))
@@ -1938,14 +1851,7 @@ def _emit_db_error(
     payload["db"] = _build_db_envelope() if resolved is not None else None
     query: dict[str, object] = _failure_query_block(args)
     if resolved is not None:
-        query.update(
-            {
-                "resolved_class": f"{resolved.module}.{resolved.qualname}",
-                "module": resolved.module,
-                "qualname": resolved.qualname,
-                "resolution_source": resolved.source,
-            }
-        )
+        query.update(resolved.query_fields())
     payload["query"] = query
     payload["error"] = {
         "kind": error_kind,
@@ -1974,8 +1880,6 @@ class _InvalidQuery(Exception):
     envelope and exit ``2`` so an LLM does not interpret it as a runtime
     failure.
     """
-
-    exit_code: int = EXIT_USAGE
 
     def __init__(self, kind: str, message: str, **extra: object) -> None:
         super().__init__(message)
@@ -2250,9 +2154,18 @@ def _parse_key_args(
                     token: str, *, field: str = field, value: str = value
                 ) -> float:
                     number = float(token)
-                    if math.isfinite(number) and (
-                        decimal.Decimal(repr(number)) != decimal.Decimal(token)
-                    ):
+                    if not math.isfinite(number):  # an overflow such as 1e999
+                        raise _InvalidQuery(
+                            "non_finite_restriction",
+                            (
+                                f"--key-json {field}=... contains a non-finite "
+                                f"float ({number}); DataJoint cannot restrict on "
+                                "NaN / Inf and the value would emit non-strict JSON."
+                            ),
+                            field=field,
+                            received=value,
+                        )
+                    if decimal.Decimal(repr(number)) != decimal.Decimal(token):
                         raise _InvalidQuery(
                             "bad_value",
                             (
@@ -2287,12 +2200,6 @@ def _parse_key_args(
                         field=field,
                         received=value,
                     )
-                # ``json.loads`` with the default ``parse_float=float``
-                # also accepts numerics like ``1e999`` that overflow to
-                # ``inf`` after parsing. Walk the structure so a
-                # non-finite buried inside an object/array still gets
-                # refused.
-                _refuse_non_finite(parsed, field=field, received=value)
                 out[field] = parsed
             else:
                 if value.lower() in ("null", "none"):
@@ -2309,36 +2216,6 @@ def _parse_key_args(
                     )
                 out[field] = value
     return out
-
-
-def _refuse_non_finite(value: object, *, field: str, received: str) -> None:
-    """Raise ``_InvalidQuery`` if ``value`` contains a non-finite float.
-
-    ``json.loads`` accepts overflow literals (``1e999`` → ``inf``) even
-    with the default float parser, and ``parse_constant`` only catches
-    bare ``NaN`` / ``Infinity`` tokens. Walk objects and arrays so a
-    non-finite value at any depth is refused rather than emitted in the
-    payload as non-strict JSON.
-    """
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise _InvalidQuery(
-                "non_finite_restriction",
-                (
-                    f"--key-json {field}=... contains a non-finite "
-                    f"float ({value}); DataJoint cannot restrict on "
-                    "NaN / Inf and the value would emit non-strict JSON."
-                ),
-                field=field,
-                received=received,
-            )
-        return
-    if isinstance(value, dict):
-        for v in value.values():
-            _refuse_non_finite(v, field=field, received=received)
-    elif isinstance(value, list):
-        for v in value:
-            _refuse_non_finite(v, field=field, received=received)
 
 
 def _parse_fields_arg(fields_raw: str) -> list[str]:
@@ -2412,15 +2289,10 @@ def _validate_blob_restrictions(
     pointing to the actual cause. A ``filepath`` or ``attach`` column holds a
     hash that points to the file, so a path or file name never matches it.
     """
-    blob_types = ("blob", "longblob", "tinyblob", "mediumblob")
-    bad: list[str] = []
-    for field in restriction:
-        attr = heading_attributes.get(field)
-        if attr is None:
-            continue
-        attr_type = getattr(attr, "type", "") or ""
-        if any(blob_type in str(attr_type).lower() for blob_type in blob_types):
-            bad.append(field)
+    bad = [
+        field for field in restriction
+        if "blob" in str(getattr(heading_attributes.get(field), "type", "")).lower()
+    ]
     if bad:
         raise _InvalidQuery(
             "blob_restriction_refused",
@@ -2724,6 +2596,25 @@ def _emit_invalid_query(
     return EXIT_USAGE
 
 
+@contextlib.contextmanager
+def _reporting(
+    args: argparse.Namespace,
+    timer: _Timer,
+    src_root: Path | None,
+    resolved: _Resolved,
+) -> Iterator[None]:
+    """Report an error raised in the block as a payload, and exit with its code."""
+    context = {
+        "args": args, "timer": timer, "src_root": src_root, "resolved": resolved,
+    }
+    try:
+        yield
+    except _InvalidQuery as exc:
+        sys.exit(_emit_invalid_query(exc=exc, **context))
+    except Exception as exc:
+        sys.exit(_emit_query_error(exc=exc, **context))
+
+
 # ---------------------------------------------------------------------------
 # Merge-aware lookup
 # ---------------------------------------------------------------------------
@@ -2732,7 +2623,6 @@ def _emit_invalid_query(
 def _identify_master_key_fields(
     part_cls: object,
     master_cls: object,
-    _part_heading,
     master_heading,
 ) -> tuple[str, ...]:
     """Identify the part columns that link to the master.
@@ -2760,9 +2650,6 @@ def _identify_master_key_fields(
     Raises ``_MergeLinkUndecidable`` (exit 3 ambiguous-shaped payload)
     in cases 2 and 3. The hint includes a fix suggestion so an LLM
     can act on it without re-reading source.
-
-    ``part_heading`` is unused today (kept in the signature for the
-    future heading.foreign_keys path).
     """
     declared_master = getattr(part_cls, "master", None)
     if declared_master is None:
@@ -2796,8 +2683,6 @@ class _MergeLinkUndecidable(Exception):
     because no source-index records are involved — the ambiguity is
     structural in the DataJoint metadata.
     """
-
-    exit_code: int = EXIT_AMBIGUOUS
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -2870,21 +2755,15 @@ def _cmd_find_instance_merge(
     * No structural link identifiable → same.
     """
     timer.mark("resolve")
-    master_or_rc = _handle_resolve(
+    master = _handle_resolve(
         args, args.merge_master, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(master_or_rc, int):
-        return master_or_rc
-    master = master_or_rc
-    part_or_rc = _handle_resolve(
+    part = _handle_resolve(
         args, args.part, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(part_or_rc, int):
-        return part_or_rc
-    part = part_or_rc
 
     timer.mark("heading")
-    try:
+    with _reporting(args, timer, src_root_used, part):
         master_callable = master.cls
         part_callable = part.cls
         master_rel = master_callable()  # ty: ignore[call-non-callable]
@@ -2893,21 +2772,11 @@ def _cmd_find_instance_merge(
         part_heading = part_rel.heading
         part_heading_names: tuple[str, ...] = tuple(part_heading.names)
         part_heading_attrs = dict(part_heading.attributes)
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=part,
-        )
 
-    # Validate restriction against the PART heading. This is the merge
-    # algorithm's central discipline: every user key must be a real
-    # part-heading attribute. Restrictions on master-only fields are
-    # caught here, not silently applied to the master and lost.
-    try:
+        # Validate restriction against the PART heading. This is the merge
+        # algorithm's central discipline: every user key must be a real
+        # part-heading attribute. Restrictions on master-only fields are
+        # caught here, not silently applied to the master and lost.
         _validate_restriction_fields(restriction, part_heading_names)
         _validate_blob_restrictions(restriction, part_heading_attrs)
         restriction = _coerce_key_values(restriction, part_heading_attrs)
@@ -2916,31 +2785,21 @@ def _cmd_find_instance_merge(
             tuple(master_heading.names),
             master_heading.attributes,
         )
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=part,
-            exc=exc,
-            src_root=src_root_used,
-        )
 
-    # Identify the part→master link.
-    try:
-        master_key_fields = _identify_master_key_fields(
-            part.cls,
-            master.cls,
-            part_heading,
-            master_heading,
-        )
-    except _MergeLinkUndecidable as exc:
-        return _emit_merge_link_undecidable(
-            args=args, timer=timer, master=master, part=part,
-            exc=exc, src_root=src_root_used,
-        )
+        # Identify the part→master link.
+        try:
+            master_key_fields = _identify_master_key_fields(
+                part.cls,
+                master.cls,
+                master_heading,
+            )
+        except _MergeLinkUndecidable as exc:
+            return _emit_merge_link_undecidable(
+                args=args, timer=timer, master=master, part=part,
+                exc=exc, src_root=src_root_used,
+            )
 
-    timer.mark("query")
-    try:
+        timer.mark("query")
         restricted_part = part_rel & restriction if restriction else part_rel
         import datajoint as dj  # ty: ignore[unresolved-import]
 
@@ -2953,64 +2812,27 @@ def _cmd_find_instance_merge(
         # rows we round-trip back to the caller.
         count = len(master_rel & distinct_master_keys_rel)
 
-        if args.count:
-            fetched_master_keys: list[dict] = []
-            fetched_rows: list[dict] = []
-            truncated = False
-        else:
-            # Paginate the distinct keys, so an underfilled page can never
-            # hide master IDs that would have fit under ``--limit``.
-            # (Paginating raw part rows would: 150 part rows for the
-            # same merge_id followed by one row for a different
-            # merge_id would fill the page with the first merge_id and
-            # silently drop the second.)
+        fetched_master_keys: list[dict] = []
+        fetched_rows: list[dict] = []
+        if not args.count:
+            # Paginate the distinct keys, not the part rows: many part rows
+            # can share one master key and would fill the page with it.
             fetched_master_keys = distinct_master_keys_rel.fetch(
                 *master_key_fields, as_dict=True, limit=args.limit + 1
             )
-            truncated = len(fetched_master_keys) > args.limit
-            fetched_master_keys = fetched_master_keys[: args.limit]
-            master_keys_for_restrict = [
-                {k: r[k] for k in master_key_fields}
-                for r in fetched_master_keys
-            ]
-            if master_keys_for_restrict:
-                master_restricted = master_rel & master_keys_for_restrict
-                fetched_rows = master_restricted.fetch(
-                    *fetch_fields, as_dict=True, limit=args.limit + 1
-                )
-                rows_truncated = len(fetched_rows) > args.limit
-                truncated = truncated or rows_truncated
-                fetched_rows = fetched_rows[: args.limit]
-            else:
-                fetched_rows = []
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args, timer=timer, resolved=part,
-            exc=exc, src_root=src_root_used,
-        )
-    except Exception as exc:
-        return _emit_query_error(
-            args=args, timer=timer, exc=exc, src_root=src_root_used, resolved=part
-        )
+        truncated = len(fetched_master_keys) > args.limit
+        fetched_master_keys = fetched_master_keys[: args.limit]
+        if fetched_master_keys:
+            fetched_rows = (master_rel & fetched_master_keys).fetch(
+                *fetch_fields, as_dict=True
+            )
 
     timer.mark("serialize")
     serialized_rows = _serialize_rows(fetched_rows, dict(master_heading.attributes))
-    # Multiple part rows can point to the same master-key tuple (a
-    # part typically has its own primary key on top of the master FK).
-    # The ``merge_ids`` payload field names a SET of master keys, so
-    # dedupe on the master-key tuple in arrival order — otherwise a
-    # downstream LLM would over-count "distinct master rows" by
-    # treating part-row evidence as unique.
-    seen_master_key_tuples: set[tuple] = set()
-    serialized_merge_ids: list[dict] = []
-    for r in fetched_master_keys:
-        key_tuple = tuple(r.get(f) for f in master_key_fields)
-        if key_tuple in seen_master_key_tuples:
-            continue
-        seen_master_key_tuples.add(key_tuple)
-        serialized_merge_ids.append(
-            {k: _safe_serialize_value(v) for k, v in r.items()}
-        )
+    serialized_merge_ids = [
+        {k: _safe_serialize_value(v) for k, v in r.items()}
+        for r in fetched_master_keys
+    ]
 
     payload = _stamp_envelope(
         "merge", source_root=master.src_root or part.src_root
@@ -3093,32 +2915,6 @@ def _set_op_canonical_form(op: str) -> str:
     }[op]
 
 
-def _resolve_setop_pair(
-    args: argparse.Namespace,
-    *,
-    src_root_used: Path | None,
-    timer: _Timer,
-    partner_name: str,
-) -> tuple[_Resolved, _Resolved] | int:
-    """Resolve --class L and the partner R; return (L, R) or an exit code.
-
-    The exit-code return is the rc from the appropriate emitter when
-    either resolution fails, so callers can ``return`` it directly.
-    """
-    timer.mark("resolve")
-    base_or_rc = _handle_resolve(
-        args, args.class_name, timer=timer, src_root_used=src_root_used
-    )
-    if isinstance(base_or_rc, int):
-        return base_or_rc
-    partner_or_rc = _handle_resolve(
-        args, partner_name, timer=timer, src_root_used=src_root_used
-    )
-    if isinstance(partner_or_rc, int):
-        return partner_or_rc
-    return base_or_rc, partner_or_rc
-
-
 def _cmd_find_instance_setop(
     args: argparse.Namespace,
     *,
@@ -3152,16 +2948,16 @@ def _cmd_find_instance_setop(
     else:
         op, partner_name = "join", args.join
 
-    pair = _resolve_setop_pair(
-        args, src_root_used=src_root_used, timer=timer,
-        partner_name=partner_name,
+    timer.mark("resolve")
+    base = _handle_resolve(
+        args, args.class_name, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(pair, int):
-        return pair
-    base, partner = pair
+    partner = _handle_resolve(
+        args, partner_name, timer=timer, src_root_used=src_root_used
+    )
 
     timer.mark("heading")
-    try:
+    with _reporting(args, timer, src_root_used, base):
         base_callable = base.cls
         partner_callable = partner.cls
         base_rel = base_callable()  # ty: ignore[call-non-callable]
@@ -3172,41 +2968,28 @@ def _cmd_find_instance_setop(
         )
         partner_heading_attrs = dict(partner_rel.heading.attributes)
         base_heading_attrs = dict(base_rel.heading.attributes)
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=base,
-        )
 
-    # Shared-attribute requirement. The actual operator's shared-attr
-    # set depends on the op: intersect / except use ``R.proj()`` which
-    # drops R to its primary key, so the overlap that matters is
-    # ``base.heading.names ∩ partner.heading.primary_key``. ``join``
-    # uses the full natural-join overlap.
-    partner_primary_key: tuple[str, ...] = tuple(partner_rel.heading.primary_key)
-    if op == "join":
-        shared = sorted(
-            set(base_heading_names) & set(partner_heading_names)
-        )
-    else:
-        shared = sorted(
-            set(base_heading_names) & set(partner_primary_key)
-        )
-    if not shared:
-        partner_overlap_field = (
-            "heading.names"
-            if op == "join"
-            else "primary_key (R.proj() drops R to its PK)"
-        )
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=base,
-            exc=_InvalidQuery(
+        # Shared-attribute requirement. The actual operator's shared-attr
+        # set depends on the op: intersect / except use ``R.proj()`` which
+        # drops R to its primary key, so the overlap that matters is
+        # ``base.heading.names ∩ partner.heading.primary_key``. ``join``
+        # uses the full natural-join overlap.
+        partner_primary_key: tuple[str, ...] = tuple(partner_rel.heading.primary_key)
+        if op == "join":
+            shared = sorted(
+                set(base_heading_names) & set(partner_heading_names)
+            )
+        else:
+            shared = sorted(
+                set(base_heading_names) & set(partner_primary_key)
+            )
+        if not shared:
+            partner_overlap_field = (
+                "heading.names"
+                if op == "join"
+                else "primary_key (R.proj() drops R to its PK)"
+            )
+            raise _InvalidQuery(
                 "no_shared_attributes",
                 (
                     f"--{op} requires at least one shared attribute "
@@ -3220,29 +3003,17 @@ def _cmd_find_instance_setop(
                 partner_heading=list(partner_heading_names),
                 partner_primary_key=list(partner_primary_key),
                 op=op,
-            ),
-            src_root=src_root_used,
-        )
+            )
 
-    if op == "join" and base.cls is partner.cls:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=base,
-            exc=_InvalidQuery(
+        if op == "join" and base.cls is partner.cls:
+            raise _InvalidQuery(
                 "same_table", "--join needs two different tables."
-            ),
-            src_root=src_root_used,
+            )
+        dependent = sorted(
+            set(shared) - {*base_rel.heading.primary_key, *partner_primary_key}
         )
-    dependent = sorted(
-        set(shared) - {*base_rel.heading.primary_key, *partner_primary_key}
-    )
-    if dependent:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=base,
-            exc=_InvalidQuery(
+        if dependent:
+            raise _InvalidQuery(
                 "dependent_attribute",
                 (
                     f"{args.class_name!r} and {partner_name!r} share "
@@ -3250,51 +3021,26 @@ def _cmd_find_instance_setop(
                     "refuses to join on such a field."
                 ),
                 fields=dependent,
-            ),
-            src_root=src_root_used,
-        )
+            )
 
-    # Narrower-owner restriction routing per plan:
-    #
-    # * field unique to the base → applied as ``L & {field: val}``.
-    # * field unique to the partner → applied as ``R & {field: val}``
-    #   BEFORE ``.proj()`` for intersect / except so the partner is
-    #   filtered before projecting to its PK.
-    # * field on BOTH → applied to both operands (semantically AND-of-
-    #   filters; equivalent to applying after the operation when the
-    #   shared attr survives the operator).
-    # * field on NEITHER → invalid_query / unknown_field.
-    #
-    # The chosen application point is recorded in
-    # ``query.restriction_applied_to`` so an LLM can see how the keys
-    # were routed without re-deriving from headings.
-    partner_heading_attrs = dict(partner_rel.heading.attributes)
-    base_keys: dict = {}
-    partner_keys: dict = {}
-    application_map: dict[str, str] = {}
-    unknown_keys: list[str] = []
-    for field, value in restriction.items():
-        in_base = field in base_heading_names
-        in_partner = field in partner_heading_names
-        if not in_base and not in_partner:
-            unknown_keys.append(field)
-            continue
-        if in_base:
-            base_keys[field] = value
-        if in_partner:
-            partner_keys[field] = value
-        if in_base and in_partner:
-            application_map[field] = "both"
-        elif in_base:
-            application_map[field] = "base"
-        else:
-            application_map[field] = "partner"
-    if unknown_keys:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=base,
-            exc=_InvalidQuery(
+        # Narrower-owner restriction routing per plan:
+        #
+        # * field unique to the base → applied as ``L & {field: val}``.
+        # * field unique to the partner → applied as ``R & {field: val}``
+        #   BEFORE ``.proj()`` for intersect / except so the partner is
+        #   filtered before projecting to its PK.
+        # * field on BOTH → applied to both operands (semantically AND-of-
+        #   filters; equivalent to applying after the operation when the
+        #   shared attr survives the operator).
+        # * field on NEITHER → invalid_query / unknown_field.
+        #
+        # The chosen application point is recorded in
+        # ``query.restriction_applied_to`` so an LLM can see how the keys
+        # were routed without re-deriving from headings.
+        heading_attrs = {**partner_heading_attrs, **base_heading_attrs}
+        unknown_keys = [f for f in restriction if f not in heading_attrs]
+        if unknown_keys:
+            raise _InvalidQuery(
                 "unknown_field",
                 (
                     f"restriction fields {unknown_keys!r} are not in "
@@ -3305,53 +3051,35 @@ def _cmd_find_instance_setop(
                 unknown_fields=unknown_keys,
                 base_heading=list(base_heading_names),
                 partner_heading=list(partner_heading_names),
-            ),
-            src_root=src_root_used,
-        )
-    try:
+            )
+        base_keys = {
+            f: v for f, v in restriction.items() if f in base_heading_attrs
+        }
+        partner_keys = {
+            f: v for f, v in restriction.items() if f in partner_heading_attrs
+        }
+        application_map = {
+            f: "partner" if f not in base_keys
+            else "both" if f in partner_keys else "base"
+            for f in restriction
+        }
         _validate_blob_restrictions(base_keys, base_heading_attrs)
         _validate_blob_restrictions(partner_keys, partner_heading_attrs)
         base_keys = _coerce_key_values(base_keys, base_heading_attrs)
         partner_keys = _coerce_key_values(partner_keys, partner_heading_attrs)
         restriction = {**restriction, **partner_keys, **base_keys}
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args, timer=timer, resolved=base, exc=exc,
-            src_root=src_root_used,
-        )
 
-    if op == "join":
-        # Join's output heading is the union of both operands; validate
-        # fields against the union.
-        post_join_names = tuple(
-            sorted(set(base_heading_names) | set(partner_heading_names))
-        )
-        try:
+        # A join has the fields of both tables; intersect / except keep L's.
+        if op == "join":
             _validate_fetch_fields(
-                fetch_fields,
-                post_join_names,
-                {**partner_heading_attrs, **base_heading_attrs},
+                fetch_fields, tuple(sorted(heading_attrs)), heading_attrs
             )
-        except _InvalidQuery as exc:
-            return _emit_invalid_query(
-                args=args, timer=timer, resolved=base, exc=exc,
-                src_root=src_root_used,
-            )
-    else:
-        # intersect / except preserve the base's heading. Validate
-        # fetch fields against the base.
-        try:
+        else:
             _validate_fetch_fields(
                 fetch_fields, base_heading_names, base_heading_attrs
             )
-        except _InvalidQuery as exc:
-            return _emit_invalid_query(
-                args=args, timer=timer, resolved=base, exc=exc,
-                src_root=src_root_used,
-            )
 
-    timer.mark("query")
-    try:
+        timer.mark("query")
         if base_keys:
             base_rel = base_rel & base_keys
         if partner_keys:
@@ -3374,13 +3102,8 @@ def _cmd_find_instance_setop(
             truncated = len(fetched) > args.limit
             count = len(result) if truncated else len(fetched)
             fetched = fetched[: args.limit]
-    except Exception as exc:
-        return _emit_query_error(
-            args=args, timer=timer, exc=exc, src_root=src_root_used, resolved=base
-        )
 
     timer.mark("serialize")
-    heading_attrs = {**partner_heading_attrs, **base_heading_attrs}
     serialized_rows = _serialize_rows(fetched, heading_attrs)
     in_both = [
         f for f in base_heading_names
@@ -3393,10 +3116,7 @@ def _cmd_find_instance_setop(
     payload["db"] = _build_db_envelope()
     payload["query"] = {
         "class": args.class_name,
-        "resolved_class": f"{base.module}.{base.qualname}",
-        "module": base.module,
-        "qualname": base.qualname,
-        "resolution_source": base.source,
+        **base.query_fields(),
         "set_op": op,
         "set_op_partner": partner_name,
         "set_op_partner_resolved": f"{partner.module}.{partner.qualname}",
@@ -3465,24 +3185,18 @@ def _cmd_find_instance_grouped_count(
     the rest of G's primary key, on which the count can't depend.
     """
     timer.mark("resolve")
-    base_or_rc = _handle_resolve(
+    base = _handle_resolve(
         args, args.class_name, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(base_or_rc, int):
-        return base_or_rc
-    base = base_or_rc
 
     grouping: _Resolved | None = None
     if args.group_by_table:
-        grouping_or_rc = _handle_resolve(
+        grouping = _handle_resolve(
             args, args.group_by_table, timer=timer, src_root_used=src_root_used
         )
-        if isinstance(grouping_or_rc, int):
-            return grouping_or_rc
-        grouping = grouping_or_rc
 
     timer.mark("heading")
-    try:
+    with _reporting(args, timer, src_root_used, base):
         base_callable = base.cls
         base_rel = base_callable()  # ty: ignore[call-non-callable]
         base_heading_names: tuple[str, ...] = tuple(base_rel.heading.names)
@@ -3505,24 +3219,11 @@ def _cmd_find_instance_grouped_count(
                 f for f in grouping_rel.heading.names
                 if f in base_heading_names and f not in joined_on
             ]
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=base,
-        )
 
-    # Validate count-distinct field is on the counted relation, NOT
-    # the grouping table — the eval-#19 ground truth pins this.
-    if args.count_distinct not in base_heading_names:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=base,
-            exc=_InvalidQuery(
+        # Validate count-distinct field is on the counted relation, NOT
+        # the grouping table — the eval-#19 ground truth pins this.
+        if args.count_distinct not in base_heading_names:
+            raise _InvalidQuery(
                 "unknown_field",
                 (
                     f"--count-distinct field {args.count_distinct!r} is "
@@ -3532,18 +3233,12 @@ def _cmd_find_instance_grouped_count(
                 ),
                 unknown_fields=[args.count_distinct],
                 valid_fields=list(base_heading_names),
-            ),
-            src_root=src_root_used,
-        )
+            )
 
-    # DataJoint accepts a join with nothing in common and returns every
-    # combination, which would give each group the full total.
-    if grouping is not None and not joined_on:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=base,
-            exc=_InvalidQuery(
+        # DataJoint accepts a join with nothing in common and returns every
+        # combination, which would give each group the full total.
+        if grouping is not None and not joined_on:
+            raise _InvalidQuery(
                 "no_shared_attributes",
                 (
                     f"--group-by-table {args.group_by_table!r} and "
@@ -3552,51 +3247,36 @@ def _cmd_find_instance_grouped_count(
                 ),
                 base_heading=list(base_heading_names),
                 grouping_primary_key=list(grouping_pk),
-            ),
-            src_root=src_root_used,
-        )
+            )
 
-    # Validate explicit-group-by fields against the counted heading.
-    explicit_group_fields: list[str] = []
-    if args.group_by:
-        explicit_group_fields = [
-            f.strip() for f in args.group_by.split(",") if f.strip()
-        ]
-        unknown = [
-            f for f in explicit_group_fields if f not in base_heading_names
-        ]
-        if unknown:
-            return _emit_invalid_query(
-                args=args,
-                timer=timer,
-                resolved=base,
-                exc=_InvalidQuery(
+        # Validate explicit-group-by fields against the counted heading.
+        explicit_group_fields: list[str] = []
+        if args.group_by:
+            explicit_group_fields = [
+                f.strip() for f in args.group_by.split(",") if f.strip()
+            ]
+            unknown = [
+                f for f in explicit_group_fields if f not in base_heading_names
+            ]
+            if unknown:
+                raise _InvalidQuery(
                     "unknown_field",
                     f"--group-by fields {unknown!r} are not in heading.",
                     unknown_fields=unknown,
                     valid_fields=list(base_heading_names),
-                ),
-                src_root=src_root_used,
-            )
+                )
 
-    # Validate restriction.
-    try:
+        # Validate restriction.
         _validate_fetch_fields(
             explicit_group_fields, base_heading_names, base_heading_attrs
         )
         _validate_restriction_fields(restriction, base_heading_names)
         _validate_blob_restrictions(restriction, base_heading_attrs)
         restriction = _coerce_key_values(restriction, base_heading_attrs)
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args, timer=timer, resolved=base, exc=exc,
-            src_root=src_root_used,
-        )
 
-    timer.mark("query")
-    agg_name = f"count_distinct_{args.count_distinct}"
-    agg_expr = f"count(distinct `{args.count_distinct}`)"
-    try:
+        timer.mark("query")
+        agg_name = f"count_distinct_{args.count_distinct}"
+        agg_expr = f"count(distinct `{args.count_distinct}`)"
         if restriction:
             base_rel = base_rel & restriction
         if grouping_rel is not None:
@@ -3629,10 +3309,6 @@ def _cmd_find_instance_grouped_count(
         # report the true total.
         count = len(result) if truncated else len(groups_data)
         groups_data = groups_data[: args.limit]
-    except Exception as exc:
-        return _emit_query_error(
-            args=args, timer=timer, exc=exc, src_root=src_root_used, resolved=base
-        )
 
     timer.mark("serialize")
     serialized_groups = _serialize_rows(groups_data, base_heading_attrs)
@@ -3653,10 +3329,7 @@ def _cmd_find_instance_grouped_count(
     payload["db"] = _build_db_envelope()
     payload["query"] = {
         "class": args.class_name,
-        "resolved_class": f"{base.module}.{base.qualname}",
-        "module": base.module,
-        "qualname": base.qualname,
-        "resolution_source": base.source,
+        **base.query_fields(),
         "group_by": args.group_by,
         "group_by_table": args.group_by_table,
         "group_by_table_resolved": (
@@ -3876,7 +3549,7 @@ def _handle_resolve(
     *,
     timer: _Timer,
     src_root_used: Path | None,
-) -> _Resolved | int:
+) -> _Resolved:
     """Resolve a class; on failure, return an emitter exit code.
 
     Returns the ``_Resolved`` object on success, or the rc from the
@@ -3903,26 +3576,26 @@ def _handle_resolve(
             name, src=args.src, imports=tuple(args.imports)
         )
     except _AmbiguousClass as exc:
-        return _emit_ambiguous(
+        sys.exit(_emit_ambiguous(
             args=args, timer=timer, exc=exc, src_root=src_root_used
-        )
+        ))
     except _NotADataJointTable as exc:
-        return _emit_not_a_table(
+        sys.exit(_emit_not_a_table(
             args=args, timer=timer, exc=exc, src_root=src_root_used
-        )
+        ))
     except _ImportFailed as exc:
-        return _emit_db_error(
+        sys.exit(_emit_db_error(
             args=args,
             timer=timer,
             error_kind=exc.kind,
             message=exc.message,
             hint=exc.hint,
             src_root=src_root_used,
-        )
+        ))
     except _ClassNotFound as exc:
-        return _emit_not_found(
+        sys.exit(_emit_not_found(
             args=args, timer=timer, exc=exc, src_root=src_root_used
-        )
+        ))
     if had_class_name:
         args.class_name = previous
     else:
@@ -3959,13 +3632,9 @@ def cmd_path(args: argparse.Namespace) -> int:
         from_resolved = _handle_resolve(
             args, from_name, timer=timer, src_root_used=src_root_used
         )
-        if isinstance(from_resolved, int):
-            return from_resolved
         to_resolved = _handle_resolve(
             args, to_name, timer=timer, src_root_used=src_root_used
         )
-        if isinstance(to_resolved, int):
-            return to_resolved
         from_full = _declared_table_name(from_resolved.cls)
         to_full = _declared_table_name(to_resolved.cls)
         if not from_full or not to_full:
@@ -4027,8 +3696,6 @@ def cmd_path(args: argparse.Namespace) -> int:
     resolved = _handle_resolve(
         args, target_name, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(resolved, int):
-        return resolved
     full_name = _declared_table_name(resolved.cls)
     if not full_name:
         return _emit_db_error(
@@ -4153,15 +3820,12 @@ def cmd_describe(args: argparse.Namespace) -> int:
     src_root_used = _select_src_root(args.src)
 
     timer.mark("resolve")
-    result = _handle_resolve(
+    resolved = _handle_resolve(
         args, args.class_name, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(result, int):
-        return result
-    resolved = result
 
     timer.mark("heading")
-    try:
+    with _reporting(args, timer, src_root_used, resolved):
         cls_callable = resolved.cls
         rel = cls_callable()  # ty: ignore[call-non-callable]
         heading = rel.heading
@@ -4174,15 +3838,6 @@ def cmd_describe(args: argparse.Namespace) -> int:
             n: _describe_attribute(n, heading.attributes.get(n), primary_key)
             for n in all_names
         }
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=resolved,
-        )
 
     parents, parents_status, parents_error = _safe_runtime_metadata(
         rel, "parents"
@@ -4195,26 +3850,14 @@ def cmd_describe(args: argparse.Namespace) -> int:
     count: int | None = None
     if args.count:
         timer.mark("query")
-        try:
+        with _reporting(args, timer, src_root_used, resolved):
             count = len(rel)
-        except Exception as exc:
-            return _emit_db_error(
-                args=args,
-                timer=timer,
-                error_kind=_classify_dj_error(exc),
-                message=_scrub_secrets(str(exc)),
-                src_root=src_root_used,
-                resolved=resolved,
-            )
 
     payload = _stamp_envelope("describe", source_root=resolved.src_root)
     payload["db"] = _build_db_envelope()
     payload["query"] = {
         "class": args.class_name,
-        "resolved_class": f"{resolved.module}.{resolved.qualname}",
-        "module": resolved.module,
-        "qualname": resolved.qualname,
-        "resolution_source": resolved.source,
+        **resolved.query_fields(),
     }
     payload["describe"] = {
         "primary_key": list(primary_key),
@@ -4280,11 +3923,7 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
         fetch_fields = _parse_fields_arg(args.fields)
     except _InvalidQuery as exc:
         return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=None,
-            exc=exc,
-            src_root=None,
+            args=args, timer=timer, resolved=None, exc=exc, src_root=None,
         )
 
     src_root_used = _select_src_root(args.src)
@@ -4323,12 +3962,9 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
         )
 
     timer.mark("resolve")
-    result = _handle_resolve(
+    resolved = _handle_resolve(
         args, args.class_name, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(result, int):
-        return result
-    resolved = result
 
     timer.mark("heading")
 
@@ -4336,7 +3972,7 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
     # DataJoint connection / auth / schema errors; surface them as
     # db_error with the `error.kind` discriminator that ``info --json``
     # documents.
-    try:
+    with _reporting(args, timer, src_root_used, resolved):
         # `_Resolved.cls` is annotated `object` (the lazy-import discipline
         # forbids importing UserTable at type-check time). Runtime
         # narrowing via `_is_datajoint_user_table` already proved this is
@@ -4347,36 +3983,17 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
         heading = rel.heading
         heading_names: tuple[str, ...] = tuple(heading.names)
         heading_attributes = dict(heading.attributes)
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=resolved,
-        )
 
-    # Validate fields against the runtime heading. Both restriction
-    # keys and fetch fields are checked here; either being malformed
-    # is exit 2 invalid_query.
-    try:
+        # Validate fields against the runtime heading. Both restriction
+        # keys and fetch fields are checked here; either being malformed
+        # is exit 2 invalid_query.
         _validate_restriction_fields(restriction, heading_names)
         _validate_blob_restrictions(restriction, heading_attributes)
         restriction = _coerce_key_values(restriction, heading_attributes)
         _validate_fetch_fields(fetch_fields, heading_names, heading_attributes)
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=resolved,
-            exc=exc,
-            src_root=src_root_used,
-        )
 
-    # Apply restriction and run the query.
-    timer.mark("query")
-    try:
+        # Apply restriction and run the query.
+        timer.mark("query")
         restricted = rel & restriction if restriction else rel
         rows: list[dict] = []
         truncated = False
@@ -4394,18 +4011,6 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
             fetched = fetched[: args.limit]
             timer.mark("serialize")
             rows = _serialize_rows(fetched, heading_attributes)
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=resolved,
-            exc=exc,
-            src_root=src_root_used,
-        )
-    except Exception as exc:
-        return _emit_query_error(
-            args=args, timer=timer, exc=exc, src_root=src_root_used, resolved=resolved
-        )
 
     # Build the success payload. Shape and field order match
     # ``PAYLOAD_ENVELOPES["find-instance"]``; the schema-envelope
@@ -4414,10 +4019,7 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
     payload["db"] = _build_db_envelope()
     payload["query"] = {
         "class": args.class_name,
-        "resolved_class": f"{resolved.module}.{resolved.qualname}",
-        "module": resolved.module,
-        "qualname": resolved.qualname,
-        "resolution_source": resolved.source,
+        **resolved.query_fields(),
         "restriction": restriction,
         "warnings": _restriction_warnings(restriction, heading_attributes),
         "fields": fetch_fields,
