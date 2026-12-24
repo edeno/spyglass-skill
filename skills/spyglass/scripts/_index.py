@@ -231,8 +231,8 @@ class FKEdge:
     renames: tuple[tuple[str, str], ...] = ()
     evidence: str = ""
     evidence_line: int = 0
-    # For a target imported under another name: the module it came from, as a
-    # path without ``.py`` (``"spyglass/decoding/v0/clusterless"``).
+    # For an imported target: the module it came from, as a path without
+    # ``.py`` (``"spyglass/decoding/v0/clusterless"``).
     target_module: str | None = None
 
     def renames_dict(self) -> dict[str, str]:
@@ -547,7 +547,7 @@ def imported_record(
 ) -> ClassRecord | None:
     """The one of ``records`` in the module ``edge``'s target was imported from.
 
-    None when the edge has no import alias, or when the module doesn't settle
+    None when the target isn't imported, or when the module doesn't settle
     it, such as a package that re-exports the class from elsewhere.
     """
     if edge.target_module is None:
@@ -984,7 +984,7 @@ def scan(src_root: Path) -> ClassIndex:
         )
         sys.exit(2)
     building: dict[str, list[ClassRecord]] = {}
-    aliases: dict[str, dict[str, dict[str, _ImportedAs]]] = {}
+    imports: dict[str, dict[str, dict[str, _ImportedAs]]] = {}
     skipped: list[SkippedFile] = []
     for py_file in sorted(pkg.rglob("*.py")):
         # Only folders inside the package count: the package itself may be
@@ -999,10 +999,10 @@ def scan(src_root: Path) -> ClassIndex:
         except (SyntaxError, ValueError, OSError) as exc:
             skipped.append(SkippedFile(rel_path, f"{type(exc).__name__}: {exc}"))
             continue
-        aliases[rel_path] = _import_aliases(tree, rel_path)
+        imports[rel_path] = _imported_names(tree, rel_path)
         for record in _walk_class_defs(tree, rel_path):
             building.setdefault(record.name, []).append(record)
-    _finalize_fk_kinds(building, aliases)
+    _finalize_fk_kinds(building, imports)
     return ClassIndex(
         _by_name=MappingProxyType({
             name: tuple(records) for name, records in building.items()
@@ -1012,30 +1012,28 @@ def scan(src_root: Path) -> ClassIndex:
 
 
 class _ImportedAs(NamedTuple):
-    """What ``B`` stands for after ``from module import A as B``."""
+    """What a name stands for after ``from module import A [as B]``."""
     name: str
     module: str | None  # path without ``.py``; None outside the package
 
 
-def _import_aliases(
+def _imported_names(
     tree: ast.Module, rel_path: str,
 ) -> dict[str, dict[str, _ImportedAs]]:
-    """Import aliases in effect at each top-level class of one file.
+    """Imported names in effect at each top-level class of one file.
 
-    ``{class name: {alias: what it stands for}}``. A ``definition`` is resolved
+    ``{class name: {name: what it stands for}}``. A ``definition`` is resolved
     when its class is declared, so a later class or import that takes over the
-    alias's name counts only for the classes below it.
+    name counts only for the classes below it.
     """
     current: dict[str, _ImportedAs] = {}
     at_class: dict[str, dict[str, _ImportedAs]] = {}
     for stmt in tree.body:
         if isinstance(stmt, ast.ImportFrom):
             for alias in stmt.names:
-                current.pop(alias.asname or alias.name, None)
-                if alias.asname and alias.asname != alias.name:
-                    current[alias.asname] = _ImportedAs(
-                        alias.name, _imported_module_path(stmt, rel_path),
-                    )
+                current[alias.asname or alias.name] = _ImportedAs(
+                    alias.name, _imported_module_path(stmt, rel_path),
+                )
         elif isinstance(stmt, ast.ClassDef):
             at_class[stmt.name] = dict(current)
             current.pop(stmt.name, None)
@@ -1053,7 +1051,7 @@ def _imported_module_path(stmt: ast.ImportFrom, rel_path: str) -> str | None:
 
 def _finalize_fk_kinds(
     index: dict[str, list[ClassRecord]],
-    aliases: Mapping[str, Mapping[str, Mapping[str, _ImportedAs]]],
+    imports: Mapping[str, Mapping[str, Mapping[str, _ImportedAs]]],
 ) -> None:
     """Upgrade FK ``kind`` from ``"fk"`` to ``"nested_part"`` / ``"merge_part"``.
 
@@ -1062,9 +1060,9 @@ def _finalize_fk_kinds(
     ``"nested_part"``. If the master class inherits from ``_Merge``, upgrade
     further to ``"merge_part"``. Plain ``-> Foo`` references where Foo is a
     top-level class stay ``"fk"``; ``-> Foo.proj(...)`` references stay
-    ``"proj"``. A target imported under another name (``aliases``, per file and
-    top-level class) gets the real class name as its ``qualname_target`` and
-    its module as ``target_module``.
+    ``"proj"``. An imported target (``imports``, per file and top-level class)
+    gets its module as ``target_module`` and, if it was renamed, the real class
+    name as its ``qualname_target``.
     """
     # Build lookup: which qualnames are nested parts, and which masters are
     # merge masters. A merge master is a class whose bases include `_Merge`
@@ -1089,7 +1087,7 @@ def _finalize_fk_kinds(
                 continue
             new_edges = []
             top_class = rec.qualname.partition(".")[0]
-            in_effect = aliases.get(rec.file, {}).get(top_class, {})
+            in_effect = imports.get(rec.file, {}).get(top_class, {})
             for edge in rec.fk_edges:
                 head, dot, rest = edge.parent.partition(".")
                 real = in_effect.get(head)

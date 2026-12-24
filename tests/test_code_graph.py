@@ -3571,7 +3571,16 @@ def fixture_path_walk_text_reports_truncation(src_root: Path) -> bool:
 def fixture_path_walk_summary(src_root: Path) -> bool:
     """``--summary`` lists every node by file, without the node/edge arrays."""
     with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = _write_fakepipe(Path(tmp_str), _TWO_VERSION_PIPE)
+        tmp = _write_fakepipe(Path(tmp_str), {
+            **_TWO_VERSION_PIPE,
+            # Nothing says which `Recording`, so the walk has a warning to count.
+            "fakepipe/guess.py": '''
+                class Guess:
+                    definition = """
+                    -> Recording
+                    """
+            ''',
+        })
         base = ["--src", str(tmp), "path", "--down", "Root"]
         full = json.loads(_run_code_graph([*base, "--json"])[1])
         rc, out, err = _run_code_graph([*base, "--summary", "--json"])
@@ -4090,6 +4099,116 @@ def fixture_path_walks_agree(src_root: Path) -> bool:
         print(f"  [FAIL] {problem}")
         return False
     print("  [ok] path: --up, --down and --to agree with each other")
+    return True
+
+
+def fixture_fail_on_heuristic_only_for_real_guesses(src_root: Path) -> bool:
+    """A name the source settles is no guess: imported from one module, or
+    declared in the same file. A star import leaves the choice open."""
+    table = '''
+        class Shared:
+            definition = """
+            id: int
+            """
+    '''
+    user = '''
+        from spyglass.{} import {}
+        class {}:
+            definition = """
+            -> Shared
+            """
+    '''
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), {
+            "one/v0/shared.py": table,
+            "two/v1/shared.py": table + '''
+        class SameFile:
+            definition = """
+            -> Shared
+            """
+''',
+            "two/v1/imports.py": user.format("one.v0.shared", "Shared", "Imports"),
+            "two/v1/star.py": user.format("two.v1.shared", "*", "Star"),
+        })
+        for name, rc, want in (
+            ("SameFile", 0, "spyglass/two/v1/shared.py"),
+            ("Imports", 0, "spyglass/one/v0/shared.py"),
+            ("Star", 5, "spyglass/two/v1/shared.py"),
+        ):
+            for mode in (["--up", name], ["--to", "Shared", name, "--from-file", want]):
+                payload = _payload_or_fail(
+                    _run_code_graph([
+                        "path", *mode, "--src", str(src), "--json", "--fail-on-heuristic",
+                    ]),
+                    f"{mode}", rc=rc,
+                )
+                if payload is None:
+                    return False
+                parent = payload["nodes"][0] if "nodes" in payload else payload["hops"][0]
+                if not _check_equal(f"{mode} parent", parent["file"], want):
+                    return False
+                if not _check_equal(f"{mode} warns", "warnings" in payload, rc == 5):
+                    return False
+    print("  [ok] --fail-on-heuristic: exit 5 for a guess, not for a settled name")
+    return True
+
+
+def fixture_real_spyglass_needs_no_guess(src_root: Path) -> bool:
+    """Every foreign key in Spyglass has one target the source settles."""
+    if not _real_spyglass_available(src_root):
+        print("  [skip] real-Spyglass src not provided or incomplete")
+        return True
+    index = _import_index()
+    import code_graph
+
+    idx = index.scan(src_root)
+    log = code_graph._HeuristicLog()
+    for records in idx.values():
+        for rec in records:
+            code_graph._record_ancestors(idx, rec, False, log)
+            code_graph._record_descendants(idx, rec, False, log)
+    if not _check_equal("guessed targets", log.entries[:2], []):
+        return False
+    print("  [ok] real Spyglass: no foreign-key target is guessed")
+    return True
+
+
+def fixture_path_to_logs_a_guessed_part(src_root: Path) -> bool:
+    """A guess about which part a foreign key means is reported too."""
+    group = '''
+        class Group:
+            definition = """
+            id: int
+            """
+            class Piece:
+                definition = """
+                -> master
+                """
+    '''
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), {
+            "v0/group.py": group,
+            "v1/group.py": group,
+            "v1/user.py": '''
+                class User:
+                    definition = """
+                    -> Group.Piece
+                    """
+            ''',
+        })
+        payload = _payload_or_fail(
+            _run_code_graph([
+                "path", "--to", "Group", "User", "--from-file", "spyglass/v1/group.py",
+                "--src", str(src), "--json", "--fail-on-heuristic",
+            ]),
+            "--to Group User", rc=5,
+        )
+    if payload is None:
+        return False
+    guessed = [w["qualname"] for w in payload["warnings"]]
+    if not _check_equal("guessed", guessed, ["Group.Piece"]):
+        return False
+    print("  [ok] path --to: a guessed part is reported")
     return True
 
 

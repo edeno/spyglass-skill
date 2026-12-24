@@ -508,9 +508,8 @@ def _resolve_class(
 # Record-aware traversal helpers.
 #
 # Walks visit records, not qualnames: v0 and v1 classes can share a qualname,
-# and merging them would mix their edges and cite the wrong file. FK target
-# resolution uses same-package preference (longest shared file-path prefix),
-# matching DataJoint's runtime import-namespace semantics.
+# and merging them would mix their edges and cite the wrong file.
+# `_resolve_target_record` says which record a foreign key means.
 #
 # A row of a master comes from one of its parts, so a walk that reaches a master
 # from a part must not go on to the master's other parts: nothing links two
@@ -543,22 +542,17 @@ def _resolve_target_record(
     log: _HeuristicLog | None = None,
     edge: _index.FKEdge | None = None,
 ) -> _index.ClassRecord | None:
-    """Pick the record matching ``qualname`` with longest shared package
-    prefix to ``anchor_rec.file``.
+    """Pick the record ``qualname`` means in ``anchor_rec``'s file.
 
-    DataJoint resolves ``-> Foo`` via Python's import namespace at
-    runtime, so the actual binding depends on the FK-owner's imports.
-    Same-package preference is the static heuristic that matches
-    runtime resolution most reliably (lab-internal pipelines tend to
-    import their own package's class, not a same-named one in a
-    sibling package). Tiebreaker: alphabetical file path (deterministic).
-    When the foreign key ``edge`` names an import alias, the module it was
-    imported from decides instead, and nothing is guessed.
+    DataJoint resolves ``-> Foo`` in the declaring module's namespace, so the
+    module the foreign key ``edge``'s target was imported from decides, or else
+    a class in that same file.
 
-    When ``log`` is provided AND multiple candidates exist, the
-    resolution is recorded so the caller can surface it as a top-level
-    ``warnings`` entry. Single-candidate lookups don't log because
-    they're not heuristic — there was nothing to disambiguate.
+    If neither settles it (a star import, a package that re-exports one of
+    several), this guesses: the candidate whose path shares the most leading
+    folders with ``anchor_rec``'s, since a pipeline tends to use its own
+    package's classes. Of equally close ones the last by file path wins. Only
+    such a guess is recorded in ``log``.
     """
     candidates = _records_for_qualname(idx, qualname)
     if not candidates:
@@ -568,6 +562,10 @@ def _resolve_target_record(
     imported = _index.imported_record(candidates, edge) if edge is not None else None
     if imported is not None:
         return imported
+    if edge is None or edge.target_module is None:
+        same_file = [c for c in candidates if c.file == anchor_rec.file]
+        if len(same_file) == 1:
+            return same_file[0]
     selected = max(
         candidates,
         key=lambda c: (_shared_path_components(c.file, anchor_rec.file), c.file),
@@ -914,42 +912,10 @@ def _replay_on_path_heuristics(
     hops: list[tuple[_index.ClassRecord, str, _index.FKEdge | None]],
     log: _HeuristicLog | None,
 ) -> None:
-    """Re-resolve each on-path edge with the caller's real log so only
-    path-local same-package-preference picks land in ``warnings``.
-
-    The BFS in :func:`_record_path_to` runs with ``log=None`` so
-    discarded side branches don't pollute the log. Once the path is
-    chosen, we walk the hops and replay just the resolution call that
-    produced each on-path neighbor — this fires
-    :func:`_resolve_target_record`'s heuristic-log emit point exactly
-    when the on-path resolution would have fired during exploration,
-    and only then.
-
-    Two emit shapes match :func:`_record_ancestors`:
-
-    * **FK edge** (``kind`` is one of the FKEdge.kind values): during
-      exploration, ``hop[i].record`` had an FK whose ``qualname_target``
-      resolved (under same-package preference) to ``hop[i-1].record``.
-      Replay the matching ``_resolve_target_record`` call.
-    * **Part bridge** (``kind`` in ``("merge_part", "nested_part")``):
-      ``hop[i-1].record`` is a part of ``hop[i].record`` (the master);
-      :func:`_parts_of_master` resolves the part's master via
-      ``_resolve_target_record(idx, master.qualname, anchor_rec=part)``.
-      Replay that call.
-
-    No-op when ``log`` is ``None`` — callers that don't care about the
-    heuristic provenance pay zero cost.
-    """
-    if log is None:
-        return
-    for (prev_rec, _, _), (next_rec, kind, edge) in zip(hops, hops[1:]):
-        if kind in ("merge_part", "nested_part"):
-            # next_rec is the master; prev_rec is one of its parts.
-            # _parts_of_master anchors on the part to look up the master
-            # qualname — that's the resolution call we replay here.
-            _resolve_target_record(
-                idx, next_rec.qualname, anchor_rec=prev_rec, log=log,
-            )
+    """Log the guesses on the chosen path, by resolving its hops once more."""
+    for (prev_rec, _, _), (next_rec, _, edge) in zip(hops, hops[1:]):
+        if edge is None:  # from a part to its master
+            _master_record_of(idx, prev_rec, log=log)
         else:
             _resolve_target_record(
                 idx, edge.qualname_target, anchor_rec=next_rec, log=log, edge=edge,
@@ -1903,8 +1869,10 @@ def cmd_info(args: argparse.Namespace) -> int:
                         "primary key."
                     ),
                     (
-                        "--fail-on-heuristic exits 5 if any same-qualname "
-                        "collision was resolved via same-package preference."
+                        "--fail-on-heuristic exits 5 if several classes share a "
+                        "name, and neither an import nor the same file says "
+                        "which one is meant. Otherwise the closest one by "
+                        "folder is taken and listed in `warnings`."
                     ),
                 ],
             },
