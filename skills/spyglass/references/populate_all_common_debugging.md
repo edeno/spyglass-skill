@@ -40,4 +40,4 @@ Don't rerun the whole driver (`populate_all_common(nwb_copy, raise_err=True)`) o
 - **Task epochs missing with no error**: see [ingestion.md § TaskEpoch](ingestion.md#taskepoch-silently-drops-epochs-on-tag-format-mismatch).
 - **Missing pipeline parameters** such as `TrodesPosParams` are not part of common ingestion; insert that pipeline's defaults.
 
-Then run the [post-ingestion checks](feedback_loops.md#post-ingestion-verification). Re-ingesting with `reinsert=True` deletes everything downstream of the session first, so [inspect and confirm](destructive_operations.md#session-wide-deletes) before using it.
+Then run the [post-ingestion checks](feedback_loops.md#post-ingestion-verification). Re-ingesting deletes everything computed from the session first; follow [Re-ingesting a File](ingestion.md#re-ingesting-a-file) rather than using `reinsert=True`.
