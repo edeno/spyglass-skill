@@ -20,44 +20,17 @@ Follow [Required workflow](#required-workflow) for anything that removes rows or
 
 Inspect, show, confirm, act, verify, in that order. Show and act belong in different messages, so the user has time to read.
 
-**1. Inspect.** Nothing here writes.
+**1. Inspect.** Nothing here writes. `preview_delete(target)` returns the rows `target.delete()` would remove, as `{table: keys}`. If the session runs on a machine without the skill, copy `scripts/safe_delete.py` there and append its folder instead; don't retype it.
 
 ```python
+import sys
+
 import datajoint as dj
-from datajoint.utils import get_master
 from spyglass.common import Session
 from spyglass.common.common_nwbfile import schema as nwb_schema
 
-
-def preview_delete(target):
-    """Find the rows target.delete() would remove, as {table: keys}. Only reads."""
-    conn = target.connection
-    for name in dj.list_schemas():      # include custom and colleagues' schemas
-        dj.Schema(name, create_schema=False, create_tables=False)
-    conn.dependencies.load(force=True)
-    found, todo = {}, [(target.full_table_name, target.fetch("KEY"))]
-    master = get_master(target.full_table_name)
-    if master:                          # Spyglass deletes a part from its master
-        start = dj.FreeTable(conn, master) & target.restriction
-        todo.append((master, start.fetch("KEY")))
-    while todo:
-        name, keys = todo.pop()
-        seen = found.setdefault(name, {})
-        new = {tuple(k.values()): k for k in keys if tuple(k.values()) not in seen}
-        if not new:
-            continue
-        seen.update(new)
-        table = dj.FreeTable(conn, name) & list(new.values())
-        for child, fk in table.children(as_objects=True, foreign_key_info=True):
-            renamed = {c: p for c, p in fk["attr_map"].items() if c != p}
-            rows = child & table.proj(**renamed)
-            todo.append((child.full_table_name, rows.fetch("KEY")))
-            master = get_master(child.full_table_name)
-            if master:                  # a part row takes its master, e.g. a merge entry
-                above = dj.FreeTable(conn, master) & rows.proj()
-                todo.append((master, above.fetch("KEY")))
-    return {name: list(rows.values()) for name, rows in found.items() if rows}
-
+sys.path.append("$SPYGLASS_SKILL_DIR/scripts")     # put the real path here
+from safe_delete import checked_delete, preview_delete
 
 target = Table() & key
 print("ignored key fields:", set(key) - set(target.heading.names))  # key is a dict; must be empty
@@ -101,54 +74,9 @@ for store in ("raw", "analysis"):
 
 **3. Confirm.** Wait for a clear yes to that specific call ("yes, delete", "go ahead"). Silence, hedging, or a bare "ok" with no sign the user read the preview is not confirmation; ask again and name the call.
 
-**4. Act.** Run the delete through this function, in the session that holds the approved `preview`. DataJoint's cascade can remove more or fewer rows than it should. This first checks that the approved rows are still the ones a delete would reach. After the cascade it compares the number removed from each table with the preview, and undoes everything if any differs. Only then does it ask `Commit deletes?`.
+**4. Act.** Run the delete through `checked_delete`, in the session that holds the approved `preview`. DataJoint's cascade can remove more or fewer rows than it should. This first checks that the approved rows are still the ones a delete would reach. After the cascade it compares the number removed from each table with the preview, and undoes everything if any differs. Only then does it ask `Commit deletes?`.
 
 ```python
-import logging
-import re
-from collections import Counter
-from unittest import mock
-
-from datajoint.utils import user_choice
-
-
-def checked_delete(target, preview, **options):
-    """Run target.delete(**options), but undo it unless it matches the preview."""
-    def as_sets(found):
-        return {name: {tuple(k.values()) for k in keys} for name, keys in found.items()}
-
-    if as_sets(preview_delete(target)) != as_sets(preview):
-        raise RuntimeError("Nothing was deleted. The rows changed since the preview.")
-    expected = Counter({name: len(keys) for name, keys in preview.items()})
-    removed, log = Counter(), logging.getLogger("datajoint")
-
-    class CountRows(logging.Handler):
-        def emit(self, record):
-            if record.getMessage() == "Nothing to delete.":
-                raise RuntimeError("Nothing was deleted. The target came up empty.")
-            if m := re.match(r"Deleting (\d+) rows from (.+)", record.getMessage()):
-                removed[m[2]] += int(m[1])
-
-    def compare_then_ask(*args, **kwargs):
-        wrong = [f"{name}: {removed[name]} rows, preview {expected[name]}"
-                 for name in expected | removed if removed[name] != expected[name]]
-        if wrong:
-            raise RuntimeError("Nothing was deleted. " + "; ".join(wrong))
-        return user_choice(*args, **kwargs)
-
-    counter, level = CountRows(), log.level
-    log.addHandler(counter)
-    log.setLevel("INFO")
-    try:
-        with mock.patch("datajoint.table.user_choice", compare_then_ask):
-            target.delete(safemode=True, **options)
-    finally:                            # also after Ctrl-C at the prompt
-        log.removeHandler(counter)
-        log.setLevel(level)
-        if target.connection.in_transaction:
-            target.connection.cancel_transaction()
-
-
 checked_delete(target, preview)
 ```
 
@@ -349,7 +277,7 @@ if new_keys:
 `update1()` is acceptable only when nothing downstream uses the row. Check first; if any other table is listed, insert a new row:
 
 ```python
-# preview_delete is defined in "Required workflow". It only reads.
+# Import preview_delete as in "Required workflow". It only reads.
 print(list(preview_delete(RippleParameters() & {"ripple_param_name": "default_trodes"})))
 # only the ripple_parameters table itself: nothing uses the row
 ```

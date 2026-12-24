@@ -1,0 +1,135 @@
+"""Preview a DataJoint delete, then run it only if it removes the same rows.
+
+Import this into the Python session that will do the delete; it is not a
+command, because the target and the approved preview are live objects:
+
+    import sys
+    sys.path.append("<skill directory>/scripts")
+    from safe_delete import checked_delete, preview_delete
+
+    preview = preview_delete(target)      # only reads; show it to the user
+    checked_delete(target, preview)       # after they confirm
+
+The full workflow is in references/destructive_operations.md.
+
+Needs Python 3.9+ and DataJoint 0.14.x. ``checked_delete`` relies on two
+internals of ``datajoint/table.py``: the ``Deleting N rows from ...`` log
+message and the ``user_choice`` prompt. If the message changes, the counts
+don't match and nothing is deleted.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections import Counter
+from unittest import mock
+
+import datajoint as dj
+from datajoint.utils import get_master, user_choice
+
+
+def preview_delete(target) -> dict[str, list[dict]]:
+    """Find the rows ``target.delete()`` would remove. Only reads.
+
+    Goes on through part tables to their masters, such as merge entries, and
+    covers every schema this account can read, loaded or not.
+
+    Parameters
+    ----------
+    target : dj.Table
+        The restricted table to delete from.
+
+    Returns
+    -------
+    dict[str, list[dict]]
+        Primary keys of the affected rows, by full table name. Tables without
+        affected rows are left out.
+    """
+    conn = target.connection
+    for name in dj.list_schemas():  # include custom and colleagues' schemas
+        dj.Schema(name, create_schema=False, create_tables=False)
+    conn.dependencies.load(force=True)
+    found, todo = {}, [(target.full_table_name, target.fetch("KEY"))]
+    master = get_master(target.full_table_name)
+    if master:  # Spyglass deletes a part from its master
+        start = dj.FreeTable(conn, master) & target.restriction
+        todo.append((master, start.fetch("KEY")))
+    while todo:
+        name, keys = todo.pop()
+        seen = found.setdefault(name, {})
+        new = {tuple(k.values()): k for k in keys if tuple(k.values()) not in seen}
+        if not new:
+            continue
+        seen.update(new)
+        table = dj.FreeTable(conn, name) & list(new.values())
+        for child, fk in table.children(as_objects=True, foreign_key_info=True):
+            renamed = {c: p for c, p in fk["attr_map"].items() if c != p}
+            rows = child & table.proj(**renamed)
+            todo.append((child.full_table_name, rows.fetch("KEY")))
+            master = get_master(child.full_table_name)
+            if master:  # a part row takes its master, e.g. a merge entry
+                above = dj.FreeTable(conn, master) & rows.proj()
+                todo.append((master, above.fetch("KEY")))
+    return {name: list(rows.values()) for name, rows in found.items() if rows}
+
+
+def checked_delete(target, preview: dict[str, list[dict]], **options) -> None:
+    """Run ``target.delete(**options)``, but undo it unless it matches the preview.
+
+    DataJoint's cascade can remove more or fewer rows than it should. The rows
+    removed from each table are compared with the preview before DataJoint asks
+    ``Commit deletes?``. Needs an interactive session for that prompt.
+
+    Parameters
+    ----------
+    target : dj.Table
+        The restricted table the preview was made from.
+    preview : dict[str, list[dict]]
+        What ``preview_delete(target)`` returned and the user approved.
+    **options
+        Passed to ``target.delete``, e.g. ``force_permission=True``.
+
+    Raises
+    ------
+    RuntimeError
+        The rows changed since the preview, the target is empty, or the delete
+        would not match the preview. Nothing was deleted.
+    """
+
+    def as_sets(found):
+        return {name: {tuple(k.values()) for k in keys} for name, keys in found.items()}
+
+    if as_sets(preview_delete(target)) != as_sets(preview):
+        raise RuntimeError("Nothing was deleted. The rows changed since the preview.")
+    expected = Counter({name: len(keys) for name, keys in preview.items()})
+    removed, log = Counter(), logging.getLogger("datajoint")
+
+    class CountRows(logging.Handler):
+        def emit(self, record):
+            if record.getMessage() == "Nothing to delete.":
+                raise RuntimeError("Nothing was deleted. The target came up empty.")
+            if m := re.match(r"Deleting (\d+) rows from (.+)", record.getMessage()):
+                removed[m[2]] += int(m[1])
+
+    def compare_then_ask(*args, **kwargs):
+        wrong = [
+            f"{name}: {removed[name]} rows, preview {expected[name]}"
+            for name in expected | removed
+            if removed[name] != expected[name]
+        ]
+        if wrong:
+            raise RuntimeError("Nothing was deleted. " + "; ".join(wrong))
+        return user_choice(*args, **kwargs)
+
+    counter, level = CountRows(), log.level
+    log.addHandler(counter)
+    log.setLevel("INFO")
+    try:
+        with mock.patch("datajoint.table.user_choice", compare_then_ask):
+            target.delete(safemode=True, **options)
+    finally:  # also after Ctrl-C at the prompt
+        log.removeHandler(counter)
+        log.setLevel(level)
+        if target.connection.in_transaction:
+            target.connection.cancel_transaction()

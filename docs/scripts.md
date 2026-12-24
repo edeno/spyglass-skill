@@ -14,9 +14,10 @@ python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" describe LFPV1
 | `db_graph.py` | Queries the configured database: rows, counts, live headings, live table graph | The Python that runs Spyglass (`info` and `--help`: 3.9+) |
 | `verify_spyglass_env.py` | Checks config, Spyglass import, directories, database connection, dependency versions | Python 3.9+; run it with the environment being checked |
 | `scrub_dj_config.py` | Prints a DataJoint config with secrets masked | Python 3.9+ |
+| `safe_delete.py` | Previews a delete, then runs it only if it removes the same rows. Imported into the user's session, not a command | Python 3.9+, DataJoint 0.14 |
 | `_index.py` | Source index imported by the two graph scripts and `scripts/validate_skill.py`; not a command | Python 3.9+ |
 
-Each script lists its options and exit codes under `--help`. `code_graph.py info --json` and `db_graph.py info --json` also describe the payloads.
+Each command lists its options and exit codes under `--help`. `code_graph.py info --json` and `db_graph.py info --json` also describe the payloads.
 
 ## What "read-only" means for `db_graph.py`
 
@@ -30,13 +31,15 @@ It does not cover:
 
 ## Tests
 
-`scripts/validate_all.sh` runs the two graph test files. The other two use pytest, and CI runs them separately:
+`scripts/validate_all.sh` runs the two graph test files. The others use pytest, and CI runs them separately:
 
 ```bash
 python3 tests/test_code_graph.py --spyglass-src "$SPYGLASS_SRC"
 python3 tests/test_db_graph.py --python-env /path/to/spyglass/env/bin/python
 uvx --with pytest --with packaging pytest tests/test_scrub_dj_config.py tests/test_verify_spyglass_env.py
 ```
+
+`tests/test_safe_delete.py` needs an empty, throwaway MySQL server and is skipped without one. Its docstring has the commands.
 
 Without `--python-env`, `test_db_graph.py` uses a fake DataJoint (`tests/fakes.py`) and skips the fixtures that need the real one. Some of those query the configured database.
 
@@ -49,6 +52,7 @@ The scripts are prototypes for Spyglass itself:
 | `scrub_dj_config.py` | `spyglass.settings` |
 | `verify_spyglass_env.py` | `spyglass.utils.diagnostics`, replacing Spyglass's `scripts/validate.py` |
 | `code_graph.py`, `_index.py` | `spyglass.utils.code_graph` |
+| `safe_delete.py` | `spyglass.utils.mixins.cautious_delete` |
 | `db_graph.py` | `spyglass.utils.db_graph`, keeping the read-only guard |
 
 When one is merged there, point the references at the Spyglass command, then delete the script and its tests. `scripts/validate_skill.py` imports `_index.py`, so give it a replacement first.
