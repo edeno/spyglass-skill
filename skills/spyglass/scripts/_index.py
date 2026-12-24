@@ -101,7 +101,8 @@ MIXIN_REGISTRY: MappingProxyType[str, str] = MappingProxyType({
     # * `code_graph.py describe`'s `_walk_base` resolves these names
     #   when they appear as direct bases of a class. Concrete tables
     #   only declare the entry-point mixins (`SpyglassMixin`,
-    #   `SpyglassAnalysis`, `SpyglassIngestion`, `Merge`) as bases;
+    #   `SpyglassMixinPart`, `SpyglassAnalysis`, `SpyglassIngestion`,
+    #   `Merge`) as bases;
     #   transitive sub-mixins are reached by recursing into the
     #   entry mixins' own base chains.
     # * `code_graph.py find-method`'s `_ownership_kind` labels a
@@ -115,10 +116,12 @@ MIXIN_REGISTRY: MappingProxyType[str, str] = MappingProxyType({
     #
     # Entry-point mixins (declared as direct bases of concrete tables):
     "SpyglassMixin": "spyglass/utils/dj_mixin.py",
+    "SpyglassMixinPart": "spyglass/utils/dj_mixin.py",
     "SpyglassAnalysis": "spyglass/utils/dj_mixin.py",
     "SpyglassIngestion": "spyglass/utils/dj_mixin.py",
     "Merge": "spyglass/utils/dj_merge_tables.py",
     # Sub-mixins (reached via SpyglassMixin's base chain):
+    "BaseMixin": "spyglass/utils/mixins/base.py",
     "CautiousDeleteMixin": "spyglass/utils/mixins/cautious_delete.py",
     "ExportMixin": "spyglass/utils/mixins/export.py",
     "FetchMixin": "spyglass/utils/mixins/fetch.py",
@@ -175,9 +178,12 @@ _TIER_FROM_BASE: dict[str, TableTier] = {
     prefix + tier: tier for tier in get_args(TableTier) for prefix in ("dj.", "")
 }
 
-# Annotated, not walked. describe.py prints "see datajoint API reference"
+# Annotated, not walked. `code_graph.py describe` prints "see API reference"
 # rather than enumerating these classes' methods.
 DATAJOINT_BASES = frozenset(_TIER_FROM_BASE)
+
+# Spyglass bases that are themselves of one DataJoint tier.
+_TIER_FROM_BASE["SpyglassMixinPart"] = "Part"
 
 
 @dataclass(frozen=True)
@@ -595,8 +601,8 @@ def _tier_from_bases(bases: tuple[str, ...]) -> TableTier | None:
     """Map an immediate base-list to a DJ tier, if one is present.
 
     Returns the first matching tier (Manual / Lookup / Computed / Imported /
-    Part) or None. Consumers handle transitive resolution (e.g. _Merge → Manual)
-    via the inheritance walk in describe.py.
+    Part) or None. A tier that comes from a base's own base is not looked up,
+    so a merge master has None.
     """
     for b in bases:
         if b in _TIER_FROM_BASE:

@@ -3853,6 +3853,69 @@ def fixture_real_spyglass_evidence_lines(src_root: Path) -> bool:
     return True
 
 
+_MIXIN_TREE = {
+    "utils/mixins/base.py": '''
+        class BaseMixin:
+            def insert(self, *args): pass
+    ''',
+    "utils/mixins/fetch.py": '''
+        from spyglass.utils.mixins.base import BaseMixin
+        class FetchMixin(BaseMixin):
+            def fetch_nwb(self): pass
+    ''',
+    "utils/dj_mixin.py": '''
+        class SpyglassMixin(FetchMixin):
+            def _secret(self): pass
+        class SpyglassMixinPart(SpyglassMixin, dj.Part):
+            def delete(self): pass
+    ''',
+    "common/a.py": '''
+        class Group(SpyglassMixin, dj.Manual):
+            definition = """
+            id: int
+            """
+            class Member(SpyglassMixinPart):
+                definition = """
+                -> master
+                """
+    ''',
+}
+
+
+def fixture_registered_mixins_cover_the_whole_chain(src_root: Path) -> bool:
+    """``SpyglassMixinPart`` makes a Part and passes its methods on, and
+    ``BaseMixin``'s methods count as a mixin's."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), _MIXIN_TREE)
+
+        def run(*args: str) -> dict | None:
+            return _payload_or_fail(
+                _run_code_graph([*args, "--src", str(src), "--json"]), str(args), rc=0,
+            )
+
+        member = run("describe", "Group.Member")
+        insert, delete = run("find-method", "insert"), run("find-method", "delete")
+    if member is None or insert is None or delete is None:
+        return False
+    inherited = {
+        m["name"] for entry in member["inherited_methods"] for m in entry["methods"]
+    }
+    checks = [
+        ("Group.Member tier", member["class"]["tier"], "Part"),
+        ("Group.Member base", member["bases"][0]["kind"], "inherits_resolved"),
+        ("Group.Member inherits", inherited, {"delete", "fetch_nwb", "insert"}),
+        ("Group.Member warnings", member["warnings"], []),
+        ("insert owner", insert["defined_at"][0]["ownership_kind"], "mixin"),
+        ("delete owner", delete["defined_at"][0]["ownership_kind"], "mixin"),
+        ("delete passed on by", [e["base"] for e in delete["inherited_via"]],
+         ["SpyglassMixinPart"]),
+    ]
+    if not all(_check_equal(*check) for check in checks):
+        return False
+    print("  [ok] mixins: BaseMixin and SpyglassMixinPart are known")
+    return True
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
