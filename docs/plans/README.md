@@ -1,8 +1,8 @@
 # Plan Documents
 
 This directory holds planning artifacts for the Spyglass skill. Keep historical
-plans in place: some scripts, tests, and references intentionally cite these
-files as design rationale.
+plans in place as a record of why things were built as they were. Scripts, tests,
+and references shouldn't cite them: say what the code does instead.
 
 ## How to Use This Directory
 
