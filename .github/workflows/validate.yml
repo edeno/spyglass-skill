@@ -91,7 +91,7 @@ jobs:
           pytest -q tests/test_scrub_dj_config.py tests/test_verify_spyglass_env.py
 
       - name: Delete-helper tests (MySQL)
-        # setuptools: DataJoint 0.14 imports pkg_resources.
+        # setuptools: DataJoint before 0.14.10 imports pkg_resources.
         working-directory: spyglass-skill
         env:
           SAFE_DELETE_MYSQL: 127.0.0.1:3306

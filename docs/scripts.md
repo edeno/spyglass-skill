@@ -1,6 +1,6 @@
 # Helper scripts
 
-These ship with the skill in `skills/spyglass/scripts/`. Claude runs them; users can too. When to use which is in [source_verification.md](../skills/spyglass/references/source_verification.md).
+These ship with the skill in `skills/spyglass/scripts/`. Claude runs them; users can too. When to use the two graph scripts is in [source_verification.md](../skills/spyglass/references/source_verification.md); the others are linked from the pages that need them.
 
 ```bash
 python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" describe LFPV1
@@ -39,7 +39,7 @@ python3 tests/test_db_graph.py --python-env /path/to/spyglass/env/bin/python
 uvx --with pytest --with packaging pytest tests/test_scrub_dj_config.py tests/test_verify_spyglass_env.py
 ```
 
-`tests/test_safe_delete.py` needs an empty, throwaway MySQL server and is skipped without one. Its docstring has the commands.
+`tests/test_safe_delete.py` needs an empty, throwaway MySQL server and is skipped without one, or fails if `CI` is set. Its docstring has the commands.
 
 Without `--python-env`, `test_db_graph.py` uses a fake DataJoint (`tests/fakes.py`) and skips the fixtures that need the real one. Some of those query the configured database.
 
@@ -61,6 +61,6 @@ When one is merged there, point the references at the Spyglass command, then del
 
 1. Put it in `skills/spyglass/scripts/`. State the Python version and dependencies in its docstring, and its exit codes in `--help`.
 2. Add tests in `tests/`, and run them from `scripts/validate_all.sh` or CI.
-3. Link it from `source_verification.md` and from each reference where a reader would need it.
+3. Link it from each reference where a reader would need it.
 4. Add it to the tables above.
 5. Run `scripts/validate_all.sh` and `ruff check .`.
