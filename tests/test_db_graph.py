@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1979,6 +1980,7 @@ Band = table("Band", {"nwb": TEXT, "target_interval": TEXT}, {}, [("a", "1")])
 Epoch = table("Epoch", {"nwb": TEXT, "epoch": "int"}, {"interval": TEXT},
               [("a", 1, "1"), ("a", 2, "2"), ("b", 1, "1")])
 Raw = table("Raw", {"nwb": TEXT}, {"interval": TEXT}, [("a", "1"), ("b", "1")])
+Sort = table("Sort", {"sort": TEXT}, {"nwb": TEXT, "interval": TEXT}, [("s", "a", "2")])
 Electrode = table("Electrode", {"e": "int"}, {"x": "float", "z": "double", "n": "int"},
                   [(1, 12.34567928314209, 0.5, 5), (2, None, None, None)])
 Contact = table("Contact", {"c": "int"}, {"n": "int"}, [(1, 5)])
@@ -2110,37 +2112,22 @@ def fixture_only_network_errors_are_connection_errors(args: argparse.Namespace) 
 
 
 def fixture_warnings_explain_a_misleading_count(args: argparse.Namespace) -> bool:
-    """Partly matched tables, and float columns, come with a warning.
-
-    An interval belongs to a session. ``Epoch`` holds its interval outside the
-    primary key and ``Band`` under another name, so a set operation matches
-    them on the session alone.
-    """
-    by_table = ["--class", "quirky:Interval", "--count-distinct", "interval",
-                "--group-by-table"]
-    interval = ["--class", "quirky:Interval"]
+    """Grouped counts and float columns come with a warning when it matters."""
+    by_table = ["--count-distinct", "interval", "--group-by-table"]
+    interval = ["--class", "quirky:Interval", *by_table]
     cases = [
-        ([*by_table, "quirky:Epoch"], 3, "epoch", ["epoch"], ["interval"]),
-        ([*by_table, "quirky:Epoch"], 3, "['interval'], which", ["epoch"], ["interval"]),
-        ([*by_table, "quirky:Raw"], 2, "['interval'], which", [], ["interval"]),
-        ([*by_table, "quirky:Session"], 2, None, [], []),
+        ([*interval, "quirky:Epoch"], 3, "epoch", ["epoch"], ["interval"]),
+        ([*interval, "quirky:Epoch"], 3, "['interval'], which", ["epoch"], ["interval"]),
+        ([*interval, "quirky:Raw"], 2, "['interval'], which", [], ["interval"]),
+        ([*interval, "quirky:Session"], 2, None, [], []),
+        # Here the interval is outside the primary key of both tables.
+        (["--class", "quirky:Sort", *by_table, "quirky:Raw"], 1,
+         "['interval'], which", [], ["interval"]),
         (["--class", "quirky:Electrode", "--key", "x=0.5", "--group-by", "n",
           "--count-distinct", "e"], 0, "x", None, None),
-        ([*interval, "--except", "quirky:Epoch"], 0, "['interval'], which", None, None),
-        ([*interval, "--intersect", "quirky:Epoch"], 3, "nwb", None, None),
-        ([*interval, "--except", "quirky:Raw"], 0, "['interval'], which", None, None),
-        ([*interval, "--except", "quirky:Band"], 1, "interval", None, None),
-        ([*interval, "--join", "quirky:Band"], 2, "interval", None, None),
-        ([*interval, "--intersect", "quirky:Session"], 3, None, None, None),
-        ([*interval, "--join", "quirky:Epoch"], 3, None, None, None),
-        (["--class", "quirky:Session", "--except", "quirky:Epoch"], 2, None, None, None),
-        (["--class", "quirky:Session", "--except", "quirky:Subject"], 3, None, None, None),
-        (["--class", "quirky:Epoch", "--except", "quirky:Interval"], 0, None, None, None),
         (["--class", "quirky:Electrode", "--key", "x=12.3457"], 0, "x", None, None),
         (["--class", "quirky:Electrode", "--key", "x=1e39"], 0, "x", None, None),
         (["--class", "quirky:Electrode", "--key", "e=1"], 1, None, None, None),
-        (["--class", "quirky:Electrode", "--intersect", "quirky:Electrode",
-          "--key", "x=12.3457"], 0, "x", None, None),
         (["--merge-master", "quirky:Group", "--part", "quirky:Member"], 1,
          None, None, None),
         (["--merge-master", "quirky:Group", "--part", "quirky:Member",
@@ -2167,6 +2154,69 @@ def fixture_warnings_explain_a_misleading_count(args: argparse.Namespace) -> boo
                 print(f"  [FAIL] {flags}: value turned into infinity")
                 return False
     print("  [ok] shared group counts and float restrictions carry a warning")
+    return True
+
+
+def fixture_set_operations_name_the_fields_compared(args: argparse.Namespace) -> bool:
+    """Every set operation says what was compared, and what was not.
+
+    An interval belongs to a session. ``Epoch`` and ``Raw`` hold theirs outside
+    the primary key, ``Band`` under another name, and ``Sort`` holds both the
+    session and the interval outside it. All are matched on the session alone.
+    """
+    one = "quirky:Interval"
+    # base, operation, partner, extra flags, count, compared, in both but unused,
+    # then the other key fields that were not compared
+    cases = [
+        (one, "--except", "Epoch", [], 0, ["nwb"], ["interval"], ["epoch"]),
+        (one, "--intersect", "Epoch", [], 3, ["nwb"], ["interval"], ["epoch"]),
+        (one, "--intersect", "Raw", [], 3, ["nwb"], ["interval"], []),
+        ("quirky:Raw", "--intersect", "Epoch", [], 2, ["nwb"], ["interval"], ["epoch"]),
+        ("quirky:Sort", "--intersect", "Raw", [], 1, ["nwb"], ["interval"], ["sort"]),
+        (one, "--except", "Band", [], 1, ["nwb"], [], ["interval", "target_interval"]),
+        (one, "--join", "Band", [], 2, ["nwb"], [], ["interval", "target_interval"]),
+        (one, "--intersect", "Session", [], 3, ["nwb"], [], ["interval"]),
+        (one, "--join", "Epoch", [], 3, ["interval", "nwb"], [], ["epoch"]),
+        ("quirky:Session", "--except", "Epoch", [], 2, ["nwb"], [], ["epoch"]),
+        ("quirky:Session", "--except", "Subject", [], 3, ["subject_id"], [], ["nwb"]),
+        ("quirky:Epoch", "--except", "Interval", [], 0, ["interval", "nwb"], [], ["epoch"]),
+        (one, "--intersect", "Interval", [], 3, ["interval", "nwb"], [], []),
+        # The key limits the interval in both tables, so nothing is left out.
+        (one, "--intersect", "Raw", ["--key", "interval=2"], 0, ["nwb"], [], []),
+        # A key that only one table has changes nothing here.
+        (one, "--intersect", "Epoch", ["--key", "epoch=2"], 2, ["nwb"], ["interval"],
+         ["epoch"]),
+    ]
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _setup_quirky_sandbox(tmp)
+        for base, op, partner, extra, count, compared, unused, rest in cases:
+            flags = ["--class", base, op, f"quirky:{partner}", *extra]
+            rc, payload = _run_quirky(args, tmp, *flags)
+            query = payload.get("query", {})
+            got = (rc, payload.get("count"), query.get("shared_attributes"),
+                   query.get("unused_shared_fields"))
+            warnings = query.get("warnings") or [""]
+            first, _, left_out = warnings[0].partition("Not compared:")
+            named = set(re.findall(r"'(\w+)'", left_out))
+            if (
+                got != (0, count, compared, unused)
+                or len(warnings) != 1
+                or f"matched on {compared!r}" not in first
+                or named != {*unused, *rest}
+            ):
+                print(f"  [FAIL] {flags}: {got}, warnings {warnings}")
+                return False
+        # The note about a float column comes on top.
+        _, payload = _run_quirky(
+            args, tmp, "--class", "quirky:Electrode", "--intersect", "quirky:Electrode",
+            "--key", "x=12.3457",
+        )
+        warnings = payload["query"]["warnings"]
+        if len(warnings) != 2 or "'x'" not in "".join(warnings):
+            print(f"  [FAIL] float column in a set operation: {warnings}")
+            return False
+    print("  [ok] set operations name the fields they compared and left out")
     return True
 
 
@@ -6472,6 +6522,7 @@ FIXTURES = [
     fixture_queries_mysql_would_reject_are_invalid,
     fixture_only_network_errors_are_connection_errors,
     fixture_warnings_explain_a_misleading_count,
+    fixture_set_operations_name_the_fields_compared,
     fixture_truncated_results_report_the_full_count,
     fixture_find_instance_fakes_db_error_classification,
     fixture_merge_fakes_routes_part_only_field_to_part,

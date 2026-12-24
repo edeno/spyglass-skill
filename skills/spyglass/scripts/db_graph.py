@@ -1446,10 +1446,12 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "intersect/except); a key on both applies to "
                     "both. The chosen application point is recorded "
                     "in `query.restriction_applied_to`. "
-                    "`query.shared_attributes` lists the fields compared; "
-                    "`query.warnings` says when they are only part of L's "
-                    "key, for instance because R holds the rest outside its "
-                    "primary key."
+                    "`query.shared_attributes` lists the fields compared, "
+                    "and `query.unused_shared_fields` those that both tables "
+                    "have but that were not. `query.warnings` always repeats "
+                    "this and names the other key fields left out. R may hold "
+                    "one of those under another name. If the question depends "
+                    "on a field left out, the count doesn't answer it."
                 ),
                 "grouped_count": (
                     "--group-by f1,f2 --count-distinct FIELD: "
@@ -1463,7 +1465,7 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "primary key. `query.unlinked_group_fields` lists the rest "
                     "of G's primary key; groups that differ only in those get "
                     "the same count. `query.unused_shared_fields` lists other "
-                    "fields of G that are in C's primary key but don't link "
+                    "fields that G and C share but that don't link "
                     "the rows. `query.warnings` reports both. The "
                     "FIELD must exist on the COUNTED relation C, not "
                     "the grouping table."
@@ -3017,27 +3019,28 @@ def _unused_fields_note(table_name: str, fields: list[str]) -> str:
     return f" {table_name} also has {fields!r}, which was not used to match rows."
 
 
-def _partial_match_warnings(
-    args: argparse.Namespace, partner_name: str, *, shared: list[str], base: object,
-    partner: object,
-) -> list[str]:
-    """Say when a set operation compares only part of the base's primary key.
+def _matching_note(
+    args: argparse.Namespace, partner_name: str, *, shared: list[str],
+    unused: list[str], pinned: list[str], base: object, partner: object,
+) -> str:
+    """Say which fields a set operation compared, and which it did not.
 
-    That is what the question asks when every field that identifies a partner
-    row is compared, as for the intervals of some sessions. Otherwise the
-    partner can hold the missing field outside its primary key or under another
-    name, and all of a session's intervals count as matched when one is.
+    Given for every set operation. Whether a field left out makes the count
+    wrong depends on the question, and the partner may hold it under another
+    name, so the reader has to judge.
     """
-    matched = [f for f in base.primary_key if f in shared]
-    loose = [f for f in base.primary_key if f not in shared]
-    unused = [f for f in loose if f in partner.names]
-    if not (matched and loose) or (not unused and set(partner.primary_key) <= set(shared)):
-        return []
-    return [
-        f"Rows are matched only on {shared!r}, so {args.class_name} rows that differ "
-        f"only in {loose!r} are all matched or all unmatched."
-        + _unused_fields_note(partner_name, unused)
-    ]
+    known = {*shared, *unused, *pinned}
+    left_out = [f"{unused!r} (in both tables)"] if unused else []
+    for name, heading in ((args.class_name, base), (partner_name, partner)):
+        rest = [f for f in heading.primary_key if f not in known]
+        if rest:
+            left_out.append(f"{rest!r} (key of {name})")
+    note = f"Rows are matched on {shared!r}."
+    if pinned:
+        note += f" The --key value limits {pinned!r} in both tables."
+    if left_out:
+        note += " Not compared: " + ", ".join(left_out) + "."
+    return note
 
 
 def _set_op_canonical_form(op: str) -> str:
@@ -3342,6 +3345,12 @@ def _cmd_find_instance_setop(
     timer.mark("serialize")
     heading_attrs = {**partner_heading_attrs, **base_heading_attrs}
     serialized_rows = _serialize_rows(fetched, heading_attrs)
+    in_both = [
+        f for f in base_heading_names
+        if f in partner_heading_names and f not in shared
+    ]
+    pinned = [f for f in in_both if f in restriction]
+    unused = [f for f in in_both if f not in restriction]
 
     payload = _stamp_envelope("find-instance", source_root=base.src_root)
     payload["db"] = _build_db_envelope()
@@ -3356,12 +3365,13 @@ def _cmd_find_instance_setop(
         "set_op_partner_resolved": f"{partner.module}.{partner.qualname}",
         "set_op_form": _set_op_canonical_form(op),
         "shared_attributes": shared,
+        "unused_shared_fields": unused,
         "restriction": restriction,
         "restriction_applied_to": application_map,
         "warnings": [
             *_restriction_warnings(restriction, heading_attrs),
-            *_partial_match_warnings(
-                args, partner_name, shared=shared,
+            _matching_note(
+                args, partner_name, shared=shared, unused=unused, pinned=pinned,
                 base=base_rel.heading, partner=partner_rel.heading,
             ),
         ],
@@ -3456,7 +3466,7 @@ def _cmd_find_instance_grouped_count(
             unlinked = [f for f in grouping_pk if f not in joined_on]
             unused = [
                 f for f in grouping_rel.heading.names
-                if f in base_rel.heading.primary_key and f not in joined_on
+                if f in base_heading_names and f not in joined_on
             ]
     except Exception as exc:
         return _emit_db_error(
