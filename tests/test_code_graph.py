@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -3697,6 +3698,91 @@ def fixture_scripts_postpone_annotations(src_root: Path) -> bool:
             print(f"  [FAIL] {script.name} evaluates annotations at import time")
             return False
     print("  [ok] scripts: annotations postponed (Python 3.9 can load them)")
+    return True
+
+
+def fixture_scan_reads_a_package_under_a_hidden_folder(src_root: Path) -> bool:
+    """An installed Spyglass often sits in ``.venv/``; only hidden folders
+    inside the package are left out."""
+    table = '''
+        class {}:
+            definition = """
+            id: int
+            """
+    '''
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str) / ".venv" / "site-packages", {
+            "common/a.py": table.format("Real"),
+            ".hidden/b.py": table.format("Hidden"),
+        })
+        for name, want in (("Real", 0), ("Hidden", 4)):
+            rc, _, err = _run_code_graph(["describe", name, "--src", str(src)])
+            if not _check_equal(f"describe {name} under .venv ({err[:80]})", rc, want):
+                return False
+    print("  [ok] scan: a package under .venv is read, a hidden folder in it is not")
+    return True
+
+
+def fixture_scan_reports_files_it_cannot_read(src_root: Path) -> bool:
+    """A file the scan can't parse is named on every payload and on stderr:
+    its tables would otherwise look as if they didn't exist."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), {
+            "common/good.py": '''
+                # The µ makes this file unreadable as ASCII.
+                class Good:
+                    definition = """
+                    id: int
+                    """
+                    def go(self): pass
+            ''',
+            "common/broken.py": "class Broken(:\n",
+        })
+        common = src / "spyglass" / "common"
+        (common / "nul.py").write_bytes(b"x = 1\0")
+        want = ["spyglass/common/broken.py", "spyglass/common/nul.py"]
+        for args, rc in (
+            (["describe", "Good"], 0),
+            (["describe", "Broken"], 4),
+            (["path", "--down", "Good"], 0),
+            (["path", "--down", "Good", "--summary"], 0),
+            (["find-method", "go"], 0),
+            (["find-method", "nope"], 4),
+        ):
+            args = [*args, "--src", str(src)]
+            payload = _payload_or_fail(
+                _run_code_graph([*args, "--json"]), str(args), rc=rc,
+            )
+            if payload is None:
+                return False
+            got = [entry["file"] for entry in payload.get("skipped_files", [])]
+            if not _check_equal(f"{args} skipped_files", got, want):
+                return False
+            _, _, err = _run_code_graph(args)
+            if not all(file in err for file in want):
+                print(f"  [FAIL] {args}: stderr doesn't name the files: {err!r}")
+                return False
+        ascii_env = {
+            **os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0",
+        }
+        proc = subprocess.run(
+            ["python3", str(CODE_GRAPH), "describe", "Good", "--src", str(src)],
+            capture_output=True, text=True, check=False, env=ascii_env,
+        )
+        if not _check_equal("describe Good in the C locale", proc.returncode, 0):
+            return False
+        for file in want:
+            (src / file).unlink()
+        payload = _payload_or_fail(
+            _run_code_graph(["describe", "Good", "--src", str(src), "--json"]),
+            "nothing skipped", rc=0,
+        )
+        if payload is None:
+            return False
+        if "skipped_files" in payload:
+            print("  [FAIL] skipped_files present although every file was read")
+            return False
+    print("  [ok] scan: files that can't be parsed are reported on every payload")
     return True
 
 

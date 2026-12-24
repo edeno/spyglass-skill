@@ -258,32 +258,38 @@ class _HeuristicLog:
         return bool(self.entries)
 
 
-def _provenance_fields(source_root: Path) -> dict:
-    """Top-level provenance stamp shared by every JSON payload."""
-    return {
+def _emit(
+    payload: dict,
+    source_root: Path,
+    idx: _index.ClassIndex,
+    human_render: Callable[[dict], None],
+    *,
+    json_out: bool,
+) -> None:
+    """Print a payload as JSON or text, with the fields every payload has.
+
+    ``skipped_files`` is there only when the scan could not parse a file. The
+    text output names those files on stderr.
+    """
+    payload.update({
         "graph": GRAPH_KIND,
         "authority": AUTHORITY,
         "source_root": str(source_root),
-    }
-
-
-def _stamp_payload(
-    payload: dict,
-    source_root: Path,
-    log: _HeuristicLog | None = None,
-) -> dict:
-    """Add top-level provenance + heuristic warnings to a payload.
-
-    Stamped at emit time so every payload (path, walk, describe,
-    find-method, ambiguous, not_found, no_path) carries consistent
-    provenance fields without each builder needing to thread them.
-    The ``warnings`` field is only added when the log has entries —
-    a clean payload stays clean.
-    """
-    payload.update(_provenance_fields(source_root))
-    if log is not None and log:
-        payload["warnings"] = list(log.entries)
-    return payload
+    })
+    if idx.skipped:
+        payload["skipped_files"] = [skipped._asdict() for skipped in idx.skipped]
+    if json_out:
+        print(json.dumps(payload))
+        return
+    human_render(payload)
+    if idx.skipped:
+        print(
+            "\nWARNING: these files could not be parsed, so their classes are "
+            "missing from every answer:",
+            file=sys.stderr,
+        )
+        for skipped in idx.skipped:
+            print(f"  {skipped.file}  ({skipped.error})", file=sys.stderr)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1297,16 +1303,14 @@ def cmd_path(args: argparse.Namespace) -> int:
     fail_on_heuristic = bool(getattr(args, "fail_on_heuristic", False))
     log = _HeuristicLog()
 
-    def _finish(payload: dict, exit_code: int, *, human_render=None) -> int:
-        """Stamp provenance + warnings, emit, and apply --fail-on-heuristic."""
+    def _finish(payload: dict, exit_code: int, *, human_render) -> int:
+        """Add the warnings, emit, and apply --fail-on-heuristic."""
         # A summary carries `warning_count` in place of the warnings.
-        _stamp_payload(payload, src_root, None if "warning_count" in payload else log)
+        if log and "warning_count" not in payload:
+            payload["warnings"] = list(log.entries)
         if exit_code == EXIT_OK and fail_on_heuristic and log:
             exit_code = EXIT_HEURISTIC
-        if json_out:
-            print(json.dumps(payload))
-        elif human_render is not None:
-            human_render(payload)
+        _emit(payload, src_root, idx, human_render, json_out=json_out)
         # Surface warnings on the human path even when JSON is off, so
         # an interactive user notices the heuristic resolution.
         if not json_out and log:
@@ -1654,8 +1658,6 @@ def cmd_describe(args: argparse.Namespace) -> int:
     """
     src_root = _index.resolve_src_root(args.src)
     idx = _index.scan(src_root)  # exits if src_root has no `spyglass/` package
-    json_out = bool(args.json)
-
     rec, err, candidates = _resolve_class(args.class_name, idx, args.file)
     if rec is None:
         payload, exit_code, human_render = _unresolved(
@@ -1664,11 +1666,7 @@ def cmd_describe(args: argparse.Namespace) -> int:
     else:
         payload = _describe_payload(idx, rec, args.no_inherited)
         exit_code, human_render = EXIT_OK, _print_describe_human
-    _stamp_payload(payload, src_root)
-    if json_out:
-        print(json.dumps(payload))
-    else:
-        human_render(payload)
+    _emit(payload, src_root, idx, human_render, json_out=args.json)
     return exit_code
 
 
@@ -1734,7 +1732,7 @@ def _findmethod_payload(
         # readable snippet. Fall back to a synthetic line if read fails.
         try:
             full_path = src_root / rec.file
-            evidence_lines = full_path.read_text().splitlines()
+            evidence_lines = full_path.read_text(encoding="utf-8").splitlines()
             evidence = (
                 evidence_lines[method_lineno - 1].rstrip()
                 if 1 <= method_lineno <= len(evidence_lines)
@@ -1803,6 +1801,13 @@ def _print_findmethod_human(payload: dict) -> None:
             print(f"  {entry['base']} → {entry['summary']}")
 
 
+def _print_method_not_found_human(payload: dict) -> None:
+    print(f"No class in this Spyglass index defines a method named {payload['method']!r}.")
+    print(f"Hint: {payload['hint']}")
+    if payload["suggestions"]:
+        print(f"Did you mean: {', '.join(payload['suggestions'])}")
+
+
 def cmd_find_method(args: argparse.Namespace) -> int:
     """Source-only reverse method lookup.
 
@@ -1813,8 +1818,6 @@ def cmd_find_method(args: argparse.Namespace) -> int:
     """
     src_root = _index.resolve_src_root(args.src)
     idx = _index.scan(src_root)  # exits if src_root has no `spyglass/` package
-    json_out = bool(args.json)
-
     payload = _findmethod_payload(
         idx, src_root, args.method_name, include_inherited=not args.no_inherited
     )
@@ -1832,24 +1835,10 @@ def cmd_find_method(args: argparse.Namespace) -> int:
             ),
             "suggestions": _suggest_method_names(args.method_name, idx),
         }
-        _stamp_payload(not_found, src_root)
-        if json_out:
-            print(json.dumps(not_found))
-        else:
-            print(
-                f"No class in this Spyglass index defines a method named "
-                f"{args.method_name!r}."
-            )
-            print(f"Hint: {not_found['hint']}")
-            if not_found["suggestions"]:
-                print(f"Did you mean: {', '.join(not_found['suggestions'])}")
+        _emit(not_found, src_root, idx, _print_method_not_found_human, json_out=args.json)
         return EXIT_NOT_FOUND
 
-    _stamp_payload(payload, src_root)
-    if json_out:
-        print(json.dumps(payload))
-    else:
-        _print_findmethod_human(payload)
+    _emit(payload, src_root, idx, _print_findmethod_human, json_out=args.json)
     return EXIT_OK
 
 
@@ -1956,6 +1945,8 @@ def cmd_info(args: argparse.Namespace) -> int:
             "every_payload": [
                 "schema_version", "kind", "graph", "authority", "source_root",
             ],
+            # Each entry is {file, error}. Classes in these files are missing.
+            "every_payload, if files could not be parsed": ["skipped_files"],
             "path": [
                 "from", "to", "hops", "path_choice", "max_depth", "truncated",
                 "truncated_at_depth",

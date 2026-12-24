@@ -834,6 +834,12 @@ def resolve_class(
             "module:Class (or a dotted module path) — --import alone "
             "does not make a short name resolvable."
         )
+        if idx.skipped:
+            files = ", ".join(skipped.file for skipped in idx.skipped)
+            hint += (
+                f" These source files could not be parsed, so their classes "
+                f"were not looked at: {files}."
+            )
     raise _ClassNotFound(name, hint=hint)
 
 

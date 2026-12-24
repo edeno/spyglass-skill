@@ -665,6 +665,16 @@ def _version_from_markdown_file(md_file, results=None):
     return fname_version or body_version
 
 
+def check_source_parses(src_root, results):
+    """Fail for each Spyglass file that can't be parsed.
+
+    The checks don't see the classes in it, so they could neither confirm nor
+    refute what the skill says about them.
+    """
+    for file, error in _index.scan(src_root).skipped:
+        results.fail(f"{file}: cannot be parsed ({error})")
+
+
 class _ClassRegistry:
     """Resolve class names to their parsed method signatures via
     ``_index.scan``. Caches parse results so subsequent checks reuse
@@ -3081,6 +3091,7 @@ def main():
     print("=" * 60)
 
     results = ValidationResult()
+    check_source_parses(src_root, results)
 
     print("\n[1/21] Checking import statements in skill files...")
     check_imports(src_root, results)

@@ -3083,6 +3083,21 @@ def fixture_lazy_module_exports(src_root):
     return ok
 
 
+def fixture_unparsed_source_files_fail(src_root):
+    """A Spyglass file the validator can't parse hides classes from its checks."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _write_tree(tmp, {"good.py": "class Good: pass\n", "bad.py": "class Bad(:\n"})
+        v.clear_caches()
+        results = v.ValidationResult()
+        v.check_source_parses(tmp, results)
+        v.clear_caches()
+    if [m for m in results.failed if "good.py" in m]:
+        print(f"  [FAIL] a file that parses was reported: {results.failed!r}")
+        return False
+    return _assert_contains(results, "spyglass/bad.py", "unparsed source file fails")
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 

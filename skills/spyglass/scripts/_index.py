@@ -23,8 +23,8 @@ Contract guarantees:
 
 * Pure: no ``import spyglass`` or ``import datajoint`` — runs against a
   checked-out source tree on a machine with neither installed.
-* Bounded: ignores ``__pycache__/``, hidden dirs, and files with
-  ``SyntaxError`` (rather than crashing the whole index on one bad file).
+* Bounded: ignores ``__pycache__/`` and hidden dirs. A file that can't be
+  parsed doesn't stop the scan; it is listed in ``ClassIndex.skipped``.
 * Cached per-process via ``lru_cache(maxsize=1)``. Multiple CLI invocations
   each pay the ~0.4s walk once.
 * Multi-file class returns a list, not a single record. Consumers decide
@@ -259,6 +259,12 @@ class ClassRecord:
     parts: tuple[str, ...]
 
 
+class SkippedFile(NamedTuple):
+    """A source file the scan could not parse, and why."""
+    file: str
+    error: str
+
+
 @dataclass(frozen=True)
 class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
     """Frozen, tuple-backed index returned by ``scan()``.
@@ -273,6 +279,8 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
     the lru_cached scan output for every subsequent caller.
     """
     _by_name: Mapping[str, tuple[ClassRecord, ...]]
+    # Files the scan could not parse. Their classes are missing from the index.
+    skipped: tuple[SkippedFile, ...] = ()
 
     def __getitem__(self, name: str) -> tuple[ClassRecord, ...]:
         return self._by_name[name]
@@ -945,9 +953,9 @@ def scan(src_root: Path) -> ClassIndex:
     """AST-walk ``src_root/spyglass/`` and return a ``ClassIndex``.
 
     Multi-file class names map to a tuple of records (no silent
-    first-wins). Files that fail to parse (rare) are skipped rather
-    than aborting the whole walk. Cached per-process via ``lru_cache`` so
-    consumers calling repeatedly pay the ~0.4s walk once. ``src_root``
+    first-wins). Files that fail to parse (rare) don't abort the walk;
+    they are listed in ``ClassIndex.skipped``. Cached per-process via
+    ``lru_cache`` so consumers calling repeatedly pay the walk once. ``src_root``
     is normalized via ``.resolve()`` so callers passing equivalent
     paths (``Path("/x")`` vs ``Path("/x/")``) hit the same cache entry.
 
@@ -966,23 +974,30 @@ def scan(src_root: Path) -> ClassIndex:
         sys.exit(2)
     building: dict[str, list[ClassRecord]] = {}
     aliases: dict[str, dict[str, dict[str, _ImportedAs]]] = {}
+    skipped: list[SkippedFile] = []
     for py_file in sorted(pkg.rglob("*.py")):
-        # Skip __pycache__ and hidden dirs (rglob already skips dotfiles
-        # at top level but not nested .pyc directories).
-        if any(part.startswith(".") or part == "__pycache__" for part in py_file.parts):
-            continue
-        try:
-            tree = ast.parse(py_file.read_text(), filename=str(py_file))
-        except (SyntaxError, UnicodeDecodeError, OSError):
+        # Only folders inside the package count: the package itself may be
+        # installed under a hidden one, such as `.venv/`.
+        inside = py_file.relative_to(pkg).parts
+        if any(part.startswith(".") or part == "__pycache__" for part in inside):
             continue
         rel_path = str(py_file.relative_to(src_root))
+        try:
+            # Bytes, so Python applies the file's own encoding, not the locale's.
+            tree = ast.parse(py_file.read_bytes(), filename=str(py_file))
+        except (SyntaxError, ValueError, OSError) as exc:
+            skipped.append(SkippedFile(rel_path, f"{type(exc).__name__}: {exc}"))
+            continue
         aliases[rel_path] = _import_aliases(tree, rel_path)
         for record in _walk_class_defs(tree, rel_path):
             building.setdefault(record.name, []).append(record)
     _finalize_fk_kinds(building, aliases)
-    return ClassIndex(_by_name=MappingProxyType({
-        name: tuple(records) for name, records in building.items()
-    }))
+    return ClassIndex(
+        _by_name=MappingProxyType({
+            name: tuple(records) for name, records in building.items()
+        }),
+        skipped=tuple(skipped),
+    )
 
 
 class _ImportedAs(NamedTuple):

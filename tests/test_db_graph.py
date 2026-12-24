@@ -6343,6 +6343,29 @@ def fixture_cli_conventions_match_code_graph(args: argparse.Namespace) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def fixture_not_found_names_unreadable_source_files(args: argparse.Namespace) -> bool:
+    """A class missing because its file can't be parsed: the hint says so."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        package = Path(tmp_str) / "spyglass"
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        (package / "broken.py").write_text("class Broken(:\n")
+        rc, out, err = _run_db_graph(
+            ["find-instance", "--src", tmp_str, "--class", "Broken"],
+            python_env=args.python_env,
+        )
+    payload = _parse_json_or_fail(out, "not_found payload") if rc == 4 else None
+    if payload is None:
+        print(f"  [FAIL] expected a rc=4 payload, got rc={rc}; stderr: {err[:200]!r}")
+        return False
+    hint = payload["error"]["hint"]
+    if "spyglass/broken.py" not in hint:
+        print(f"  [FAIL] hint doesn't name the unreadable file: {hint!r}")
+        return False
+    print("  [ok] not_found hint names source files that can't be parsed")
+    return True
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
