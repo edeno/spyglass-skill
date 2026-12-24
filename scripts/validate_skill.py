@@ -562,7 +562,7 @@ def _version_from_markdown_file(md_file, results=None):
     except OSError:
         return fname_version
     markers = _PIPELINE_VERSION_MARKER_RE.findall(text)
-    distinct_markers = sorted({f"v{m}" for m in markers})
+    distinct_markers = list(dict.fromkeys(f"v{m}" for m in markers))
     if results is not None and len(distinct_markers) > 1:
         results.warn(
             f"{md_file.name}: multiple distinct `<!-- pipeline-version -->` "

@@ -2499,12 +2499,12 @@ def fixture_marker_hygiene_warnings(src_root):
         # so the marker code path runs in full).
         multi = tmp / "fakepipe_two_markers.md"
         multi.write_text(
-            "<!-- pipeline-version: v0 -->\n# Test\n\n"
-            "<!-- pipeline-version: v1 -->\nbody\n",
+            "<!-- pipeline-version: v1 -->\n# Test\n\n"
+            "<!-- pipeline-version: v0 -->\nbody\n",
         )
         results = v.ValidationResult()
         ver = v._version_from_markdown_file(multi, results=results)
-        if ver != "v0":  # first marker wins
+        if ver != "v1":  # first marker wins, not the lowest version
             print(f"  [FAIL] first marker should win, got: {ver!r}")
             return False
         if not any(
