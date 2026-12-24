@@ -23,11 +23,13 @@ Exit codes:
 
 import argparse
 import ast
+import dataclasses
 import json
 import re
 import sys
 import textwrap
 from pathlib import Path
+from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / "skills" / "spyglass"
@@ -50,7 +52,7 @@ sys.path.insert(0, str(SKILL_DIR / "scripts"))
 import _index  # noqa: E402
 
 # Method-call and kwarg extraction go through `iter_python_blocks` →
-# `resolve_receiver` → `check_methods` / `check_kwargs`. AST-based so
+# `resolve_table` → `check_methods` / `check_kwargs`. AST-based so
 # aliased imports (`from spyglass.common import Session as Sess`) and
 # module-qualified receivers (`import spyglass.common as sgc;
 # sgc.Session.fetch()`) — both common in real notebooks — resolve
@@ -71,102 +73,26 @@ MERGE_MASTERS = (
     "LinearizedPositionOutput",
 )
 
-# Class disambiguation is graph-based, not dict-based:
-#
-#   * Method existence (`_ClassRegistry.methods()`) uses union semantics
-#     for unversioned prose and strict-version filtering for files
-#     matching `_v(\\d+)_` or carrying a `<!-- pipeline-version: vN -->`
-#     marker. Yes/no questions union cleanly.
-#   * Schema shape (`resolve_schema()`) returns None for ambiguous
-#     multi-version references (FAIL-LOUD); the maintainer adds the
-#     marker (or renames the file) to resolve them. Per-version field
-#     contracts must not be silently merged.
-#
-# An override layer for classes outside `$SPYGLASS_SRC` would belong
-# here as a hand-curated `dict[str, str]` of `name → relative-path`.
-# None exist today (no skill content references such a class); add the
-# dict back if a future case requires it, with a `check_class_files_exist`
-# cross-validator at the same time to catch drift.
-
-# Methods to skip — DataJoint builtins, mixin methods, etc.
-SKIP_METHODS = {
-    # DataJoint builtins — always valid on any table, no point checking
-    "fetch", "fetch1",
-    "proj", "aggr", "describe", "heading",
-    "parents", "children", "ancestors", "descendants",
+# DataJoint's own table methods. They work on any table, called on the class or
+# on an instance, and aren't in the Spyglass source to be checked against.
+DATAJOINT_METHODS = frozenset({
+    "fetch", "fetch1", "head", "tail", "preview",
+    "restrict", "proj", "aggr", "join",
+    "describe", "heading",
+    "parents", "children", "ancestors", "descendants", "parts",
     "insert", "insert1", "update1",
-    "populate", "delete", "drop", "alter",
-    # SpyglassMixin extensions to fetch — defined on every Spyglass table
-    # via SpyglassMixin (utils/mixins/fetch.py), not DataJoint
-    "fetch_nwb", "fetch_pynapple",
-    # Note: insert_selection is a Spyglass convention (not DataJoint) and IS
-    # validated when called on known classes — it's deliberately absent here.
-    "restrict", "restrict_by",
-    "merge_view", "merge_restrict", "merge_fetch",
-    "merge_get_part", "merge_get_parent",
-    "fetch1_dataframe",
-    "cautious_delete", "super_delete", "file_like",
-    "restrict_by_list", "find_insert_fail",
-    "get_fully_defined_key", "ensure_single_entry",
-    "load_shared_schemas", "delete_orphans",
-    "check_threads", "get_table_storage_usage",
-    "get_params_blob_from_key",
-    # _Merge methods (inherited, hard to resolve via AST)
-    "merge_get_parent_class", "parts", "merge_populate",
-    "merge_delete", "merge_delete_parent",
-    # AnalysisMixin methods (inherited by AnalysisNwbfile via SpyglassAnalysis,
-    # so method resolution via parse_class_from_file finds nothing on the
-    # class itself — the real definitions live in utils/mixins/analysis.py)
-    "add_nwb_object", "add_units", "build",
-    # "create" and "add" are generic names, but within the skill they're
-    # only documented on AnalysisNwbfile (inherited from AnalysisMixin).
-    # Listed last in this section so the intent stays clear.
-    "create", "add",
-    # Common builtins
-    "append", "extend", "items", "keys", "values",
-    "format", "join", "split", "strip",
-    "sum", "mean", "max", "min", "plot",
-    "set_ylabel", "set_xlabel", "set_title",
-    "imshow", "spines",
-    # Pandas
-    "where", "idxmax",
-}
+    "populate", "progress",
+    "delete", "delete_quick", "drop", "drop_quick", "alter",
+})
 
-# Uppercase-first identifiers that appear before a `.method(` but are NOT
-# Spyglass classes — doc placeholders, generic table stand-ins, or
-# dynamic part-table attribute patterns like `PositionOutput.DLCPosV1`
-# where the outer Class.Attr chain surfaces the part name as the receiver.
-# Without this set, the unresolved-class warning would fire spuriously
-# on any of these names. Part table entries used to live in SKIP_METHODS
-# alongside method names; pulled out here so the semantic boundary is
-# obvious (method-skip vs. class-placeholder-skip).
+# Names the examples use for a table of the reader's own.
 DOC_PLACEHOLDERS = {
-    # Generic doc-example stand-ins
     "Table", "Table1", "Table2", "MergeTable",
     "MyTable", "SomeTable", "UpstreamTable", "UpstreamA", "UpstreamB",
-    "ParamTable", "SelectionTable",
-    # Loop-variable stand-ins seen in code examples
-    # (e.g. `for T in [...]: T().insert_from_nwbfile(...)`).
+    "ParamTable", "SelectionTable", "MySelection", "DownstreamSelection",
+    "MyComputed", "Master",
+    # Loop variable (`for T in [...]: T().insert_from_nwbfile(...)`)
     "T",
-    # Part-table names accessed via dynamic attribute on merge masters
-    # (e.g., `PositionOutput.DLCPosV1.fetch_nwb()`). Listed here as
-    # placeholders because the call site references them as parts of a
-    # master, not as standalone class lookups (the index does have
-    # records for them, but the validator's `Class.method()` shape
-    # check expects a top-level class).
-    "CurationV1", "TrodesPosV1", "DLCPosV1", "LFPV1",
-    "ImportedSpikeSorting", "CuratedSpikeSorting",
-    "ClusterlessDecodingV1", "SortedSpikesDecodingV1",
-    "ImportedLFP", "CommonLFP", "CommonPos", "ImportedPose",
-}
-
-SKIP_KWARGS = {
-    "as_dict", "limit", "format", "log_export",
-    "return_restr", "key", "restriction",
-    # Matplotlib
-    "alpha", "linewidth", "label", "figsize",
-    "aspect", "extent", "origin", "cmap",
-    "sharex",
 }
 
 
@@ -270,152 +196,124 @@ def iter_python_blocks(md_file):
         yield block_start, tree
 
 
+# What a name stands for when it isn't a Spyglass class. A Spyglass module can
+# lead to one (`sgc.Session`); anything imported from elsewhere can't.
+_MODULE = "<module>"
+_EXTERNAL = "<external>"
+
+
+def _is_class_name(name):
+    return name.lstrip("_")[:1].isupper()
+
+
 def build_alias_map(tree):
-    """Build {local_name: canonical_name} for spyglass imports in one block.
+    """Build {local_name: class name, _MODULE or _EXTERNAL} from a block's imports.
 
     Maps:
       from spyglass.X import Name          -> {"Name": "Name"}
       from spyglass.X import Name as Alias -> {"Alias": "Name"}
-      import spyglass.X as sgc             -> {"sgc": "<module:spyglass.X>"}
-      import spyglass.X                    -> {"spyglass": "<module:spyglass>"}
-
-    The "<module:...>" sentinel tells resolve_receiver that the local name is
-    a module binding rather than a class — so `sgc.Session` must go one attr
-    deeper to find the class. Non-spyglass imports are ignored.
+      from spyglass.X import module        -> {"module": _MODULE}
+      import spyglass.X as sgc             -> {"sgc": _MODULE}
+      import spyglass.X                    -> {"spyglass": _MODULE}
+      from pathlib import Path             -> {"Path": _EXTERNAL}
     """
     alias_map = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            if not node.module or not node.module.startswith("spyglass"):
+            if not node.module:
                 continue
+            in_spyglass = node.module.split(".")[0] == "spyglass"
             for alias in node.names:
-                local = alias.asname or alias.name
-                alias_map[local] = alias.name
+                if not in_spyglass:
+                    target = _EXTERNAL
+                elif _is_class_name(alias.name):
+                    target = alias.name
+                else:
+                    target = _MODULE
+                alias_map[alias.asname or alias.name] = target
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if not alias.name.startswith("spyglass"):
-                    continue
-                if alias.asname:
-                    alias_map[alias.asname] = f"<module:{alias.name}>"
-                else:
-                    # `import spyglass.common` binds `spyglass` locally
-                    local = alias.name.split(".")[0]
-                    alias_map[local] = f"<module:{alias.name}>"
+                root = alias.name.split(".")[0]
+                alias_map[alias.asname or root] = (
+                    _MODULE if root == "spyglass" else _EXTERNAL
+                )
     return alias_map
 
 
-def resolve_receiver(call_node, alias_map):
-    """Resolve a Call's receiver to (class_name, is_instance_call, lineno).
+class Receiver(NamedTuple):
+    """The table an expression stands for."""
 
-    Returns None for receivers we intentionally don't validate:
-    - BinOp (e.g., `(Table & key).method()` — restriction expressions)
-    - complex expressions (lambdas, subscripts, conditional exprs)
-    - plain module accesses (`sgc.some_func()` — no class in between)
-    - lowercase variable names (instance vars like `sel.start_export`)
+    class_name: str  # "Session", or "PositionOutput.TrodesPosV1" for a part
+    is_instance: bool
+    is_restricted: bool
 
-    Handled shapes:
-    - Class.method()          → ("Class", False)
-    - Class().method()        → ("Class", True)
-    - alias.method()          → (alias_map[alias], False) if alias is a class
-    - module_alias.Class.method()   → ("Class", False)
-    - module_alias.Class().method() → ("Class", True)
+
+def resolve_table(node, alias_map, tree, before_line):
+    """Return the ``Receiver`` for the expression ``node``, or None.
+
+    ``before_line`` is the line ``node`` is used on: a variable stands for
+    what ``tree`` last assigned to it above that line.
+
+    Handled shapes, which can be nested:
+    - Class, module.Class, Class.Part, or an alias of one
+    - Class()
+    - table & restriction, table - restriction
+    - variable, unless it can hold something else (a loop target, say)
+
+    Joins, projections and other method results may be of another type, and
+    names imported from outside Spyglass are not tables, so they give None.
     """
-    if not isinstance(call_node.func, ast.Attribute):
-        return None
-    method_attr = call_node.func
-    receiver = method_attr.value
-    instance_call = False
-
-    # Unwrap `Class()` — instance-construction before method call
-    if isinstance(receiver, ast.Call):
-        instance_call = True
-        receiver = receiver.func
-
-    if isinstance(receiver, ast.Name):
-        canonical = alias_map.get(receiver.id, receiver.id)
-        if canonical.startswith("<module:"):
-            return None  # `module.method()` — no class to validate
-        return (canonical, instance_call, method_attr.lineno)
-
-    if isinstance(receiver, ast.Attribute):
-        # Walk the chain to its root Name. For `sgc.Session.Part` the chain
-        # (in traversal order) is ["Part", "Session"] and the root is Name('sgc').
-        chain = []
-        node = receiver
-        while isinstance(node, ast.Attribute):
-            chain.append(node.attr)
-            node = node.value
-        if not isinstance(node, ast.Name):
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.Sub)):
+        table = resolve_table(node.left, alias_map, tree, before_line)
+        return table and Receiver(table.class_name, True, True)
+    if isinstance(node, ast.Call):
+        table = resolve_table(node.func, alias_map, tree, before_line)
+        if table is None or table.is_instance:
             return None
-        root = alias_map.get(node.id, node.id)
-        if root.startswith("<module:"):
-            # module.Class.method() — the outermost attr is the class
-            return (chain[0], instance_call, method_attr.lineno)
-        # Class.Attr.method() / other rare chain; leave to future work
+        return Receiver(table.class_name, True, False)
+
+    chain = []
+    while isinstance(node, ast.Attribute):
+        chain.insert(0, node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
         return None
+    root = alias_map.get(node.id)
+    if root == _EXTERNAL:
+        return None
+    if root == _MODULE:
+        while chain and not _is_class_name(chain[0]):
+            chain.pop(0)  # a submodule
+    elif root is not None:
+        chain.insert(0, root)
+    else:
+        assigned = _last_assigned(node.id, tree, before_line)
+        if assigned is not None:
+            # An attribute of a variable could be anything.
+            return None if chain else resolve_table(
+                assigned.value, alias_map, tree, assigned.lineno
+            )
+        chain.insert(0, node.id)
+    if not chain or not all(map(_is_class_name, chain)):
+        return None
+    return Receiver(".".join(chain), False, False)
 
-    return None
 
+def _last_assigned(name, tree, before_line):
+    """Return the assignment that ``name`` gets its value from.
 
-def parse_class_from_file(filepath, class_name):
-    """Return ``{method_name: {params, has_kwargs, is_classmethod, is_staticmethod}}``
-    for ``class_name`` defined at ``filepath``, or ``None`` if not found.
-
-    Consumes ``_index.scan`` for both the body methods and the inherited
-    chain (via ``MIXIN_REGISTRY``) so a new mixin entered in the registry
-    is automatically picked up — the previous hard-coded ``base_files``
-    list silently dropped methods inherited from
-    ``AnalysisMixin`` / ``IngestionMixin`` because those weren't in the
-    list. The dict shape is preserved for the existing call site.
+    That is the last one above ``before_line``; None if there is none, or if
+    ``name`` can hold something else by then.
     """
-    src_root = filepath
-    for _ in range(10):
-        src_root = src_root.parent
-        if (src_root / "spyglass").is_dir():
-            break
-    if not (src_root / "spyglass").is_dir():
+    assigns = [
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.Assign)
+        and n.lineno < before_line
+        and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)
+    ]
+    if not assigns or _changes_after_assignment(name, tree):
         return None
-    try:
-        index = _index.scan(src_root)
-    except (OSError, ValueError):
-        return None
-    rel = filepath.relative_to(src_root).as_posix()
-    rec = next(
-        (r for r in index.get(class_name, ()) if r.qualname == class_name and r.file == rel),
-        None,
-    )
-    if rec is None:
-        return None
-    methods = {m.name: _method_spec_to_dict(m) for m in rec.methods}
-    # Walk MIXIN_REGISTRY so AnalysisMixin / IngestionMixin and any
-    # future entries are automatically inherited. _index.resolve_base
-    # would do this transitively from rec's own bases, but the
-    # validator's contract is "any registered Spyglass mixin's
-    # methods are considered available," not strictly "inherited via
-    # this class's MRO" — keeps the validator permissive in the
-    # face of mixin chains that haven't been fully registered yet.
-    for base_name, base_rel_path in _index.MIXIN_REGISTRY.items():
-        base_records = index.get(base_name, ())
-        base_rec = next(
-            (b for b in base_records if b.file == base_rel_path), None,
-        )
-        if base_rec is None:
-            continue
-        for m in base_rec.methods:
-            if m.name not in methods:
-                methods[m.name] = _method_spec_to_dict(m)
-    return methods
-
-
-def _method_spec_to_dict(m: "_index.MethodSpec") -> dict:
-    """Convert a `_index.MethodSpec` to the legacy dict shape consumed
-    by validator method-call checks."""
-    return {
-        "params": list(m.params),
-        "has_kwargs": m.has_kwargs,
-        "is_classmethod": m.is_classmethod,
-        "is_staticmethod": m.is_staticmethod,
-    }
+    return max(assigns, key=lambda n: n.lineno)
 
 
 def _search_name_in_file(src_root, filepath, name, depth=0):
@@ -693,83 +591,86 @@ def check_source_parses(src_root, results):
         results.fail(f"{file}: cannot be parsed ({error})")
 
 
+def _either_signature(a, b):
+    """A ``MethodSpec`` that allows every call ``a`` or ``b`` allows."""
+    return dataclasses.replace(
+        a,
+        params=tuple(dict.fromkeys(a.params + b.params)),
+        has_kwargs=a.has_kwargs or b.has_kwargs,
+        is_classmethod=a.is_classmethod or b.is_classmethod,
+        is_staticmethod=a.is_staticmethod or b.is_staticmethod,
+    )
+
+
 class _ClassRegistry:
-    """Resolve class names to their parsed method signatures via
-    ``_index.scan``. Caches parse results so subsequent checks reuse
-    the same data.
+    """The methods each Spyglass class has, its own and inherited.
 
-    For multi-version classes (v0/v1 collisions in Spyglass), resolution
-    is location-driven:
-
-    * **Versioned location** — markdown filename matches ``_v(\\d+)_`` —
-      resolves STRICTLY to that version. A method defined only on the
-      other version is treated as missing.
-    * **Unversioned location** (or no location) — UNION of methods across
-      all version records. A method valid on any version is valid in
-      unversioned prose. v0 isn't legacy-deprecated — neuroscience
-      analysis pipelines run for years, so v0 users still exist after
-      v1 ships and the skill serves both.
+    A class that exists in both v0 and v1 is resolved by the version the page
+    documents: strictly that one if the page declares it (a method only the
+    other version has is then missing), and otherwise the union, since a method
+    of either is valid in prose that doesn't commit to one.
     """
 
     def __init__(self, src_root):
-        self.src_root = src_root
         self._index = _index.scan(src_root)
-        # Cache key includes version context so unversioned-union and
-        # versioned-strict don't collide.
-        self._cache = {}
 
-    def _records_for(self, class_name, version):
-        """Return the list of ClassRecord paths the validator should
-        consult for ``class_name`` given an optional ``version`` context.
+    def _records(self, class_name):
+        return [
+            r for r in self._index.get(class_name.rsplit(".", 1)[-1], ())
+            if r.qualname == class_name
+        ]
 
-        * **Singleton** (one top-level record): return it. Version
-          context is irrelevant — there's nothing to disambiguate
-          between, so even a v0-versioned location resolves a
-          version-agnostic class like ``SpikeSortingOutput`` correctly.
-        * **Multi-record + unversioned location**: all top-level
-          records (caller will union the method sets).
-        * **Multi-record + versioned location**: filter to records
-          whose path lives under ``/v<N>/`` matching the version.
-          Empty if no record matches.
+    def is_defined(self, class_name):
+        return bool(self._records(class_name))
+
+    def methods(self, class_name, version=None):
+        """Return ``{method name: MethodSpec}``, or None if the class isn't
+        in Spyglass or has a base outside Spyglass and DataJoint.
+
+        ``class_name`` may be a part, ``"Master.Part"``.
         """
-        records = self._index.get(class_name) or []
-        top_level = [r for r in records if r.qualname == class_name]
-        if not top_level:
-            return []
-        if len(top_level) == 1:
-            return [top_level[0].file]
-        if version is None:
-            return [r.file for r in sorted(top_level, key=lambda r: r.file)]
-        matching = [r for r in top_level if _index._version_from_path(r.file) == version]
-        return [r.file for r in sorted(matching, key=lambda r: r.file)]
+        records = self._records(class_name)
+        if len(records) > 1 and version is not None:
+            records = [
+                r for r in records if _index._version_from_path(r.file) == version
+            ]
+        methods = {}
+        for rec in records:
+            found = self._methods_of(rec)
+            if found is None:
+                return None
+            for name, spec in found.items():
+                if name in methods:
+                    spec = _either_signature(methods[name], spec)
+                methods[name] = spec
+        return methods if records else None
 
-    def methods(self, class_name, location=None):
-        version = _version_from_location(location)
-        cache_key = (class_name, version)
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-        rel_paths = self._records_for(class_name, version)
-        if not rel_paths:
-            self._cache[cache_key] = None
-            return None
-        # Union: a method defined on any matching record is reported as
-        # present. For versioned (single-record) lookups this is just
-        # that record's parsed methods. For unversioned multi-record
-        # lookups, methods that exist on either version are accepted —
-        # which is the right semantics for prose that doesn't commit to
-        # a specific Spyglass version.
-        union = {}
-        for rel in rel_paths:
-            parsed = parse_class_from_file(self.src_root / rel, class_name)
-            if parsed is not None:
-                union.update(parsed)
-        self._cache[cache_key] = union if union else None
-        return self._cache[cache_key]
+    def _methods_of(self, rec):
+        methods = {}
+        for base in reversed(rec.bases):
+            if base in _index.DATAJOINT_BASES or base == "object":
+                continue
+            base_rec = self._index.resolve_base(base)
+            inherited = base_rec and self._methods_of(base_rec)
+            if inherited is None:
+                return None
+            methods.update(inherited)
+        methods.update((m.name, m) for m in rec.methods)
+        return methods
+
+
+def _warn_unresolved_class(class_name, usage, location, results):
+    if class_name.split(".")[0] not in DOC_PLACEHOLDERS:
+        results.warn(
+            f"{location}: unresolved class '{class_name}' in {usage} — typo, "
+            f"class lives outside $SPYGLASS_SRC, or add to DOC_PLACEHOLDERS "
+            f"if intentional"
+        )
 
 
 def _classify_method_call(
     class_name, method_name, instance_call, registry, results, location,
-    warn_on_unresolved_class=True, ok_detail=True,
+    version=None, warn_on_unresolved_class=True, ok_detail=True,
 ):
     """Shared policy for "Class.method(...)" / "Class().method(...)" validation.
 
@@ -787,22 +688,13 @@ def _classify_method_call(
     not — the two call sites print slightly different success messages
     and preserving that was simpler than changing the message everywhere.
     """
-    if method_name in SKIP_METHODS or method_name.startswith("_"):
+    if method_name in DATAJOINT_METHODS or method_name.startswith("_"):
         return
-    # Pass the location into the registry so it can pick the right version
-    # of multi-version classes (v0 vs v1) based on the markdown filename.
-    methods = registry.methods(class_name, location=location)
+    methods = registry.methods(class_name, version)
     if methods is None:
-        if (
-            warn_on_unresolved_class
-            and class_name[:1].isupper()
-            and class_name not in DOC_PLACEHOLDERS
-        ):
-            results.warn(
-                f"{location}: unresolved class '{class_name}' in "
-                f"'{class_name}.{method_name}()' — typo, class lives "
-                f"outside $SPYGLASS_SRC, or add to DOC_PLACEHOLDERS "
-                f"if intentional"
+        if warn_on_unresolved_class and not registry.is_defined(class_name):
+            _warn_unresolved_class(
+                class_name, f"'{class_name}.{method_name}()'", location, results
             )
         return
     if method_name not in methods:
@@ -814,8 +706,8 @@ def _classify_method_call(
     info = methods[method_name]
     if (
         not instance_call
-        and not info.get("is_classmethod")
-        and not info.get("is_staticmethod")
+        and not info.is_classmethod
+        and not info.is_staticmethod
     ):
         results.fail(
             f"{location}: {class_name}.{method_name}() is an "
@@ -832,44 +724,68 @@ def _classify_method_call(
         results.ok(f"{location}: {class_name}.{method_name}() valid")
 
 
-def _iter_method_calls():
-    """Yield each `Class.method(...)` / `Class().method(...)` call in the
-    skill's Python blocks, as ``(md_file, block_start, tree, alias_map, node,
-    resolved)``; ``resolved`` comes from resolve_receiver.
+def _iter_aliased_blocks(md_file):
+    """Yield ``(block_start_line, tree, alias_map)`` for each Python block.
 
-    Calls whose receiver isn't a class name (a restriction, a lowercase
-    variable, a complex expression) are left out.
+    The blocks of a page read as one session, so an import in one also holds
+    in those below it.
     """
+    alias_map = {}
+    for block_start, tree in iter_python_blocks(md_file):
+        alias_map = {**alias_map, **build_alias_map(tree)}
+        yield block_start, tree, alias_map
+
+
+class MethodCall(NamedTuple):
+    """One `table.method(...)` call in a Python block."""
+
+    md_file: Path
+    location: str  # "page.md:line"
+    version: str | None  # the pipeline version the page documents
+    tree: ast.Module
+    alias_map: dict
+    node: ast.Call
+    receiver: Receiver
+
+
+def _iter_method_calls():
+    """Yield a ``MethodCall`` for each call in the skill's Python blocks whose
+    receiver ``resolve_table`` can name."""
     for md_file in collect_md_files():
-        for block_start, tree in iter_python_blocks(md_file):
-            alias_map = build_alias_map(tree)
+        version = _version_from_markdown_file(md_file)
+        for block_start, tree, alias_map in _iter_aliased_blocks(md_file):
             for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and isinstance(
+                if not isinstance(node, ast.Call) or not isinstance(
                     node.func, ast.Attribute
                 ):
-                    resolved = resolve_receiver(node, alias_map)
-                    if resolved is not None:
-                        yield md_file, block_start, tree, alias_map, node, resolved
+                    continue
+                receiver = resolve_table(
+                    node.func.value, alias_map, tree, node.lineno
+                )
+                if receiver is not None:
+                    line = block_start + node.func.lineno - 1
+                    yield MethodCall(
+                        md_file, f"{md_file.name}:{line}", version, tree,
+                        alias_map, node, receiver,
+                    )
 
 
 def check_methods(src_root, results, registry=None):
     """Check that documented method calls reference real methods.
 
     AST-based. Handles aliased imports, module-qualified receivers, and
-    multi-line calls — see iter_python_blocks / resolve_receiver. The
+    multi-line calls — see iter_python_blocks / resolve_table. The
     actual method-resolution policy lives in _classify_method_call so
     check_evals_content can share it.
     """
     if registry is None:
         registry = _ClassRegistry(src_root)
 
-    for md_file, block_start, _tree, _aliases, node, resolved in _iter_method_calls():
-        class_name, instance_call, call_line = resolved
-        line_num = block_start + call_line - 1
-        location = f"{md_file.name}:{line_num}"
+    for call in _iter_method_calls():
         _classify_method_call(
-            class_name, node.func.attr, instance_call,
-            registry, results, location,
+            call.receiver.class_name, call.node.func.attr,
+            call.receiver.is_instance, registry, results, call.location,
+            call.version,
         )
 
 
@@ -883,15 +799,13 @@ def check_kwargs(src_root, results, registry=None):
     if registry is None:
         registry = _ClassRegistry(src_root)
 
-    for md_file, block_start, _tree, _aliases, node, resolved in _iter_method_calls():
+    for call in _iter_method_calls():
+        node, location = call.node, call.location
         method_name = node.func.attr
-        if method_name in SKIP_METHODS or method_name.startswith("_"):
+        if method_name in DATAJOINT_METHODS or method_name.startswith("_"):
             continue
-        class_name, _, call_line = resolved
-        line_num = block_start + call_line - 1
-        location = f"{md_file.name}:{line_num}"
-
-        methods = registry.methods(class_name)
+        class_name = call.receiver.class_name
+        methods = registry.methods(class_name, call.version)
         if methods is None or method_name not in methods:
             continue  # method existence handled by check_methods
 
@@ -899,12 +813,7 @@ def check_kwargs(src_root, results, registry=None):
         for kw in node.keywords:
             if kw.arg is None:  # **kwargs unpacking
                 continue
-            if kw.arg in SKIP_KWARGS:
-                continue
-            if (
-                kw.arg in method_info["params"]
-                or method_info["has_kwargs"]
-            ):
+            if kw.arg in method_info.params or method_info.has_kwargs:
                 results.ok(
                     f"{location}: "
                     f"{class_name}.{method_name}({kw.arg}=) valid"
@@ -914,7 +823,7 @@ def check_kwargs(src_root, results, registry=None):
                     f"{location}: "
                     f"{class_name}.{method_name}() has no parameter "
                     f"'{kw.arg}' "
-                    f"(has: {method_info['params']})"
+                    f"(has: {list(method_info.params)})"
                 )
 
 
@@ -940,76 +849,45 @@ def _extract_arg_list(line, open_paren_idx):
 
 
 def check_restriction_fields(src_root, results):
-    """Warn when a dict restriction uses a key not defined on the table.
+    """Warn when a dict restriction names a field, or a table, that doesn't exist.
 
-    Scans `Class & {"key": ...}` and `Class() & {"key": ...}` expressions in
-    python code blocks; compares each literal dict key against the
-    transitively-resolved field set from `collect_table_schemas`. Emits a
-    warning (not a fail) because the extractor does not cover:
+    DataJoint ignores a dict key the table doesn't have, so
+    `(Table & {"typo": x})` returns every row without an error. The same goes
+    for `(PositionOutput & {"nwb_file_name": f})`: a merge master has only
+    `merge_id` and `source`. A line that shows such a mistake on purpose is
+    marked with ❌ and left alone.
 
-    - part-table references via attribute access (`Parent.Part & {...}`)
-    - multi-hop FK inheritance that relies on tables the extractor missed
-      (e.g., mixin-provided virtual columns)
-
-    False positives are preferable to noise; every warning is a real
-    potential typo worth a human glance. The paradigm case caught: the
-    `moseq_model_params_name` typo from the code-review audit — the real
-    column is `model_params_name`, and this check would have flagged
-    that at skill-write time rather than waiting for a review pass.
+    Covers each `table & {...}` whose table resolve_table can name. Warns
+    rather than fails, because the field list comes from parsing the
+    definitions.
     """
     idx = _index.scan(src_root)
     for md_file in collect_md_files():
-        # Per-file version: parsed from the filename (`_v(\d+)_` pattern)
-        # for files that explicitly document a single version. None for
-        # cross-cutting files (cardinality_debugging.md etc.); multi-version
-        # classes in those files surface as ambiguous and the maintainer
-        # is expected to rewrite the prose to use a version-specific
-        # class name (e.g. `SpikeSortingV1` instead of bare `SpikeSorting`).
-        # Pass `results` so marker-hygiene warnings (filename vs. marker
-        # conflict, multiple distinct markers) surface here. Calling
-        # check_restriction_fields is enough to gather them once per file
-        # — check_insert_key_shape calls _version_from_markdown_file
-        # without `results` to avoid double-emission.
+        # `results`: this check also reports the page's marker problems.
         file_version = _version_from_markdown_file(md_file, results=results)
-        for block_start, tree in iter_python_blocks(md_file):
-            alias_map = build_alias_map(tree)
+        lines = md_file.read_text().split("\n")
+        for block_start, tree, alias_map in _iter_aliased_blocks(md_file):
             for node in ast.walk(tree):
-                if not isinstance(node, ast.BinOp):
+                if not (
+                    isinstance(node, ast.BinOp)
+                    and isinstance(node.op, ast.BitAnd)
+                    and isinstance(node.right, ast.Dict)
+                ):
                     continue
-                if not isinstance(node.op, ast.BitAnd):
+                line_num = block_start + node.lineno - 1
+                table = resolve_table(node.left, alias_map, tree, node.lineno)
+                if table is None or "❌" in lines[line_num - 1]:
                     continue
-                if not isinstance(node.right, ast.Dict):
-                    continue
-                # Resolve the left-hand class name. Accept `SomeClass` and
-                # `SomeClass()` forms; skip anything else (part-table
-                # attribute access, nested BinOps, etc.).
-                left = node.left
-                if isinstance(left, ast.Call):
-                    left = left.func
-                if not isinstance(left, ast.Name):
-                    continue
-                canonical = alias_map.get(left.id, left.id)
-                if canonical.startswith("<module:"):
-                    continue
-                # Merge-table masters have only (merge_id, source); real
-                # restrictions go through the underlying part tables,
-                # which we can't cheaply resolve statically. Skip to avoid
-                # false positives on the canonical
-                # `(PositionOutput & {"nwb_file_name": f})` pattern.
-                if canonical in MERGE_MASTERS:
-                    continue
+                canonical = table.class_name
+                location = f"{md_file.name}:{line_num}"
                 fields = idx.fields_for(canonical, file_version)
                 if fields is None:
-                    # Three None cases: (a) class genuinely not known →
-                    # skip silently; (b) multi-version ambiguity → warn
-                    # asking for a marker; (c) version mismatch → warn
-                    # that the declared version doesn't have this class.
+                    # The class is unknown, exists in several versions, or not
+                    # in the one the page documents.
                     ambiguous, reason = idx.find_ambiguous_in_chain(
                         canonical, file_version,
                     )
                     if ambiguous is not None:
-                        line_num = block_start + node.lineno - 1
-                        location = f"{md_file.name}:{line_num}"
                         results.warn(
                             _ambiguity_warning_text(
                                 f"({canonical} & {{...}})",
@@ -1017,9 +895,11 @@ def check_restriction_fields(src_root, results):
                                 md_file.name, file_version, location,
                             )
                         )
+                    elif not idx.schema_records(canonical):
+                        _warn_unresolved_class(
+                            canonical, f"({canonical} & {{...}})", location, results
+                        )
                     continue
-                line_num = block_start + node.lineno - 1
-                location = f"{md_file.name}:{line_num}"
                 for key_node in node.right.keys:
                     if not isinstance(key_node, ast.Constant):
                         continue
@@ -1131,18 +1011,10 @@ def _spread_keys(dict_node, tree, before_line, alias_map, idx, version):
         if isinstance(value, ast.Dict):
             source, returned_by = value, None
         elif isinstance(value, ast.Name):
-            assigns = [
-                n for n in ast.walk(tree)
-                if isinstance(n, ast.Assign)
-                and n.lineno < before_line
-                and any(
-                    isinstance(t, ast.Name) and t.id == value.id
-                    for t in n.targets
-                )
-            ]
-            if not assigns or _changes_after_assignment(value.id, tree):
+            assigned = _last_assigned(value.id, tree, before_line)
+            if assigned is None:
                 return None
-            source, returned_by = max(assigns, key=lambda n: n.lineno).value, None
+            source, returned_by = assigned.value, None
             # Unwrap a one-argument helper such as `_one(...)`.
             if (
                 isinstance(source, ast.Call)
@@ -1156,10 +1028,12 @@ def _spread_keys(dict_node, tree, before_line, alias_map, idx, version):
                 and source.func.attr == "insert_selection"
                 and source.args
             ):
-                resolved = resolve_receiver(source, alias_map)
-                if resolved is None:
+                table = resolve_table(
+                    source.func.value, alias_map, tree, source.lineno
+                )
+                if table is None:
                     return None
-                returned_by, before = resolved[0], source.lineno
+                returned_by, before = table.class_name, source.lineno
                 source = source.args[0]
                 if isinstance(source, ast.Name):
                     source = ast.Dict(keys=[None], values=[source])
@@ -1203,10 +1077,11 @@ def check_merge_session_filters(src_root, results):
     source table's own primary key, so ``nwb_file_name`` never reaches them.
     """
     idx = _index.scan(src_root)
-    for md_file, block_start, tree, alias_map, node, resolved in _iter_method_calls():
+    for call in _iter_method_calls():
+        node, master = call.node, call.receiver.class_name
         if (
             node.func.attr not in ("merge_restrict", "merge_get_part")
-            or resolved[0] not in MERGE_MASTERS
+            or master not in MERGE_MASTERS
         ):
             continue
         args = node.args[:1] + [
@@ -1217,7 +1092,7 @@ def check_merge_session_filters(src_root, results):
         if isinstance(args[0], ast.Name):
             keys = _spread_keys(
                 ast.Dict(keys=[None], values=[args[0]]),
-                tree, node.lineno, alias_map, idx, None,
+                call.tree, node.lineno, call.alias_map, idx, None,
             ) or set()
         elif isinstance(args[0], ast.Dict):
             keys = {
@@ -1228,7 +1103,6 @@ def check_merge_session_filters(src_root, results):
         if keys - _SESSION_FIELDS:
             continue  # narrowed to one pipeline on purpose
         fields = keys
-        master = resolved[0]
         skipped = []
         for rec in idx.schema_records(master):
             for part in (p.rsplit(".", 1)[-1] for p in rec.parts):
@@ -1237,8 +1111,7 @@ def check_merge_session_filters(src_root, results):
                     skipped.append(part)
         if fields and skipped:
             results.warn(
-                f"{md_file.name}:{block_start + resolved[2] - 1}: "
-                f"{master}.{node.func.attr}({sorted(fields)}) silently "
+                f"{call.location}: {master}.{node.func.attr}({sorted(fields)}) silently "
                 f"skips {sorted(skipped)}, which lack those fields — "
                 f"resolve through the source pipeline instead"
             )
@@ -1265,144 +1138,129 @@ def check_insert_key_shape(src_root, results):
     semantics we apply.
     """
     idx = _index.scan(src_root)
-    for md_file in collect_md_files():
-        file_version = _version_from_markdown_file(md_file)
-        for block_start, tree in iter_python_blocks(md_file):
-            alias_map = build_alias_map(tree)
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                if not isinstance(node.func, ast.Attribute):
-                    continue
-                method_name = node.func.attr
-                if method_name not in _INSERT_SHAPED_METHODS:
-                    continue
-                if not node.args:
-                    continue
-                if any(
-                    k.arg == "ignore_extra_fields"
-                    and not (isinstance(k.value, ast.Constant) and k.value.value is False)
-                    for k in node.keywords
-                ):
-                    continue
-                resolved = resolve_receiver(node, alias_map)
-                if resolved is None:
-                    continue
-                class_name, _instance_call, call_line = resolved
-                valid_fields = idx.insert_fields_for(class_name, file_version)
-                if valid_fields is None:
-                    ambiguous, reason = idx.find_ambiguous_in_chain(
-                        class_name, file_version,
+    for call in _iter_method_calls():
+        md_file, location, node = call.md_file, call.location, call.node
+        method_name, class_name = node.func.attr, call.receiver.class_name
+        if method_name not in _INSERT_SHAPED_METHODS or not node.args:
+            continue
+        if any(
+            k.arg == "ignore_extra_fields"
+            and not (isinstance(k.value, ast.Constant) and k.value.value is False)
+            for k in node.keywords
+        ):
+            continue
+        file_version = call.version
+        valid_fields = idx.insert_fields_for(class_name, file_version)
+        if valid_fields is None:
+            ambiguous, reason = idx.find_ambiguous_in_chain(
+                class_name, file_version,
+            )
+            if ambiguous is not None:
+                results.warn(
+                    _ambiguity_warning_text(
+                        f"{class_name}.{method_name}({{...}})",
+                        ambiguous, class_name, reason,
+                        md_file.name, file_version, location,
                     )
-                    if ambiguous is not None:
-                        line_num = block_start + call_line - 1
-                        location = f"{md_file.name}:{line_num}"
-                        results.warn(
-                            _ambiguity_warning_text(
-                                f"{class_name}.{method_name}({{...}})",
-                                ambiguous, class_name, reason,
-                                md_file.name, file_version, location,
-                            )
-                        )
-                    continue  # unknown class or ambiguous → fail-open
+                )
+            continue  # unknown class or ambiguous → fail-open
 
-                first_arg = node.args[0]
-                if isinstance(first_arg, ast.Dict):
-                    dicts = [first_arg]
-                elif isinstance(first_arg, ast.List):
-                    dicts = [
-                        elt for elt in first_arg.elts
-                        if isinstance(elt, ast.Dict)
-                    ]
-                elif (
-                    isinstance(first_arg, ast.Name) and method_name != "populate"
-                ):
-                    # `populate(key)` is a restriction: extra fields are
-                    # ignored there, so only real inserts are followed.
-                    dicts = [
-                        ast.Dict(keys=[None], values=[first_arg])
-                    ]
-                else:
-                    continue  # query / tuple — can't verify
+        first_arg = node.args[0]
+        if isinstance(first_arg, ast.Dict):
+            dicts = [first_arg]
+        elif isinstance(first_arg, ast.List):
+            dicts = [
+                elt for elt in first_arg.elts
+                if isinstance(elt, ast.Dict)
+            ]
+        elif (
+            isinstance(first_arg, ast.Name) and method_name != "populate"
+        ):
+            # `populate(key)` is a restriction: extra fields are
+            # ignored there, so only real inserts are followed.
+            dicts = [
+                ast.Dict(keys=[None], values=[first_arg])
+            ]
+        else:
+            continue  # query / tuple — can't verify
 
-                for d in dicts:
-                    line_num = block_start + call_line - 1
-                    location = f"{md_file.name}:{line_num}"
-                    # `**spread` — ast records None as the key.
-                    if any(k is None for k in d.keys):
-                        spread_keys = _spread_keys(
-                            d, tree, node.lineno, alias_map, idx, file_version,
-                        )
-                        if spread_keys is None or method_name == "populate":
-                            continue
-                        extra = sorted(spread_keys - valid_fields)
-                        if extra:
-                            results.warn(
-                                f"{location}: {class_name}.{method_name}(...): "
-                                f"spread or variable carries {extra}, not in "
-                                f"schema (known: {sorted(valid_fields)[:12]}). "
-                                f"The insert raises KeyError; pass only this "
-                                f"table's fields."
-                            )
-                            continue
-                    string_keys = {
-                        k.value
-                        for k in d.keys
-                        if isinstance(k, ast.Constant)
-                        and isinstance(k.value, str)
-                    }
-                    for key_node in d.keys:
-                        if not isinstance(key_node, ast.Constant):
-                            continue
-                        if not isinstance(key_node.value, str):
-                            continue
-                        key = key_node.value
-                        if key in valid_fields:
-                            continue
-                        sample = sorted(valid_fields)[:12]
-                        hint = ", ".join(sample)
-                        if len(valid_fields) > len(sample):
-                            hint += ", ..."
-                        near = _singular_plural_near_miss(key, valid_fields)
-                        suggestion = (
-                            f" (did you mean '{near}'?)" if near else ""
-                        )
+        for d in dicts:
+            # `**spread` — ast records None as the key.
+            if any(k is None for k in d.keys):
+                spread_keys = _spread_keys(
+                    d, call.tree, node.lineno, call.alias_map, idx,
+                    file_version,
+                )
+                if spread_keys is None or method_name == "populate":
+                    continue
+                extra = sorted(spread_keys - valid_fields)
+                if extra:
+                    results.warn(
+                        f"{location}: {class_name}.{method_name}(...): "
+                        f"spread or variable carries {extra}, not in "
+                        f"schema (known: {sorted(valid_fields)[:12]}). "
+                        f"The insert raises KeyError; pass only this "
+                        f"table's fields."
+                    )
+                    continue
+            string_keys = {
+                k.value
+                for k in d.keys
+                if isinstance(k, ast.Constant)
+                and isinstance(k.value, str)
+            }
+            for key_node in d.keys:
+                if not isinstance(key_node, ast.Constant):
+                    continue
+                if not isinstance(key_node.value, str):
+                    continue
+                key = key_node.value
+                if key in valid_fields:
+                    continue
+                sample = sorted(valid_fields)[:12]
+                hint = ", ".join(sample)
+                if len(valid_fields) > len(sample):
+                    hint += ", ..."
+                near = _singular_plural_near_miss(key, valid_fields)
+                suggestion = (
+                    f" (did you mean '{near}'?)" if near else ""
+                )
+                results.warn(
+                    f"{location}: "
+                    f"{class_name}.{method_name}({{\"{key}\": ...}}): "
+                    f"key '{key}' not in schema"
+                    f"{suggestion} (known: {hint})"
+                )
+
+            # Partial-PK populate guard. If `Class.populate({...})`
+            # passes only a subset of the table's PK fields, the
+            # populate runs over every value of the missing PK
+            # fields — usually NOT the intended scope (a re-run
+            # for a single downstream analysis should pin every
+            # PK field). Only run when every provided key is a
+            # known field; otherwise the unknown-key warning
+            # above is the more actionable signal.
+            if (
+                method_name == "populate"
+                and string_keys
+                and string_keys.issubset(valid_fields)
+            ):
+                pk_fields = idx.pk_fields_for(
+                    class_name, file_version,
+                )
+                if pk_fields is not None:
+                    missing_pk = pk_fields - string_keys
+                    if missing_pk and string_keys & pk_fields:
                         results.warn(
                             f"{location}: "
-                            f"{class_name}.{method_name}({{\"{key}\": ...}}): "
-                            f"key '{key}' not in schema"
-                            f"{suggestion} (known: {hint})"
+                            f"{class_name}.populate({{...}}): "
+                            f"partial PK — restriction is missing "
+                            f"{sorted(missing_pk)}; populate will "
+                            f"run over every combination of those "
+                            f"fields (PK is {sorted(pk_fields)}). "
+                            f"Include the missing PK fields if you "
+                            f"meant to scope this to one row."
                         )
-
-                    # Partial-PK populate guard. If `Class.populate({...})`
-                    # passes only a subset of the table's PK fields, the
-                    # populate runs over every value of the missing PK
-                    # fields — usually NOT the intended scope (a re-run
-                    # for a single downstream analysis should pin every
-                    # PK field). Only run when every provided key is a
-                    # known field; otherwise the unknown-key warning
-                    # above is the more actionable signal.
-                    if (
-                        method_name == "populate"
-                        and string_keys
-                        and string_keys.issubset(valid_fields)
-                    ):
-                        pk_fields = idx.pk_fields_for(
-                            class_name, file_version,
-                        )
-                        if pk_fields is not None:
-                            missing_pk = pk_fields - string_keys
-                            if missing_pk and string_keys & pk_fields:
-                                results.warn(
-                                    f"{location}: "
-                                    f"{class_name}.populate({{...}}): "
-                                    f"partial PK — restriction is missing "
-                                    f"{sorted(missing_pk)}; populate will "
-                                    f"run over every combination of those "
-                                    f"fields (PK is {sorted(pk_fields)}). "
-                                    f"Include the missing PK fields if you "
-                                    f"meant to scope this to one row."
-                                )
 
 
 # Pattern for `_Merge` imports so we can confirm the alias resolves before
@@ -2732,70 +2590,30 @@ MERGE_CLASSMETHODS = frozenset({
 })
 
 
-def _iter_merge_classmethod_discard(body):
-    """Yield (offset, desc) for each `(MergeTable & ...).merge_method()`.
+def check_merge_classmethod_discard(results: ValidationResult):
+    """Fail on ``(MergeTable & key).merge_method()``.
 
-    AST-based so we catch multi-line restrictions and nested parens in the
-    restriction expression, both of which the prior regex missed. Resolves
-    aliased imports via `build_alias_map` so that
-    `from ... import PositionOutput as PO; (PO & key).merge_delete()` is
-    also caught — the canonical-name check alone would miss that shape.
+    Python calls a classmethod with the class, so the restriction is lost and
+    the method runs on the whole table. The same holds when the restricted
+    table was put in a variable first.
     """
-    try:
-        tree = ast.parse(body)
-    except SyntaxError:
-        return
-    alias_map = build_alias_map(tree)
-    # Prefix-sum of physical-line lengths so we can convert a (lineno,
-    # col_offset) pair from the AST into a character offset into `body`.
-    lines = body.splitlines(keepends=True)
-    prefix = [0]
-    for line in lines:
-        prefix.append(prefix[-1] + len(line))
-
-    def offset_of(node):
-        idx = node.lineno - 1
-        if 0 <= idx < len(prefix):
-            return prefix[idx] + node.col_offset
-        return 0
-
-    def resolve(name):
-        """Map a local name through alias_map to its canonical class,
-        or return the local name unchanged if not aliased."""
-        canonical = alias_map.get(name, name)
-        if canonical.startswith("<module:"):
-            return None  # module binding, not a class
-        return canonical
-
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        if not isinstance(node.func, ast.Attribute):
-            continue
-        if node.func.attr not in MERGE_CLASSMETHODS:
-            continue
-        receiver = node.func.value
-        if not isinstance(receiver, ast.BinOp):
-            continue
-        if not isinstance(receiver.op, ast.BitAnd):
-            continue
-        left = receiver.left
-        # Bare class: `PositionOutput & key` or `PO & key` (PO aliased)
-        if isinstance(left, ast.Name):
-            canonical = resolve(left.id)
-            if canonical in MERGE_MASTERS:
-                yield (
-                    offset_of(node),
-                    f"({left.id} & ...).{node.func.attr}(...)",
-                )
-        # Instance form: `PositionOutput() & key` or `PO() & key`
-        elif isinstance(left, ast.Call) and isinstance(left.func, ast.Name):
-            canonical = resolve(left.func.id)
-            if canonical in MERGE_MASTERS:
-                yield (
-                    offset_of(node),
-                    f"({left.func.id}() & ...).{node.func.attr}(...)",
-                )
+    found = False
+    for call in _iter_method_calls():
+        method, table = call.node.func.attr, call.receiver
+        if (
+            method in MERGE_CLASSMETHODS
+            and table.is_restricted
+            and table.class_name in MERGE_MASTERS
+        ):
+            found = True
+            results.fail(
+                f"{call.location}: anti-pattern[merge-classmethod-discard]: "
+                f"{table.class_name}.{method}() is a classmethod, so calling it "
+                f"on a restricted table silently drops the restriction. Pass "
+                f"it as an argument: {table.class_name}.{method}(restriction)"
+            )
+    if not found:
+        results.ok("anti-pattern[merge-classmethod-discard]: clean")
 
 
 # Each anti-pattern: (rule_id, description, matcher_fn).
@@ -2826,20 +2644,6 @@ ANTI_PATTERNS = [
             for start, args in _iter_insert_sessions_calls(body)
             if re.search(r"skip_duplicates\s*=\s*True", args)
         ],
-    ),
-    (
-        "merge-classmethod-discard",
-        "merge-table classmethod called on a restricted relation "
-        "(Table & key).method() — Python dispatches classmethod calls "
-        "to the class, silently dropping the `& key`. Pass the "
-        "restriction as an argument: Table.method(restriction) instead.",
-        # AST-based: find Call nodes whose receiver is a BinOp(BitAnd)
-        # with a merge-table class on the left and the attr is one of
-        # the classmethod names. AST handles multi-line restrictions and
-        # nested parens (e.g., `& get_key()`) that the old regex missed;
-        # comments don't appear in the AST so no explicit comment filter
-        # is needed.
-        lambda body: list(_iter_merge_classmethod_discard(body)),
     ),
     (
         "spyglassmixin-not-first",
@@ -2890,7 +2694,8 @@ def check_anti_patterns(results: ValidationResult):
             if not matched:
                 results.ok(
                     f"anti-pattern[{rule_id}]: {md_file.name} clean"
-                    )
+                )
+    check_merge_classmethod_discard(results)
 
 
 def _frontmatter_description(skill_content: str) -> str:

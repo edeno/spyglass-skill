@@ -831,34 +831,6 @@ def fixture_correct_field_name_no_warn(src_root):
     return False
 
 
-def fixture_merge_restriction_not_false_positive(src_root):
-    """`(PositionOutput & {"nwb_file_name": f})` is legitimate — the master
-    has only (merge_id, source), but users restrict merges with part-table
-    fields. The schema check skips merge-table classes to avoid flagging
-    this canonical pattern.
-    """
-    md = _write_md(
-        """
-        # Test
-
-        ```python
-        from spyglass.position.position_merge import PositionOutput
-
-        (PositionOutput & {"nwb_file_name": "x.nwb"}).fetch(as_dict=True)
-        ```
-        """
-    )
-    with _with_md_files(md):
-        results = v.ValidationResult()
-        v.check_restriction_fields(src_root, results)
-    bad = [w for w in results.warnings if "nwb_file_name" in w]
-    if not bad:
-        print("  [ok] schema: merge-table restriction not flagged")
-        return True
-    print(f"  [FAIL] merge-table restriction triggered warn: {bad}")
-    return False
-
-
 def fixture_alias_import_resolves(src_root):
     """Aliased `from spyglass.X import Class as Alias` must resolve through
     the alias to validate `Alias.method()` against the real class.
@@ -955,39 +927,6 @@ def fixture_alias_kwarg_validation(src_root):
         results, "totally_fake_kwarg",
         "kwarg: alias-resolved call still kwarg-checks",
     )
-
-
-def fixture_binop_receiver_not_false_positive(src_root):
-    """`(Table & key).method()` must NOT produce a bogus method-not-found
-    failure. BinOp receivers resolve to None in the new AST checker, which
-    is the same intentional skip the old regex accidentally produced.
-    """
-    md = _write_md(
-        """
-        # Test
-
-        ```python
-        from spyglass.position.position_merge import PositionOutput
-
-        # Restricted relation — receiver is a BinOp expression. This is
-        # the merge-classmethod anti-pattern for merge_delete (caught by
-        # the dedicated check), but for a non-merge method like
-        # insert_selection it's a legitimate if-unusual pattern we don't
-        # want to flag as a method lookup failure.
-        result = (PositionOutput & {"x": 1}).fetch(limit=10)
-        ```
-        """
-    )
-    with _with_md_files(md):
-        results = v.ValidationResult()
-        registry = v._ClassRegistry(src_root)
-        v.check_methods(src_root, results, registry=registry)
-    bad = [m for m in results.failed if "PositionOutput" in m]
-    if not bad:
-        print("  [ok] method: BinOp receiver not flagged as unresolved method")
-        return True
-    print(f"  [FAIL] BinOp receiver triggered false positive: {bad}")
-    return False
 
 
 def fixture_merge_classmethod_correct_form_ok(src_root):
@@ -1699,69 +1638,6 @@ def fixture_merge_registry_marker_missing_caught(src_root):
     print(f"  [FAIL] expected a 'marker missing' failure. "
           f"failed={results.failed}")
     return False
-
-
-def fixture_skip_methods_spyglass_subset_still_exists(src_root):
-    """Canonical DataJoint/Spyglass methods in SKIP_METHODS must still exist
-    somewhere in the Spyglass source. Guards against silent erosion:
-    adding a method to SKIP_METHODS suppresses real regressions for it,
-    so renames upstream could silently un-police parts of the API.
-
-    Only the DJ/Spyglass-facing subset is spot-checked — the set also
-    contains Python builtins (keys/values/append), matplotlib methods
-    (plot/set_xlabel/imshow), and pandas methods (where/idxmax) whose
-    existence inside the Spyglass tree is not meaningful to verify.
-    """
-    # Curated list: methods the skill documents as DataJoint/Spyglass API
-    # surface, not Python/matplotlib/pandas. If SKIP_METHODS drifts to no
-    # longer contain one of these, the fixture fails loudly — prompting a
-    # choice between updating the list here or reviving the suppression.
-    canonical_spyglass_methods = [
-        "fetch1", "fetch_nwb", "populate", "cautious_delete",
-        "merge_delete", "merge_populate", "merge_get_part",
-        "merge_restrict", "restrict_by", "insert_selection",
-    ]
-    missing_from_skip = [
-        m for m in canonical_spyglass_methods if m != "insert_selection"
-        and m not in v.SKIP_METHODS
-    ]
-    if missing_from_skip:
-        print(f"  [FAIL] expected in SKIP_METHODS but absent: "
-              f"{missing_from_skip}")
-        return False
-    # insert_selection is explicitly NOT in SKIP_METHODS — it's a Spyglass
-    # convention the validator actively checks. Verify that intent holds.
-    if "insert_selection" in v.SKIP_METHODS:
-        print("  [FAIL] insert_selection wrongly added to SKIP_METHODS — "
-              "it's a Spyglass convention the validator should check, "
-              "not skip")
-        return False
-    # Grep-scope existence: each method name should appear as `def NAME`
-    # somewhere under src/spyglass. Using plain text search (not AST walk)
-    # keeps this cheap and matches inherited/overridden definitions on
-    # mixin classes whose exact class name we don't want to hardcode.
-    pkg_root = src_root / "spyglass"
-    import re as _re
-    missing_in_source = []
-    for method in canonical_spyglass_methods:
-        pattern = _re.compile(rf"\bdef\s+{_re.escape(method)}\b")
-        found = False
-        for py_file in pkg_root.rglob("*.py"):
-            try:
-                if pattern.search(py_file.read_text()):
-                    found = True
-                    break
-            except (OSError, UnicodeDecodeError):
-                continue
-        if not found:
-            missing_in_source.append(method)
-    if missing_in_source:
-        print(f"  [FAIL] SKIP_METHODS entries no longer defined in "
-              f"Spyglass source: {missing_in_source} — rename/removal "
-              f"upstream would silently un-police these")
-        return False
-    print("  [ok] SKIP_METHODS: canonical DJ/Spyglass entries still exist")
-    return True
 
 
 def fixture_known_classes_eval_targets_registered(src_root):
@@ -2509,7 +2385,7 @@ def fixture_class_registry_picks_version_by_filename(src_root):
 
         # Unversioned location — union across versions. Both v0-only and
         # v1-only methods should be accepted as available.
-        m_union = registry.methods("FakeMultiVerTable", location="cardinality_debugging.md:42")
+        m_union = registry.methods("FakeMultiVerTable")
         if m_union is None:
             print("  [FAIL] unversioned location: methods returned None")
             return False
@@ -2527,10 +2403,7 @@ def fixture_class_registry_picks_version_by_filename(src_root):
             return False
 
         # v0-marked location — strict to v0. v1-only methods absent.
-        registry._cache.clear()
-        m_v0 = registry.methods(
-            "FakeMultiVerTable", location="spikesorting_v0_legacy.md:42"
-        )
+        m_v0 = registry.methods("FakeMultiVerTable", version="v0")
         if m_v0 is None:
             print("  [FAIL] v0 location: methods returned None")
             return False
@@ -2544,22 +2417,6 @@ def fixture_class_registry_picks_version_by_filename(src_root):
             print(
                 f"  [FAIL] v0 context must NOT include v1-only methods "
                 f"(set_group_by_shank): {set(m_v0)!r}"
-            )
-            return False
-
-        # No location — same as unversioned (union).
-        registry._cache.clear()
-        m_none = registry.methods("FakeMultiVerTable")
-        if "set_group_by_electrode_group" not in m_none:
-            print(
-                f"  [FAIL] no location should default to union: "
-                f"missing set_group_by_electrode_group: {set(m_none)!r}"
-            )
-            return False
-        if "set_group_by_shank" not in m_none:
-            print(
-                f"  [FAIL] no location should default to union: "
-                f"missing set_group_by_shank: {set(m_none)!r}"
             )
             return False
 
@@ -3134,6 +2991,186 @@ def fixture_every_python_fence_is_checked(src_root):
         "fence: only a bare run of the same mark closes a block",
     )
     return ok
+
+
+def _check_code(check, src_root, code, name="fixture.md"):
+    """Run ``check`` on a page holding only ``code``; return the results."""
+    tmp = Path(tempfile.mkdtemp())
+    md = _write_named_md(tmp, name, f"# Test\n\n```python\n{code}\n```\n")
+    return _run(check, md, src_root)
+
+
+def fixture_method_calls_are_followed_to_their_table(src_root):
+    """A wrong method is caught however the code refers to the table."""
+    ok = True
+    for code, table in [
+        ("(IntervalList & key).bogus()", "IntervalList"),
+        ("(IntervalList & a & b).bogus()", "IntervalList"),
+        ("(IntervalList() - a).bogus()", "IntervalList"),
+        ("rel = IntervalList & key\nrel.bogus()", "IntervalList"),
+        ("rel = IntervalList()\nrel = rel & key\nrel.bogus()", "IntervalList"),
+        ("rel = (\n    IntervalList & key\n)\nrel.bogus()", "IntervalList"),
+        ("PositionOutput.TrodesPosV1().bogus()", "PositionOutput.TrodesPosV1"),
+        ("import spyglass.position as sgp\n"
+         "sgp.PositionOutput.TrodesPosV1().bogus()", "PositionOutput.TrodesPosV1"),
+        ("import spyglass.common\nspyglass.common.Session().bogus()", "Session"),
+        ("from spyglass.common import common_session as cs\n"
+         "cs.Session().bogus()", "Session"),
+    ]:
+        ok &= _assert_contains(
+            _check_code(v.check_methods, src_root, code),
+            f"{table}.bogus() NOT FOUND", f"receiver: {code!r}",
+        )
+    md = _write_md(
+        """
+        ```python
+        import spyglass.common as sgc
+        ```
+
+        ```python
+        sgc.Session().bogus()
+        ```
+        """
+    )
+    return ok & _assert_contains(
+        _run(v.check_methods, md, src_root), "Session.bogus() NOT FOUND",
+        "receiver: an import holds in the blocks below it",
+    )
+
+
+def fixture_uncertain_receivers_are_left_alone(src_root):
+    """Nothing is reported where the receiver may not be a Spyglass table."""
+    ok = True
+    for code in [
+        "(Session * Raw).bogus()",
+        "Session.proj().bogus()",
+        "rel = Session & key\nrel = helper(rel)\nrel.bogus()",
+        "rel = Session()\nfor rel in things:\n    rel.bogus()",
+        "rel = Session()\nrel.attr.bogus()",
+        "from pathlib import Path\nPath(p).exists()",
+        "import pathlib\npathlib.Path(p).exists()",
+        "ROOT = helper()\nROOT.exists()",
+        "sgc.helper.bogus()",
+        "class Mine(dj.Manual):\n    pass\nMyTable().bogus()",
+    ]:
+        r = _check_code(v.check_methods, src_root, code)
+        ok &= _expect(
+            not r.failed and not r.warnings, f"receiver left alone: {code!r}",
+            f"{r.failed + r.warnings}",
+        )
+    return ok
+
+
+def fixture_inherited_methods_are_checked(src_root):
+    """Methods a table inherits from Spyglass are checked like its own."""
+    ok = True
+    for code, problem in [
+        ("ElectrodeGroup().fetch1_dataframe()", "NOT FOUND"),
+        ("ElectrodeGroup().merge_delete(key)", "NOT FOUND"),
+        ("Session.fetch_nwb()", "instance method"),
+        ("PositionOutput.TrodesPosV1().merge_view()", "NOT FOUND"),
+    ]:
+        ok &= _assert_contains(
+            _check_code(v.check_methods, src_root, code), problem,
+            f"inherited: {code!r}",
+        )
+    ok &= _assert_contains(
+        _check_code(
+            v.check_kwargs, src_root, "PositionOutput.merge_get_part(key, colour=1)"
+        ),
+        "colour", "inherited: a wrong keyword argument",
+    )
+    for code in [
+        "LFPV1().fetch1_dataframe()",
+        "PositionOutput.merge_delete(key, dry_run=True)",
+        "PositionOutput.merge_restrict(key)",
+        "(Session & key).fetch_nwb()",
+        "PositionOutput().merge_fetch(key)",
+        "Session.fetch(as_dict=True)",
+        "Session().delete()",
+    ]:
+        failed = []
+        for check in (v.check_methods, v.check_kwargs):
+            r = _check_code(check, src_root, code)
+            failed += r.failed + r.warnings
+        ok &= _expect(not failed, f"inherited: {code!r} is fine", f"{failed}")
+    return ok
+
+
+def fixture_methods_follow_the_page_version(src_root):
+    """The version a page declares holds for its method and keyword checks."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for version, arg in (("v0", "old"), ("v1", "new")):
+            _write_tree(Path(tmp), {f"pipe/{version}/a.py": f"""
+                class Sorted(dj.Manual):
+                    def run(self, {arg}): pass
+                    def only_{version}(self): pass
+            """})
+        code = "Sorted().only_v0()\nSorted().run(old=1)"
+        ok = True
+        for marker, wrong in [("", False), ("v0", False), ("v1", True)]:
+            md = _write_md(
+                (f"<!-- pipeline-version: {marker} -->\n" if marker else "")
+                + f"# Test\n\n```python\n{code}\n```\n"
+            )
+            v.clear_caches()
+            failed = [
+                len(_run(check, md, Path(tmp)).failed)
+                for check in (v.check_methods, v.check_kwargs)
+            ]
+            ok &= _expect(
+                failed == [int(wrong)] * 2,
+                f"version: marker {marker or 'absent'} "
+                f"{'rules out' if wrong else 'allows'} what only v0 has",
+                f"failures of check_methods, check_kwargs: {failed}",
+            )
+        v.clear_caches()
+    return ok
+
+
+def fixture_restrictions_that_do_nothing(src_root):
+    """A dict key the table doesn't have is reported, whatever the table.
+
+    DataJoint ignores such a key, so the query returns every row.
+    """
+    ok = True
+    for code, problem in [
+        ('PositionOutput & {"nwb_file_name": f}', "'nwb_file_name' not found"),
+        ('Session & a & {"nope": 1}', "'nope' not found"),
+        ('import spyglass.common as sgc\nsgc.Session & {"nope": 1}', "'nope'"),
+        ('PositionOutput.TrodesPosV1 & {"nope": 1}', "'nope' not found"),
+        ('LFPSelecton & {"nwb_file_name": f}', "unresolved class 'LFPSelecton'"),
+    ]:
+        ok &= _assert_warn_contains(
+            _check_code(v.check_restriction_fields, src_root, code), problem,
+            f"restriction: {code!r}",
+        )
+    for code in [
+        'PositionOutput & {"merge_id": m, "source": s}',
+        'PositionOutput.TrodesPosV1 & {"nwb_file_name": f}',
+        'len(PositionOutput & {"nwb_file_name": f})  # ❌ counts every row',
+        'MyTable & {"anything": 1}',
+    ]:
+        r = _check_code(v.check_restriction_fields, src_root, code)
+        ok &= _expect(not r.warnings, f"restriction: {code!r} is fine", f"{r.warnings}")
+    return ok
+
+
+def fixture_merge_classmethod_on_restricted_table(src_root):
+    """The lost restriction is caught when the table is nested or in a variable."""
+    ok = True
+    for code in [
+        "(PositionOutput & a & b).merge_delete()",
+        "rel = PositionOutput & key\nrel.merge_delete()",
+        "import spyglass.position as sgp\n(sgp.PositionOutput & key).merge_restrict()",
+    ]:
+        r = _check_code(lambda _src, res: v.check_anti_patterns(res), src_root, code)
+        ok &= _assert_contains(r, "merge-classmethod-discard", f"discard: {code!r}")
+    r = _check_code(
+        lambda _src, res: v.check_anti_patterns(res), src_root,
+        "rel = PositionOutput()\nrel.merge_delete(key)",
+    )
+    return ok & _expect(not r.failed, "discard: an unrestricted table is fine")
 
 
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
