@@ -73,7 +73,9 @@ for store in ("raw", "analysis"):
 - **An ignored key field** means the restriction is wider than it looks: DataJoint drops dict fields the table doesn't have. Fix the key first.
 - **Zero rows** means the key is wrong. Stop. **More rows than expected** also means stop and ask.
 - **Use `preview_delete`, not `Table.descendants()`.** `descendants()` stops at a merge table's part, but the delete goes on through the merge master to linearization, ripple, decoding and custom tables. It also takes the whole group when one member goes, so another session's results can be in the list.
-- **`.delete()` on a group's part table deletes the group.** `(SortedSpikesGroup.Units & group_key).delete()` runs from the master, so the group and every result built on it go. With a field only the part has, such as `spikesorting_merge_id`, it is refused, and the preview counts too much. To change the members, make a new group.
+- **`.delete()` on a group's part table deletes the group.** `(SortedSpikesGroup.Units & group_key).delete()` runs from the master, so the group and every result built on it go. With a field only the part has, such as `spikesorting_merge_id`, it is refused, and the preview raises `Attribute ... is not found`. Don't use the `force=True` that the refusal suggests: it changes the members under results already computed from them. To change the members, make a new group.
+- **A custom table can lose more rows than the preview shows.** If it has a short name and renames a multi-column key, such as `-> IntervalList.proj(my_interval='interval_list_name')`, a DataJoint bug also deletes its rows for the session's *other* intervals. Step 4 catches this.
+- **Never delete with `dj.Top`.** The delete ignores the limit and removes every matching row; the preview counts only the limited ones.
 - **It only sees schemas this account can read.** An admin sees everything. For anyone else, rows in a hidden schema make the delete fail and roll back. On a large database the preview can take minutes.
 - **The file preview is not optional.** After the row delete, `.delete()` on a `SpyglassMixin` table physically removes *every* unused tracked file in the common raw and analysis stores, lab-wide (`cautious_delete.py`, `CautiousDeleteMixin.cautious_delete`). Files released by this delete go too. If the list holds files the user doesn't recognize, stop and ask whoever runs the database.
 - `delete(dry_run=True)` is not a preview: it returns `None`. `cautious_delete(dry_run=True)` returns only the unused-file lists, never the rows.
@@ -88,7 +90,7 @@ for store in ("raw", "analysis"):
 target.delete()
 ```
 
-DataJoint logs the rows deleted per table, then asks `Commit deletes?`. Have the user compare those counts with the preview. Leave `safemode` on, because that prompt is the last check. It needs an interactive session; if yours isn't, give the user the call to run. Answering **"no" restores the rows, but the unused-file removal still runs**, so settle the file question before calling, not at the prompt. Files behind the restored rows are still referenced, so they stay; what goes is files that were already unused, possibly someone else's.
+DataJoint logs the rows deleted per table, then asks `Commit deletes?`. Have the user compare those counts with the preview. **If any count is higher than the preview, answer "no".** Lower counts can be a merge entry left behind; see [Session-wide deletes](#session-wide-deletes). Leave `safemode` on, because that prompt is the last check. (`RecordingRecompute.delete()` in v1 is different: it asks only `Delete attempt files?`, then deletes the rows without another prompt.) It needs an interactive session; if yours isn't, give the user the call to run. Answering **"no" restores the rows, but the unused-file removal still runs**, so settle the file question before calling, not at the prompt. Files behind the restored rows are still referenced, so they stay; what goes is files that were already unused, possibly someone else's.
 
 **5. Verify.**
 
@@ -119,7 +121,7 @@ This removes the merge entry and leaves the source row (e.g. `TrodesPosV1`). Res
 
 ## Session-wide deletes
 
-`target = Nwbfile() & {"nwb_file_name": f}` is the root of everything for a session. One `.delete()` cascades through every pipeline, including merge entries. Import the merge masters first ([merge_methods.md](merge_methods.md#import-merge-masters-before-cascade-deleting-upstream-keys)) and run the workflow above. In addition to step 5, check that no merge master was left without a part:
+`target = Nwbfile() & {"nwb_file_name": f}` is the root of everything for a session. One `.delete()` cascades through every pipeline, including merge entries. **It can leave some behind**: when the session reaches one merge table through two sources, such as `TrodesPosV1` and `DLCPosV1`, only the first source's merge entries go, and the second's stay with the results computed from them. To avoid that, first delete the session's rows in all but one of the sources, e.g. `(DLCPosV1 & {"nwb_file_name": f}).delete()`, each as its own previewed and confirmed step. Import the merge masters first ([merge_methods.md](merge_methods.md#import-merge-masters-before-cascade-deleting-upstream-keys)) and run the workflow above. In addition to step 5, check that no merge master was left without a part:
 
 ```python
 # Run before and after: the numbers should not go up
