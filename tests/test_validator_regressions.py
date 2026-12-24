@@ -3285,6 +3285,24 @@ def fixture_calls_in_running_text_are_checked(src_root):
     )
 
 
+def fixture_each_duplicated_block_is_reported(src_root):
+    """Two duplicated blocks on the same pages give two warnings, one each."""
+    page = "# Test\n" + "".join(
+        "\n```python\n" + "\n".join(f"{name}{i} = {i}" for i in range(7)) + "\n```\n"
+        for name in ("a", "b")
+    )
+    tmp = Path(tempfile.mkdtemp())
+    pages = [_write_named_md(tmp, name, page) for name in ("a.md", "b.md")]
+    with _with_md_files(*pages):
+        r = v.ValidationResult()
+        v.check_duplicated_blocks(r)
+    return _expect(
+        len(r.warnings) == 2 and "a.md:4 — b.md:4" in r.warnings[0]
+        and "a.md:14 — b.md:14" in r.warnings[1],
+        "duplication: both blocks reported, once each", f"{r.warnings}",
+    )
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 

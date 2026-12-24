@@ -1702,11 +1702,10 @@ def check_duplicated_blocks(results: ValidationResult):
     failure mode is cross-file drift, not in-file redundancy.
 
     Overlapping windows that describe the same duplicated block emit a
-    single warning: once we report a hit, the 5 normalized-line positions
-    it covers in each file are marked visited, and later windows that
-    overlap a visited position are skipped.
+    single warning: once we report a hit, the 5 lines it covers in each file
+    are marked visited, and later windows that overlap one are skipped.
     """
-    # {window_tuple: [(md_file_name, block_start, phys_offset, norm_idx), ...]}
+    # {window_tuple: [(md_file_name, lines of the file it covers), ...]}
     index = {}
     for md_file in collect_md_files():
         content = md_file.read_text()
@@ -1718,44 +1717,35 @@ def check_duplicated_blocks(results: ValidationResult):
                 continue
             for i in range(len(norm_lines) - DUPLICATION_WINDOW_SIZE + 1):
                 window = tuple(norm_lines[i : i + DUPLICATION_WINDOW_SIZE])
-                phys_line = block_start + phys_offsets[i]
-                index.setdefault(window, []).append(
-                    (md_file.name, phys_line, i, norm_lines[i : i + 3])
-                )
+                covered = [
+                    block_start + offset
+                    for offset in phys_offsets[i : i + DUPLICATION_WINDOW_SIZE]
+                ]
+                index.setdefault(window, []).append((md_file.name, covered))
 
-    reported_positions = set()  # (filename, norm_idx) — blocks overlap dedup
+    reported = set()  # (filename, line)
     any_dup = False
-    for hits in index.values():
+    for window, hits in index.items():
         # One entry per distinct file (first-seen wins; preserves ordering
         # from sorted collect_md_files()).
         seen_files = {}
-        for name, phys_line, norm_idx, first3 in hits:
-            if name not in seen_files:
-                seen_files[name] = (phys_line, norm_idx, first3)
+        for name, covered in hits:
+            seen_files.setdefault(name, covered)
         if len(seen_files) < 2:
             continue
 
-        # Skip if any file's hit overlaps an already-reported block.
-        already = False
-        for name, (_, norm_idx, _) in seen_files.items():
-            for j in range(norm_idx, norm_idx + DUPLICATION_WINDOW_SIZE):
-                if (name, j) in reported_positions:
-                    already = True
-                    break
-            if already:
-                break
-        if already:
+        positions = {
+            (name, line) for name, covered in seen_files.items() for line in covered
+        }
+        if positions & reported:
             continue
-
-        for name, (_, norm_idx, _) in seen_files.items():
-            for j in range(norm_idx, norm_idx + DUPLICATION_WINDOW_SIZE):
-                reported_positions.add((name, j))
+        reported |= positions
 
         items = sorted(seen_files.items())
         locations = " — ".join(
-            f"{name}:{phys_line}" for name, (phys_line, _, _) in items
+            f"{name}:{covered[0]}" for name, covered in items
         )
-        preview = " | ".join(items[0][1][2])
+        preview = " | ".join(window[:3])
         results.warn(
             f"duplication: {locations}: 5+ line code block appears in "
             f"{len(items)} files; first lines: {preview!r}"
