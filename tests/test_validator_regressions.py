@@ -3205,6 +3205,34 @@ def fixture_frontmatter_that_does_not_load(src_root):
     return ok
 
 
+def fixture_links_resolve_from_the_page_they_are_on(src_root):
+    """A link works only relative to its own page, as it does for a reader."""
+    tmp = Path(tempfile.mkdtemp()) / "references"
+    tmp.mkdir()
+    _write_named_md(tmp, "other.md", "# Other\n")
+    ok = True
+    for text, problem in [
+        ("[Other](references/other.md)", "broken link target"),
+        ("[Head](#in-code)\n\n```bash\n# in code\n```", "broken anchor"),
+        ("[Other](other.md)", None),
+        ("[`other.md`](other.md)", None),
+        ("[Up](../references/other.md)", None),
+        ("```python\nhandlers['a'](x)\n```", None),
+        ("Call `handlers['a'](x)`.", None),
+    ]:
+        with _with_patched_attr(v, "REFERENCES_DIR", tmp):
+            with _with_patched_attr(v, "SKILL_DIR", tmp.parent):
+                r = _run(
+                    v.check_markdown_links,
+                    _write_named_md(tmp, "page.md", f"# Page\n\n{text}\n"),
+                )
+        ok &= _expect(
+            any(problem in m for m in r.failed) if problem else not r.failed,
+            f"link: {text!r}", f"{r.failed}",
+        )
+    return ok
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 

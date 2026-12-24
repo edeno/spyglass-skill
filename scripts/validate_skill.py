@@ -1853,25 +1853,12 @@ def check_link_landing(results: ValidationResult):
     links, and links whose text reduces to stopwords are skipped.
     """
     for md_file in collect_md_files():
-        content = md_file.read_text()
-        for m in MD_LINK_PATTERN.finditer(content):
-            raw_text = m.group(1).strip()
-            target = m.group(2).strip()
-            if target.startswith(("http://", "https://", "mailto:")):
-                continue
-
+        for line_num, raw_text, target in _internal_links(md_file):
             path_part = target.split("#", 1)[0] if "#" in target else target
             if not path_part:  # pure anchor link — skip
                 continue
 
-            # Resolve target path (same logic as check_markdown_links)
-            if path_part.startswith("references/"):
-                target_file = SKILL_DIR / path_part
-            elif md_file.parent.name == "references":
-                target_file = REFERENCES_DIR / path_part
-            else:
-                target_file = md_file.parent / path_part
-
+            target_file = md_file.parent / path_part
             if not target_file.exists() or target_file.suffix != ".md":
                 continue  # broken link or non-markdown target; not our job
 
@@ -1888,7 +1875,6 @@ def check_link_landing(results: ValidationResult):
                 results.ok(f"link-landing: {md_file.name} -> {target}")
                 continue
 
-            line_num = content[: m.start()].count("\n") + 1
             shown = ", ".join(text_words[:5])
             results.warn(
                 f"{md_file.name}:{line_num}: link '{raw_text}' → {target}: "
@@ -2481,6 +2467,22 @@ def check_notebook_names(src_root, results: ValidationResult):
 # and should be caught by a separate link-checker if needed, not by the
 # offline AST validator.
 MD_LINK_PATTERN = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_CODE_SPAN_PATTERN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.DOTALL)
+
+
+def _internal_links(md_file):
+    """Yield ``(line, text, target)`` for each link to a file or heading.
+
+    ``x["a"](b)`` in a code block or a code span isn't a link, but a link's
+    text may itself be a code span.
+    """
+    prose = _strip_fenced_blocks(md_file.read_text())
+    masked = _CODE_SPAN_PATTERN.sub(lambda m: re.sub(r"[^\n]", "x", m[0]), prose)
+    for m in MD_LINK_PATTERN.finditer(masked):
+        target = m[2].strip()
+        if not target.startswith(("http://", "https://", "mailto:")):
+            line = masked[: m.start()].count("\n") + 1
+            yield line, prose[m.start(1) : m.end(1)].strip(), target
 
 
 def _slugify_heading(heading):
@@ -2513,7 +2515,7 @@ def check_markdown_links(results: ValidationResult):
     # Precompute anchors for each skill md file
     all_anchors = {}
     for md_file in collect_md_files():
-        content = md_file.read_text()
+        content = _strip_fenced_blocks(md_file.read_text())
         anchors = set()
         for line in content.split("\n"):
             stripped = line.lstrip("#").strip() if line.startswith("#") else ""
@@ -2522,12 +2524,7 @@ def check_markdown_links(results: ValidationResult):
         all_anchors[md_file.name] = anchors
 
     for md_file in collect_md_files():
-        content = md_file.read_text()
-        for m in MD_LINK_PATTERN.finditer(content):
-            target = m.group(2).strip()
-            if target.startswith(("http://", "https://", "mailto:")):
-                continue
-            line_num = content[: m.start()].count("\n") + 1
+        for line_num, _text, target in _internal_links(md_file):
             location = f"{md_file.name}:{line_num}"
 
             # Split `path#anchor` / `#anchor` / `path`
@@ -2536,15 +2533,8 @@ def check_markdown_links(results: ValidationResult):
             else:
                 path_part, anchor = target, None
 
-            # Resolve the target file (relative to the containing md)
             if path_part:
-                if path_part.startswith("references/"):
-                    target_file = SKILL_DIR / path_part
-                elif md_file.parent.name == "references":
-                    # Sibling file within references/
-                    target_file = REFERENCES_DIR / path_part
-                else:
-                    target_file = md_file.parent / path_part
+                target_file = md_file.parent / path_part
                 if not target_file.exists():
                     results.fail(
                         f"{location}: broken link target '{target}' "
