@@ -92,10 +92,4 @@ Prefer the Spyglass table methods. Import these packages directly only for work 
 | `deeplabcut` | Pose estimation | [position_dlc_v1_pipeline.md](position_dlc_v1_pipeline.md) |
 | `keypoint_moseq` | Behavioral syllables | [behavior_pipeline.md](behavior_pipeline.md) |
 
-Decoding results are `xarray` datasets. Posteriors have a stacked `state_bins` dimension:
-
-```python
-results = DecodingOutput.fetch_results(key)
-interval_0 = results.where(results.interval_labels == 0, drop=True)
-position_posterior = results.acausal_posterior.unstack("state_bins").sum("state")
-```
+Decoding results are `xarray` datasets. Their posterior mixes state and position in one `state_bins` dimension; to get position from it, see [decoding_pipeline.md](decoding_pipeline.md#results-structure-xarraydataset).
