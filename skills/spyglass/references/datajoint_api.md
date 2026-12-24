@@ -1,17 +1,15 @@
 # DataJoint & Spyglass API Reference
 
-DataJoint queries and Spyglass extensions — restrictions, joins, projections, headings, the `make()` / tri-part-make body shape, Spyglass-specific operators (`<<` / `>>`, `restrict_by`), and the field-ownership rules that gate restriction-attribute correctness.
+DataJoint queries and Spyglass extensions: restrictions, joins, projections, fetches, `make()` shapes, `<<` / `>>`, and the field-ownership rules that decide which table a filter belongs on.
 
 ## Contents
 
 - [DataJoint Core Operators](#datajoint-core-operators)
+- [Database reads vs. disk reads](#database-reads-vs-disk-reads)
 - [Computed Tables: `make()` and tri-part make](#computed-tables-make-and-tri-part-make)
 - [Spyglass-Specific Operators](#spyglass-specific-operators)
 - [Field Ownership](#field-ownership)
 - [Table Inspection Commands](#table-inspection-commands)
-- [NWB File Commands](#nwb-file-commands)
-- [DataFrame Commands](#dataframe-commands)
-- [Best Practices](#best-practices)
 
 ## DataJoint Core Operators
 
@@ -53,11 +51,11 @@ Combine tables on matching primary/foreign keys.
 # Simple join
 Session * Subject
 
-# With projection to avoid key conflicts
-(Session * Subject).proj(session_date='session_start_time')
+# When both sides share a secondary attribute, project it away on one side first
+A.proj('needed_field') * B
 ```
 
-**Footgun — dependent-attribute refusal.** `A * B` raises `DataJointError: Cannot join query expressions on dependent attribute '<name>'` when a shared attribute is secondary on *both* sides. Fires at query-build time, not at fetch. Most common Spyglass trigger: `SpikeSortingSelection * SpikeSortingRecordingSelection` (both carry `nwb_file_name` as secondary via different FK paths). Fix with `.proj(pk_or_kept_secondary)` on one side, or split into two restrictions. Full mechanism and worked example: [common_mistakes.md § 9](common_mistakes.md#9--refuses-to-join-on-a-dependent-attribute).
+`A * B` raises `DataJointError: Cannot join query expressions on dependent attribute '<name>'` when a shared attribute is secondary on both sides, as with `SpikeSortingSelection * SpikeSortingRecordingSelection` on `nwb_file_name`. The error comes when the query is built, not when it is fetched. Worked example: [A join is refused](cardinality_debugging.md#a-join-is-refused).
 
 ### Projection (`.proj()`)
 
@@ -100,60 +98,31 @@ names, times = (Session & key).fetch('nwb_file_name', 'session_start_time')
 # Fetch with limit
 (IntervalList & key).fetch('valid_times', limit=10)
 
-# Fetch single row (errors if not exactly one)
+# Fetch single row as a dict (errors if not exactly one)
 (Session & key).fetch1()
-
-# Fetch single row as dict
-(Session & key).fetch1(as_dict=True)
 
 # Fetch primary key only
 (Session & key).fetch('KEY')
 # Returns list of dicts with only primary key fields
 ```
 
-**Footgun — too-loose restriction.** `fetch1()` (and universal wrappers like `merge_get_part` and `fetch1_dataframe`) raises `DataJointError: expected one row, got N` when the restriction matches multiple rows. The decoding-only `DecodingOutput.fetch_results` is **NOT** a `fetch1()` wrapper — it routes through `merge_restrict_class` (`utils/dj_merge_tables.py:770`), which raises a different error shape: `ValueError: Ambiguous entry. Data has mult rows in parent: ...` when the restriction matches multiple parent rows. Same diagnostic outcome (under-specified key), distinct error class — pattern-match on `ValueError` for the decoding case. The usual cause is under-specifying the key: `{"nwb_file_name": nwb_file}` alone typically matches every interval, every parameter set, and every pipeline version for that session. `fetch_nwb()` is a SEPARATE footgun — it silently returns a list across all matching rows, so `[0]`-indexing on an under-specified restriction quietly picks an arbitrary row instead of raising. Fix for all shapes: include enough primary-key fields to pick exactly one row. When unsure what fields exist, print the loose-restriction result first and use it to build a fully-specified key:
+A restriction that matches more or fewer rows than expected fails differently in each method:
+
+| Call | Under-specified key gives |
+| --- | --- |
+| `fetch1()` | `DataJointError` unless exactly one row matches |
+| `fetch1_dataframe()` | An error on several rows; the class varies by table |
+| `merge_get_part()` | `ValueError` only if several *sources* match; several rows in one source are returned |
+| `DecodingOutput.fetch_results()` | `ValueError: Ambiguous entry` |
+| `fetch_nwb()` | No error. Returns every match, so `[0]` picks an arbitrary row |
+
+`{"nwb_file_name": f}` alone usually matches every interval and parameter set for the session. Print the loose relation, read off the primary-key fields that differ, and add them:
 
 ```python
-# Discover
-(SomeTable & {"nwb_file_name": nwb_file})   # shows all matching rows
-# Specify (include every primary-key field needed for uniqueness)
+SomeTable & {"nwb_file_name": nwb_file}          # discover
 key = {"nwb_file_name": nwb_file, "interval_list_name": "02_r1",
-       "trodes_pos_params_name": "default"}
+       "trodes_pos_params_name": "default"}      # specify
 ```
-
-### DB reads vs. disk reads — know which one you're doing
-
-Spyglass fetch methods split into two categories. Plain DataJoint fetches read metadata from the MySQL DataJoint tables; Spyglass's NWB-aware fetches additionally read files from disk (AnalysisNwbfile in the filestore, `.nc` files for decoding outputs, sometimes Kachery/DANDI pulls). This matters for performance, failure modes, and debugging.
-
-**DB-only reads** (SQL rows from MySQL — fast, ~ms, fail only on connection/cardinality):
-
-- `.fetch()` / `.fetch1()` / `.fetch(as_dict=True)` — returns table rows
-- `.fetch('KEY')` — primary-key dicts only
-- `.fetch('some_attr')` — a single attribute column
-- Restrictions and joins (`&`, `*`, `proj`, `aggr`) — build query, no I/O until you fetch
-
-Use these freely when exploring or finding the right `merge_id`. They are what the inspect phase of merge-table workflows (see SKILL.md) should rely on.
-
-**Disk reads** (opens a file; slower, variable latency; can fail independently of the DB):
-
-- `.fetch_nwb()` — loads an NWB object from the filestore. `SpyglassMixin.fetch_nwb` calls `_download_missing_files` internally (`src/spyglass/utils/mixins/fetch.py:330`), so it will trigger Kachery/DANDI pulls if the file isn't local.
-- `.fetch1_dataframe()` — loads a DataFrame from an AnalysisNwbfile. Defined on many tables that store time series, including the `PositionOutput`, `LFPOutput`, and `LinearizedPositionOutput` merge tables and V1 tables like `LFPV1`, `LFPBandV1`, `TrodesPosV1`, `RippleTimesV1`. **Not** on `SpikeSortingOutput` or `DecodingOutput` — those use different data-loading paths.
-- `DecodingOutput.fetch_results(key)` — loads an xarray Dataset from an `.nc` file on disk (`src/spyglass/decoding/decoding_merge.py:74`). Decoding-only.
-- `DecodingOutput.fetch_model(key)` — loads the trained decoder model from disk (`src/spyglass/decoding/decoding_merge.py:79`). Decoding-only.
-
-**File-backed data retrieval — prefer accessors over manual paths.** For *retrieving* file-backed data, use the Spyglass accessors above; they split into two families with different resolution paths:
-
-- **`fetch_nwb` / `fetch1_dataframe`** resolve via `Nwbfile` / `AnalysisNwbfile`, get the per-table path-resolver function, and call `_download_missing_files` before loading (`utils/mixins/fetch.py:330`) — so they handle Kachery/DANDI pulls when the file isn't local. Manual `$SPYGLASS_BASE_DIR/...` construction skips that fetch path and breaks on any non-local file.
-- **Decoding `DecodingOutput.fetch_results` / `fetch_model`** dispatch through the merge to the source decoding class (`ClusterlessDecodingV1` / `SortedSpikesDecodingV1`). Each source class declares `results_path` and `classifier_path` as `filepath@analysis` columns (`decoding/v1/clusterless.py:99-100`, `decoding/v1/sorted_spikes.py:65-66`); `fetch_results` reads `results_path` and calls the detector's `load_results(...)` (`clusterless.py:468`, `sorted_spikes.py:411`); `fetch_model` reads `classifier_path` and calls `load_model(...)` (`clusterless.py:472`, `sorted_spikes.py:415`). They do *not* route through `(Analysis)Nwbfile` or `_download_missing_files`. Still prefer the accessor over manual path construction, but don't expect Kachery/DANDI download semantics — if the `.nc` / `.pkl` file is missing, you'll get `FileNotFoundError`, not a remote pull.
-
-Inspect the *recorded* path source only for file-management / debugging tasks (cleanup, export, missing-file diagnostics, admin work): raw NWBs via `Nwbfile.nwb_file_abs_path` and `Nwbfile.get_abs_path()` (`common/common_nwbfile.py:86`); analysis files via `AnalysisNwbfile.get_abs_path(analysis_file_name)`; decoding outputs via the `filepath@analysis` attribute on the row. Don't reconstruct paths from base-dir conventions unless the question is explicitly about path conventions or the normal accessor failed.
-
-Implications for writing Spyglass code:
-
-1. **Confirm cardinality before committing to a disk fetch.** The cardinality check (see `len(rel)` pattern above) is cheap — it's a DB read. A wrong-key `fetch1_dataframe()` wastes disk I/O *and* raises after the slow operation.
-2. **Different failure modes.** A `fetch1_dataframe()` can raise `FileNotFoundError` or time out on Kachery even when the table row exists and the restriction is correct — that means the file wasn't synced, not that the query is wrong. Don't debug the restriction; check the filestore.
-3. **Prefer one disk fetch over many.** `for k in keys: (T & k).fetch_nwb()` hits the filestore N times. If you need all of them, look for a pipeline-specific batched accessor before rolling your own; HDF5 read concurrency across files generally works but within a single file requires care.
-4. **`fetch_nwb()` returns a list of dicts.** Each dict carries the row's fetched fields plus the loaded NWB object(s) keyed by attribute name (`utils/mixins/fetch.py:284, 319`); a single-row restriction still returns a 1-element list — index `[0]` and read the NWB by key (e.g. `nwb_objs[0]["lfp"]`). Separate gotcha from the disk-vs-DB distinction; also covered in SKILL.md Common Mistake #4.
 
 ### Aggregation (`.aggr()`)
 
@@ -191,13 +160,34 @@ files = Session & [
 ]
 ```
 
+## Database reads vs. disk reads
+
+`fetch`, `fetch1`, restrictions and joins touch only MySQL. They are cheap, so use them to find the right key. These methods also open files, so they are slower and can fail when the query is correct:
+
+| Method | Reads | If the file is not local |
+| --- | --- | --- |
+| `fetch_nwb()`, `fetch1_dataframe()`, `fetch_pynapple()` | NWB files | Tries the configured remote sources, then fails |
+| `DecodingOutput.fetch_results(key)`, `.fetch_model(key)` | netCDF result, pickled model | Fails; no remote source is tried |
+
+- **Check cardinality before a disk read.** `len(rel)` is a database read.
+- **`FileNotFoundError` with an existing row** means the file is missing here, not that the restriction is wrong.
+- **Prefer these accessors over building paths** from `$SPYGLASS_BASE_DIR`. They use the recorded location and handle remote files. For file management or debugging, ask for the path: `Nwbfile.get_abs_path(name)` or `AnalysisNwbfile.get_abs_path(name)`.
+
+```python
+rel = LFPV1 & key
+if len(rel) != 1:
+    raise ValueError(f"key matched {len(rel)} rows")
+lfp = rel.fetch_nwb()[0]["lfp"]        # list of dicts, one per row
+```
+
+`fetch_nwb()` works only on NWB-backed tables; details are in [spyglassmixin_methods.md](spyglassmixin_methods.md#nwb-data-access). To load through a merge master, resolve one `merge_id` first: [merge_methods.md](merge_methods.md#resolve-guard-load).
+
 ## Computed Tables: `make()` and tri-part make
 
 `dj.Computed` tables populate by defining either:
 
-**Single-method `make(self, key)`** — one monolithic method that fetches upstream data, computes, and inserts, all inside one transaction. This is the classic DataJoint pattern.
-
-**Tri-part `make` — `make_fetch` + `make_compute` + `make_insert`** — DataJoint's newer split-phase pattern. See `autopopulate.py` `make()` docstring in the `datajoint` package for the canonical description. The three methods run in sequence:
+- **`make(self, key)`**: one method fetches, computes and inserts inside one transaction.
+- **`make_fetch` + `make_compute` + `make_insert`** (tri-part): run in sequence, with the compute step outside any transaction.
 
 ```python
 class MyComputedTable(SpyglassMixin, dj.Computed):
@@ -218,78 +208,31 @@ class MyComputedTable(SpyglassMixin, dj.Computed):
         self.insert1({**key, "result": result})
 ```
 
-**Why the split exists.** Long computations shouldn't hold a DB transaction open — the split lets DataJoint release the DB between `make_fetch` (which reads under a snapshot) and `make_insert` (which writes under its own transaction), with `make_compute` running outside any transaction. Before writing, DataJoint re-runs `make_fetch` and checks the result is unchanged — catching cases where an upstream row was deleted/repopulated mid-compute.
+Long computations should not hold a transaction open, which is what the split avoids. Before inserting, DataJoint runs `make_fetch` again and stops if the inputs changed, so `make_fetch` must return the same values each time.
 
-**Which pattern a given Spyglass table uses.** Most v1 tables (e.g., `LFPV1`, `TrodesPosV1`, `SortedSpikesDecodingV1`) still use single-method `make()`. Newer tables with expensive pure-compute stages — e.g., `ClusterlessDecodingV1` — use tri-part make. Check the class body: if you see `make_fetch`/`make_compute`/`make_insert`, it's tri-part; the class doesn't define its own monolithic `make()` (DataJoint's inherited `AutoPopulate.make` orchestrates the three phases — `datajoint/autopopulate.py:96, 399`), so when reasoning about behavior or stack traces, inspect the three phase methods on the class instead of looking for a single `make()` body.
+To see which form a table uses, look for `make_fetch` in its class body. `LFPV1` and `TrodesPosV1` use one `make()`; `ClusterlessDecodingV1` and v1 `SpikeSorting` are tri-part. In a tri-part failure, the phase that raised tells you where to look:
 
-**Consequence for debugging.** When tracing a populate failure inside a tri-part-make table, identify which of the three phases raised:
+- `make_fetch`: missing or mismatched upstream rows ([populate_debugging.md](populate_debugging.md#one-key-fails)).
+- `make_compute`: the computation itself; the database is not involved.
+- `make_insert`: schema mismatch, foreign key, or inputs changed during the run.
 
-- Error in `make_fetch` → upstream data issue (missing row, interval mismatch — Signature F in [runtime_debugging.md](runtime_debugging.md)).
-- Error in `make_compute` → bug in the pure function (no DB state matters).
-- Error in `make_insert` → schema mismatch, FK violation, or concurrent modification caught by the re-fetch check.
-
-**Consequence for authoring.** If your custom Computed table has a heavy pure-compute step (GPU inference, large numerical work), prefer tri-part — you'll avoid holding a DB transaction for the duration. See [custom_pipeline_authoring.md](custom_pipeline_authoring.md).
+For a custom table with heavy computation, prefer tri-part. See [custom_pipeline_authoring.md](custom_pipeline_authoring.md).
 
 ## Spyglass-Specific Operators
 
-These graph-search helpers are useful for interactive exploration. They are
-not the preferred way to build production keys for merge masters: for
-`PositionOutput`, `LFPOutput`, `SpikeSortingOutput`, `DecodingOutput`, etc.,
-prefer `merge_restrict(...)` / `merge_get_part(...)` when the next step is
-`fetch1`, `populate`, deletion, or generated code.
-
-### Upstream Restriction (`<<`)
-
-Restrict by ancestor attribute — searches **up** the dependency chain. Use when the field you want to filter on belongs to a table upstream of the current table.
+`T() << r` filters by a field on an upstream table and `T() >> r` by a field on a downstream table. `T().restrict_by(r, direction="up")` is the explicit form.
 
 ```python
-# Exploratory: find all PositionOutput entries for a specific session.
-# For copyable merge-table code, prefer PositionOutput.merge_restrict(...).
 PositionOutput() << "nwb_file_name = 'j1620210710_.nwb'"
-
-# Exploratory: find all SpikeSortingOutput entries for a subject.
-# For copyable merge-table code, prefer SpikeSortingOutput.merge_restrict(...).
 SpikeSortingOutput() << "subject_id = 'J16'"
+Session() >> 'trodes_pos_params_name = "default"'
 ```
 
-### Downstream Restriction (`>>`)
-
-Restrict by descendant attribute — searches **down** the dependency chain. Use when the field belongs to a table downstream of the current table.
-
-```python
-# Find sessions that have specific position parameters
-Session() >> 'trodes_pos_params_name="default"'
-
-# Find sessions that have decoding results. `DecodingParameters`
-# ships defaults at module-import time keyed on
-# f"<shape>_<source>_{non_local_detector_version}"
-# (e.g. "contfrag_clusterless_v1.2.0"; see decoding/v1/core.py:48).
-# There is no "default_decoding" row — pick a real param-name
-# value (or use a LIKE pattern) for this restriction.
-Session() >> 'decoding_param_name LIKE "contfrag_clusterless%"'
-```
-
-### Explicit Restriction (`.restrict_by()`)
-
-Same as `<<`/`>>` but with explicit direction parameter.
-
-```python
-# Upstream (equivalent to <<; exploratory on merge masters)
-PositionOutput().restrict_by(
-    "nwb_file_name = 'j1620210710_.nwb'",
-    direction="up"
-)
-
-# Downstream (equivalent to >>)
-Session().restrict_by(
-    'trodes_pos_params_name="default"',
-    direction="down"
-)
-```
+They search the dependency graph for a table that has the field, so use them to explore. For keys that go into `fetch1`, `populate` or a delete, use an explicit join, or for merge tables the [resolve, guard, load recipe](merge_methods.md#resolve-guard-load). `merge_restrict` is not a drop-in replacement: it accepts only [fields on the part tables](merge_methods.md#fields-you-can-restrict-by-per-source), so it cannot filter by `subject_id`.
 
 ## Field Ownership
 
-DataJoint queries depend on attributes living where you think they live. **Reused names** — `nwb_file_name`, `interval_list_name`, `merge_id`, `electrode_id`, `recording_id` — are introduced on many tables via different paths. Before writing a join or restriction, trace every attribute used as a join key or in a restriction dict back to the table whose heading actually exposes it.
+DataJoint queries depend on attributes living where you think they live. **Reused names** — `nwb_file_name`, `interval_list_name`, `merge_id`, `electrode_id`, `recording_id` — are introduced on many tables via different paths. A filter on the wrong one runs cleanly and returns the wrong rows, so trace every field in a join or restriction back to a table whose heading exposes it.
 
 ### What FK inheritance actually propagates
 
@@ -301,152 +244,71 @@ A candidate restriction field for a downstream table falls into one of:
 2. A secondary attribute the downstream table introduced itself — declared directly, or parent PK fields introduced as secondary attributes by an `-> Other` FK below the `---` divider.
 3. Not exposed on the downstream heading at all — present only on an upstream / selection table.
 
-The third case is the canonical trap. When the field is only on a selection or upstream table, restrict *that* table first and project its primary key into the downstream restriction. The naive shape `Downstream & {"that_field": ...}` is worse than an error: DataJoint **silently drops** unknown dict-restriction keys (the dict-form behavior is consistent across `db_graph.py:1898`, `common_mistakes.md`, `feedback_loops.md`, and `runtime_debugging.md`), so the restriction reduces to no-op and `Downstream & {...}` returns the full table. (SQL-string restrictions like `Downstream & "that_field = 'x'"` *do* raise, because MySQL parses the column name; the silent-drop trap is specific to dict form.) Either way, the right move is to restrict the upstream table that owns the field.
+The third case is the trap. DataJoint ignores unknown keys in a dict restriction, so `Downstream & {"that_field": ...}` returns the full table. (A SQL string raises instead, because the column is parsed.) Restrict the table that owns the field and project its primary key into the downstream restriction:
 
 ```python
-# Wrong shape: assumes the field is on `MyComputed`'s heading. When the
-#              field is only exposed on `MySelection`, DataJoint silently
-#              drops the dict key and returns an unrestricted or
-#              under-restricted relation — the agent ships an answer
-#              that runs cleanly but returns the wrong (often whole-table)
-#              row set.
+# ❌ interval_list_name is only on MySelection: the filter is ignored
 populated = MyComputed & {"interval_list_name": "02_r1"}
 
-# Right shape: restrict the selection (where the field is exposed) and
-#              project its PK forward into the downstream.
+# ✅ restrict the owner, then project its primary key
 populated = MyComputed & (
     MySelection & {"interval_list_name": "02_r1"}
 ).proj()
 ```
 
-### Sub-restriction vs. natural-join restriction
+### Preserve scope through the final query
 
-Two shapes both work for "downstream rows whose upstream-secondary-attribute matches X":
+Carry each requested condition to the final result: session, interval, anatomical region, parameter set, and completion status are separate constraints. A selection row only records configuration; restrict by the computed table when the user asks for completed analyses.
+
+Projection must retain the attributes needed by the *next* restriction or join. Bare `.proj()` keeps primary-key fields only. That works for the selection-to-computed restriction above, but can discard a secondary field needed to identify sessions afterward:
 
 ```python
-# Sub-restriction (canonical): explicit; only one source for `that_field`.
-MyComputed & (MySelection & {"that_field": "x"}).proj()
+# Generic schema: MySelection has analysis_id as its PK and
+# nwb_file_name + interval_list_name as secondary attributes.
+# MyComputed inherits analysis_id from MySelection.
+completed_selections = (
+    MySelection & {"interval_list_name": interval_name}
+) & MyComputed
 
-# 2-table natural join with restriction: also works for two tables.
-MyComputed * MySelection & {"that_field": "x"}
+# Keep the session field explicitly when restricting Session.
+sessions = Session & completed_selections.proj("nwb_file_name")
 ```
 
-**Prefer the sub-restriction.** The natural-join form works fine for two tables, but with 3+ tables in a `*` chain where the same secondary attribute is exposed on multiple sides (common with PK-renamed FKs), DataJoint raises `DataJointError: Ambiguous attribute`, and the failure mode is non-obvious. The sub-restriction shape names the source table once and avoids the trap by construction. Make the sub-restriction the default for "filter by upstream-secondary-attribute" queries; reserve `*` for cases where you actually need columns from multiple tables in the result.
+Here, `completed_selections.proj()` alone would lose `nwb_file_name`. With no shared attributes, a restriction by a nonempty relation keeps every row on the left. A query running without error is therefore insufficient evidence that it preserves the intended scope.
 
-### Two failure shapes this guards against
+### Sub-restriction vs. join
 
-1. **Field not on the downstream heading.** The agent writes a restriction referencing a field that's only exposed upstream. Dict restriction silently no-ops (the unknown key is dropped, so the restriction reduces to the full table); SQL-string restriction (`& "that_field = 'x'"`) may error at query-build time when MySQL parses the column name.
-2. **Right name, wrong table.** Reused names introduced independently on multiple tables. Restricting the wrong one runs cleanly but returns the wrong rows.
+To filter by a field on another table, use the sub-restriction above. It names the owning table once. `MyComputed * MySelection & {"that_field": "x"}` also works for two tables, but longer `*` chains tend to fail on shared secondary attributes.
+
+Use `*` when you need columns from several tables, or to intersect them: `set((A * B).fetch("shared_key"))` gives the entities present in both.
 
 ### How to verify
 
-If you can't cite where a field is exposed, treat the query as a hypothesis. Three verification paths:
-
-- `code_graph.py describe <Table>` — shows the table's PK / secondary attributes / FKs from source.
-- Source-read the table's `definition` block — declarations and `-> Other` FK rows, with the `---` divider separating PK from secondary attrs.
-- `Table.heading` (against a live DB) — shows the downstream table's exposed attributes (its own fields plus PK-inherited fields from upstream FKs). Don't confuse "appears in the upstream table's source" with "appears on the downstream table's heading" — only PK fields propagate down.
+If you cannot say where a field is exposed, treat the query as a hypothesis. Check `Table.heading` in a live session, or read the declared fields from source:
 
 ```bash
-python skills/spyglass/scripts/code_graph.py describe <Table> --json
+python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" describe <Table> --json
 ```
 
-Use this before answering "can I restrict X by field Y?" or "which table owns field Y?". If the field is secondary on an upstream table, restrict that owner table first and pass the resulting relation into the downstream table; do not place the secondary field directly on a table that only inherits the owner's PK.
+An `-> Other` line contributes only the primary-key fields of `Other`.
 
 ## Table Inspection Commands
 
-For LLM answers, prefer the bundled scripts when they can answer the
-question: `code_graph.py describe/path/find-method` for source facts, and
-`db_graph.py describe/find-instance/path` for runtime headings, counts,
-rows, and DB adjacency. Use the interactive DataJoint forms below inside
-the user's Python session or when a script cannot see the needed context.
-
 ```python
-# View schema definition with primary/foreign keys
-Table.describe()
-
-# View all columns as heading object
-Table.heading
-
-# View column names
+Table.describe()                    # definition, with keys
+Table.heading                       # all columns
 Table.heading.names
-Table.heading.primary_key
 Table.heading.secondary_attributes
+Table.primary_key
 
-# View parent/child relationships
-Table.parents()
-Table.children()
+Table.parts()                       # part table names; Table.PartName for one
+Table.parents(); Table.children()   # direct neighbors
+Table.ancestors(); Table.descendants()   # full transitive walk
 
-# Full transitive walk (every upstream prerequisite / downstream consumer).
-# Both return table NAMES by default (`datajoint/table.py:220`); pass
-# `as_objects=True` for FreeTable objects you can introspect, but they
-# are NOT a restrictable relation — `Table.descendants() & {key: ...}`
-# silently does the wrong thing. Loop over `as_objects=True` and
-# restrict each table individually, or use `db_graph.py path`.
-Table.ancestors()    # all tables this one depends on, recursively
-Table.descendants()  # all tables that depend on this one, recursively
-
-# Find common keys between tables
-set(Table1.heading.names) & set(Table2.heading.names)
-
-# Check table size
+set(Table1.heading.names) & set(Table2.heading.names)   # shared fields
 len(Table & restriction)
 ```
 
-## NWB File Commands
+`parts`, `parents`, `children`, `ancestors` and `descendants` return table names, and only for schemas that are loaded: call `Table().load_shared_schemas()` first, or an incomplete list looks complete. Pass `as_objects=True` for tables you can query, and restrict each one in a loop; the returned list itself cannot be restricted with `&`.
 
-### Fetch NWB Objects (`.fetch_nwb()`)
-
-Inherited via `SpyglassMixin` (from `FetchMixin`), but only resolves on **NWB-backed tables** — those that FK to `Nwbfile` / `AnalysisNwbfile` or set `_nwb_table = ...`. Calling it on a table without that FK (selection / parameter / interval / config tables) raises `NotImplementedError` from `FetchMixin._nwb_table_tuple`. Loads NWB data objects when available.
-
-**Exception — decoding tables.** `ClusterlessDecodingV1` (and the SortedSpikes decoding equivalents) store results as xarray netCDF (`.nc`) + a pickled classifier, not NWB. They expose dedicated `fetch_results()` / `fetch_model()` / `fetch_environments()` methods instead of `fetch_nwb()`. See `decoding/v1/clusterless.py:99` (results_path declaration) and the `fetch_results` method nearby.
-
-```python
-# Fetch NWB objects for a table entry (NWB-backed: LFPV1, TrodesPosV1, Raw, ...).
-# `fetch_nwb()` returns a list and does not enforce one-row cardinality.
-rel = LFPV1 & key
-n_rows = len(rel)
-if n_rows != 1:
-    raise ValueError(f"key matched {n_rows} rows; tighten before fetch_nwb")
-nwb_objs = rel.fetch_nwb()
-
-# Access data from NWB object
-lfp_data = nwb_objs[0]['lfp']
-```
-
-### Fetch as Pynapple (`.fetch_pynapple()`)
-
-Same NWB-backed-table gate as `fetch_nwb()`: resolves only on tables with an (Analysis)Nwbfile FK or `_nwb_table` attribute. Converts NWB data to pynapple objects for time series analysis.
-
-```python
-pynapple_obj = (Table & key).fetch_pynapple()
-```
-
-## DataFrame Commands
-
-### Basic DataFrame (`.fetch1_dataframe()`)
-
-Fetch a single entry as pandas DataFrame. Available on merge tables and computed tables that store time series.
-
-```python
-position_df = (PositionOutput & merge_key).fetch1_dataframe()
-lfp_df = (LFPOutput & merge_key).fetch1_dataframe()
-```
-
-### Pose DataFrame (`.fetch_pose_dataframe()`)
-
-Fetch pose keypoint data as DataFrame (position pipeline only).
-
-```python
-# All bodyparts (only works for DLC/imported pose sources)
-pose_df = (PositionOutput & merge_key).fetch_pose_dataframe()
-```
-
-## Best Practices
-
-1. **Preview large queries safely**: Use `limit=` for preview fetches; use real restrictions for analysis logic
-2. **Use evidence before code**: For source facts, run `code_graph.py`; for runtime headings, row counts, merge IDs, or custom tables, run `db_graph.py`. For merge discovery, start with friendly keys like `nwb_file_name`, then resolve candidate `merge_id` values with merge-aware helpers.
-3. **Preview before fetching**: Use `.fetch(limit=1)` or `.merge_view()` to check structure
-4. **Check table relationships**: Use `.describe()`, `.parents()`, `.children()` when joining
-5. **Prefer DataJoint over SQL**: Use restriction operators instead of raw SQL queries
-6. **Use `as_dict=True`**: When you need to inspect key structure
-7. **Use `fetch('KEY')`**: To get only primary key fields for downstream use
+For multi-hop foreign-key paths, use the bundled scripts: `python "$SPYGLASS_SKILL_DIR/scripts/code_graph.py" path --to A B` for source, or `python "$SPYGLASS_SKILL_DIR/scripts/db_graph.py" path --to A B` for the connected database.

@@ -1,161 +1,155 @@
 <!-- pipeline-version: v1 -->
 # MoSeq Pipeline
 
-Behavioral analysis: group keypoint pose data, train a motion-sequencing (MoSeq) model, then apply it to convert pose trajectories into behavioral syllables.
-
-**Adjacent files.** For creating the pose / DLC input rows that feed `PoseGroup`, see [position_dlc_v1_pipeline.md](position_dlc_v1_pipeline.md). For the reusable master + part group-table pattern behind `PoseGroup`, see [group_tables.md](group_tables.md). For install extras (the `[moseq-cpu]` / `[moseq-gpu]` extras and the `keypoint_moseq` dependency), see [setup_install.md](setup_install.md) and [dependencies.md](dependencies.md).
+Groups body part poses, trains a motion-sequencing (MoSeq) model on them, then
+uses the model to label behavioral syllables. To make the pose rows, see
+[position_dlc_v1_pipeline.md](position_dlc_v1_pipeline.md). For how group tables
+work, see [group_tables.md](group_tables.md).
 
 ## Contents
 
 - [Overview](#overview)
 - [Pipeline Flow](#pipeline-flow)
-- [Key Tables](#key-tables)
 - [Example](#example)
+- [Key Tables](#key-tables)
 - [Dependency: keypoint_moseq](#dependency-keypoint_moseq)
 
 ## Overview
 
-```python
-from spyglass.behavior.v1.core import PoseGroup
-from spyglass.behavior.v1.moseq import (
-    MoseqModel, MoseqModelParams, MoseqModelSelection,
-    MoseqSyllable, MoseqSyllableSelection,
-)
-```
+There are two phases, always in this order: **train** a model on a group of poses,
+then **apply** it to one pose entry, which can be in or outside the training set.
 
-MoSeq is an **optional dependency** — install with `pip install 'spyglass-neuro[moseq-cpu]'` or `'spyglass-neuro[moseq-gpu]'` (quote the extras spec; zsh globs unquoted square brackets). Without it, imports from `spyglass.behavior.v1.moseq` fail with `ModuleNotFoundError: keypoint_moseq`. `PoseGroup` itself lives in `spyglass.behavior.v1.core` and does not require `keypoint_moseq`.
-
-The pipeline has two phases that are always run in order: **train** a model on a pose group, then **apply** the trained model to pose data (which may be inside or outside the training set).
+The pose source must provide both `fetch_pose_dataframe()` and
+`fetch_video_path()`. Of the `PositionOutput` sources, only `DLCPosV1` does.
+`TrodesPosV1` and `CommonPos` have no pose, and `ImportedPose` has no video path.
 
 ## Pipeline Flow
 
 ```text
-PositionOutput (merge — pose + video-path sources only: DLCPosV1, or
-custom/source parts that implement BOTH fetch_pose_dataframe AND
-fetch_video_path. ImportedPose has pose data but no fetch_video_path
-in current source (position/v1/imported_pose.py:18-110), so
-PoseGroup.fetch_pose_datasets / MoSeq helpers will fail on it unless
-a custom source supplies video-path support. NOT TrodesPosV1,
-CommonPos, or IntervalPositionInfo — their fetch_pose_dataframe raises
-NotImplementedError (common_position.py:543,
-position/v1/position_trodes_position.py:274)) ──┐
-                                             │
-                                             ▼
-                    PoseGroup  ◄──── PoseGroup.Pose — one row per video/merge_id
-                         │
-                         │              MoseqModelParams (kappa, skeleton, num_epochs, ...)
-                         ▼                            │
-                    MoseqModelSelection ◄─────────────┘
-                         │
-                         ▼
-                    MoseqModel (trained model — Computed)
-                         │
-                         ▼
-                    MoseqSyllableSelection ◄── PositionOutput (pose to label)
-                         │
-                         ▼
-                    MoseqSyllable (per-frame syllables + centroid + heading)
+PositionOutput.DLCPosV1 → PoseGroup (+ PoseGroup.Pose, one row per merge_id)
+                              ↓
+MoseqModelParams ───→ MoseqModelSelection → MoseqModel (training)
+                                                ↓
+PositionOutput (pose to label) ──→ MoseqSyllableSelection → MoseqSyllable
 ```
-
-## Key Tables
-
-**PoseGroup** (Manual) — `behavior/v1/core.py:16`
-
-- Key: `pose_group_name` only — **PoseGroup is global, not session-scoped** (`core.py:19-23`). The same `pose_group_name` cannot coexist for two different datasets; pick names that won't collide across sessions / cohorts (e.g. `subjectA_run1_v1`).
-- Part table: `PoseGroup.Pose` — one row per `PositionOutput` merge entry joined in (via `pose_merge_id`).
-- Helpers: `create_group(group_name, merge_ids, bodyparts)` inserts master + part rows in one call. **Not append-like**: if `pose_group_name` already exists, the helper warns and returns *before* inserting any part rows (`core.py:51`). To add new merge_ids to an existing group, pick a new group name or delete the existing master + parts first. `fetch_pose_datasets(key, format_for_moseq=True)` returns a **tuple `(coordinates, confidences)`** — both are arrays keyed by video, NOT a dict (`core.py:101, 164`); `fetch_video_paths(key)` returns the videos for grid-movie generation.
-
-**MoseqModelParams** (Lookup) — `moseq.py`
-
-- Key: `model_params_name` (note: not `moseq_model_params_name`).
-- Payload: `model_params` blob. Relevant keys: `skeleton`, `kappa` (syllable-length prior, usually needs dataset-specific tuning), `num_ar_iters`, `num_epochs`, `anterior_bodyparts`, `posterior_bodyparts`, `target_variance` (PC selection). To extend training from an existing model, use `MoseqModelParams().make_training_extension_params(model_key, num_epochs=...)` — it clones the params and sets `initial_model` so `MoseqModel.populate` resumes rather than starts over.
-
-**MoseqModelSelection** (Manual) — pairs one `PoseGroup` with one `MoseqModelParams`.
-
-**MoseqModel** (Computed) — trains the model. Inherits the combined key of Selection. Post-populate helpers on the restricted table: `fetch_model(key)` returns the trained model dict; `analyze_pca()`, `generate_trajectory_plots()`, `generate_grid_movies(output_dir=...)` produce diagnostic plots/videos.
-
-**MoseqSyllableSelection** (Manual) — pairs one trained `MoseqModel` with a single `PositionOutput` merge entry (`pose_merge_id`) to label; sets `num_iters` (default 500). Validates on insert that every bodypart the model was trained on exists in the target pose dataframe — missing bodyparts raise `ValueError`.
-
-**MoseqSyllable** (Computed) — applies the trained model. Output accessible via `fetch1_dataframe()`: per-frame `syllable`, `centroid x/y[/z]`, `heading`, and optional latent-state columns.
 
 ## Example
 
-Canonical flow mirrors `60_MoSeq.ipynb`. Two phases, explicit; `skip_duplicates=True` on manual inserts is standard for this pipeline because re-running the tutorial is common.
+Tutorial: `60_MoSeq.ipynb`.
 
 ```python
-from spyglass.position.position_merge import PositionOutput
+from spyglass.position import PositionOutput
 from spyglass.behavior.v1.core import PoseGroup
 from spyglass.behavior.v1.moseq import (
     MoseqModel, MoseqModelParams, MoseqModelSelection,
     MoseqSyllable, MoseqSyllableSelection,
 )
 
-# --- Phase 1: train ----------------------------------------------------------
+# --- Train ---
 
-# 1. Discover the DLC pose entry you want to train on
-pose_key = {
-    "nwb_file_name": "SC100020230912_.nwb",
-    "epoch": 9,
-    "video_file_num": 14,
-    "project_name": "sideHomeOfficial",
-    "dlc_model_name": "sideHomeOfficial_tutorial_00",
-    "dlc_model_params_name": "default",
-    "task_mode": "trigger",
+# 1. The DLC pose to train on. The full DLC key also has cohort, centroid and
+#    orientation fields, so a video + model key can match several rows.
+candidates = PositionOutput.DLCPosV1 & {
+    "nwb_file_name": nwb_file, "epoch": epoch, "dlc_model_name": dlc_model_name,
 }
-merge_key = (PositionOutput.DLCPosV1 & pose_key).fetch1("KEY")
-merge_ids = [merge_key["merge_id"]]   # extend this list to train across epochs
+if len(candidates) != 1:
+    raise ValueError(f"need one DLC entry, got {len(candidates)}:\n{candidates}")
+pose_merge_id = candidates.fetch1("merge_id")
 
-# 2. Group the pose data with an explicit bodypart list
-PoseGroup().create_group(
-    group_name="tutorial_group",
-    merge_ids=merge_ids,
-    bodyparts=["forelimbL", "forelimbR", "nose",
-               "spine1", "spine3", "spine5", "tailBase"],
-)
+# 2. Group. Group names are global, not per session, so make them specific.
+#    List the body parts explicitly: MoseqSyllableSelection raises TypeError on None.
+bodyparts = ["nose", "forelimbL", "forelimbR",
+             "spine1", "spine3", "spine5", "tailBase"]
+group_key = {"pose_group_name": "ratA_run1_v1"}
+pose_merge_ids = [pose_merge_id]        # add more to train across epochs
+if not (PoseGroup & group_key):
+    PoseGroup().create_group(
+        group_name=group_key["pose_group_name"],
+        merge_ids=pose_merge_ids,
+        bodyparts=bodyparts,
+    )
+members = set((PoseGroup.Pose & group_key).fetch("pose_merge_id"))
+if members != set(pose_merge_ids):
+    raise ValueError("this group name is taken by a different set of poses")
 
-# 3. Register training params
+# 3. Params
+params_key = {"model_params_name": "kappa1e4_v1"}
 MoseqModelParams().insert1({
-    "model_params_name": "tutorial_kappa4_mini",
+    **params_key,
     "model_params": {
         "skeleton": [["nose", "spine1"], ["spine1", "forelimbL"],
                      ["spine1", "forelimbR"], ["spine1", "spine3"],
                      ["spine3", "spine5"], ["spine5", "tailBase"]],
-        "kappa": 1e4,
+        "kappa": 1e4,               # higher = longer syllables
         "num_ar_iters": 50,
         "num_epochs": 50,
         "anterior_bodyparts": ["nose"],
         "posterior_bodyparts": ["tailBase"],
         "target_variance": 0.9,
     },
-}, skip_duplicates=True)
+}, skip_duplicates=True)         # keeps the old values if the name exists
 
-# 4. Pair group + params, then train
-model_key = {"pose_group_name": "tutorial_group",
-             "model_params_name": "tutorial_kappa4_mini"}
+# 4. Train
+model_key = {**group_key, **params_key}
 MoseqModelSelection().insert1(model_key, skip_duplicates=True)
-MoseqModel().populate(model_key)
+MoseqModel.populate(model_key)
+assert len(MoseqModel & model_key) == 1, "training did not complete"
 
-# --- Phase 2: apply ----------------------------------------------------------
+# --- Apply ---
 
-# 5. Pair trained model with a pose merge_id to label (can differ
-#    from training). For the tutorial, the training and labeling
-#    target is the single `merge_key` resolved at step 1; reuse it
-#    by name rather than indexing into `merge_ids[0]`. If you're
-#    training on a multi-pose group and labeling a different pose,
-#    pick the target merge_id explicitly (e.g. `next(m for m in ...)`).
-label_key = {**model_key,
-             "pose_merge_id": merge_key["merge_id"],
-             "num_iters": 3}
+# 5. Label one pose entry
+label_key = {**model_key, "pose_merge_id": pose_merge_id}
 MoseqSyllableSelection().insert1(label_key, skip_duplicates=True)
-MoseqSyllable().populate(label_key)
+MoseqSyllable.populate(label_key)
+assert len(MoseqSyllable & label_key) == 1, "labeling did not complete"
 
-# 6. Pull the per-frame syllables
+# 6. Load: one row per video frame
 syllable_df = (MoseqSyllable & label_key).fetch1_dataframe()
-# columns: syllable, centroid x, centroid y[, centroid z], heading[, latent_state_*]
+# syllable, centroid x, centroid y, heading, and latent states if present
 ```
+
+`kappa` and the number of epochs need tuning for your data. Compare the syllable
+durations and the grid movies before using the labels.
+
+**Use a new `model_params_name` for every change.** With the old name, the insert
+keeps the stored values, `populate` finds nothing to do, and you read the old model's
+syllables. Check with `(MoseqModelParams & params_key).fetch1("model_params")`.
+
+## Key Tables
+
+**PoseGroup** (Manual; key `pose_group_name`; part `PoseGroup.Pose` with
+`pose_merge_id`)
+
+- `create_group` on an existing name warns and returns **without adding
+  anything**. Use a new name for a different set of poses.
+- `fetch_pose_datasets(key)` returns a dict of dataframes keyed by video name.
+  With `format_for_moseq=True` it returns a tuple of two dicts, coordinates and
+  confidences.
+- `fetch_video_paths(key)` returns the video paths.
+
+**MoseqModelParams** (Lookup, no shipped rows; key `model_params_name`). To
+continue training a model, use
+`make_training_extension_params(model_key, num_epochs=...)`. It inserts a new
+params row that starts from the trained model.
+
+**MoseqModel** (Computed). `fetch_model(key)` returns the model. For checking it:
+`analyze_pca()`, `generate_trajectory_plots()`, `generate_grid_movies()`.
+
+**MoseqSyllableSelection** (Manual; key `pose_merge_id` plus the model key;
+`num_iters`, default 500). The tutorial uses `num_iters=3` to run fast. Keep the
+default for real labels. `num_iters` is not in the key, so an existing row keeps its
+value; check `(MoseqSyllableSelection & label_key).fetch1("num_iters")`. The insert raises `ValueError` when the pose lacks a body
+part the model was trained on.
+
+**MoseqSyllable** (Computed). `fetch1_dataframe()`.
 
 ## Dependency: keypoint_moseq
 
-Optional dependency (`pip install 'spyglass-neuro[moseq-cpu]'` or `'spyglass-neuro[moseq-gpu]'` — quote the extras spec for zsh).
+`keypoint_moseq` is optional. `PoseGroup` works without it; training and labeling
+do not. Install it with an extra, quoted because zsh expands brackets:
+`pip install 'spyglass-neuro[moseq-cpu]'` or `'spyglass-neuro[moseq-gpu]'`. See
+[setup_install.md](setup_install.md) and [dependencies.md](dependencies.md).
 
-- `keypoint_moseq` (imported as `kpms`) — motion sequencing from keypoint data. Used internally by `MoseqModel.make()` (project setup, format conversion, PCA, AR-HMM fitting) and `MoseqSyllable.make()` (applying a fit model to new data). You do not normally call `kpms` directly from skill code; `PoseGroup.fetch_pose_datasets(format_for_moseq=True)` produces the arrays the pipeline needs.
+If it is missing, `ImportError: keypoint_moseq is required for MoSeq operations`
+appears at `populate()`, or `ModuleNotFoundError: keypoint_moseq` already at
+import, depending on the install. You do not normally call `kpms` yourself.

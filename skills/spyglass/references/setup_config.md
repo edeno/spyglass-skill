@@ -1,6 +1,6 @@
 # Spyglass Configuration
 
-Configuring an already-installed Spyglass — database connection, directory layout, env vars, and Kachery sharing tables. For installation, see [setup_install.md](setup_install.md). For common errors, see [setup_troubleshooting.md](setup_troubleshooting.md).
+Configuring an already-installed Spyglass: database connection, directory layout, environment variables, and file sharing. To install, see [setup_install.md](setup_install.md). For errors, see [setup_troubleshooting.md](setup_troubleshooting.md).
 
 ## Contents
 
@@ -16,93 +16,87 @@ Configuring an already-installed Spyglass — database connection, directory lay
   - [Per-Directory Overrides](#per-directory-overrides)
   - [Accessing Directories at Runtime](#accessing-directories-at-runtime)
   - [Additional Environment Variables](#additional-environment-variables)
-  - [Data Sharing Tables (Kachery)](#data-sharing-tables-kachery)
+- [Sharing Files (Shared Store)](#sharing-files-shared-store)
+- [Data Sharing Tables (Kachery)](#data-sharing-tables-kachery)
 
 ## Database Configuration
 
-Spyglass uses DataJoint, which requires a MySQL-compatible database. Configuration is stored in a `dj_local_conf.json` file (DataJoint's standard config) or in a global DataJoint config file.
+Spyglass uses DataJoint, which needs a MySQL-compatible database. DataJoint keeps its settings in a JSON file.
 
 ### Config File Location
 
-DataJoint searches for config in this order:
+DataJoint loads **one** config file when it is imported, the first that exists:
 
 1. `dj_local_conf.json` in the current working directory
-2. `.datajoint_config.json` in the user's home directory (global config)
-3. Environment variables and programmatic `dj.config` settings
+2. `~/.datajoint_config.json` (global)
+
+The two are not merged. A local file hides the global one completely, so a stray `dj_local_conf.json` in a notebook folder can drop the `custom` and `stores` settings held in the global file. The environment variables `DJ_HOST`, `DJ_USER`, and `DJ_PASS` override whichever file was loaded.
 
 ### Config File Structure
 
-See `dj_local_conf_example.json` in the repo root for a complete template. The key database fields:
+`dj_local_conf_example.json` in the Spyglass repo is a full template. The main database fields:
 
 ```json
 {
   "database.host": "localhost",
   "database.user": "your_username",
-  "database.password": "your_password",
   "database.port": 3306,
-  "database.use_tls": true,
-  "database.reconnect": true,
+  "database.use_tls": false,
   "enable_python_native_blobs": true,
   "filepath_checksum_size_limit": 1073741824
 }
 ```
 
-- **`database.host`**: MySQL server hostname. Use `localhost` for Docker, or your lab's database server address for remote
-- **`database.port`**: Default 3306
-- **`database.use_tls`**: TLS encryption for the connection. The installer auto-detects (enabled for remote hosts, disabled for localhost). The programmatic path differs: `SpyglassConfig.save_dj_config()` forwards `**kwargs` to `_generate_dj_config`, which defaults `database_use_tls=True` (`spyglass/settings.py:346`). So when calling `save_dj_config()` for a localhost setup, pass `database_use_tls=False` explicitly.
-- **`database.password`**: **Strongly prefer to omit this field.** Storing a plaintext password in a config file means every `cat`, `Read`, or screen-share exposes it — and since `dj_local_conf.json` is the first thing people inspect to debug connection errors, the exposure surface is large. Move the password to the `DJ_PASS` env var, a `~/.my.cnf` MySQL defaults file, or let DataJoint prompt interactively. If you must keep it in the file, restrict perms (`chmod 600 dj_local_conf.json`).
-- **`filepath_checksum_size_limit`**: Max file size (bytes) for checksum verification of externally stored files. Default is 1 GB
+- **`database.host`**: `localhost` for Docker, otherwise the lab's database server.
+- **`database.use_tls`**: `false` for localhost, `true` for remote hosts. The installer picks this for you; `save_dj_config()` always defaults to `True`.
+- **`database.password`**: leave it out where possible. The file is plaintext, so every look at it exposes the password. Set `DJ_PASS`, or let DataJoint prompt. If it must stay in the file, run `chmod 600` on it.
+- **`filepath_checksum_size_limit`**: largest external file, in bytes, whose checksum is verified. Spyglass uses 1 GB.
 
 ### Reading the config file safely
 
-**Never `Read` or `cat` `dj_local_conf.json` or `~/.datajoint_config.json` directly** — they may contain a plaintext password. Once the password enters a tool result, it is in the model's context and can be echoed back inadvertently. Use the bundled scrub script:
+**Never `Read` or `cat` `dj_local_conf.json` or `~/.datajoint_config.json`, and never print `dj.config`.** They can hold a plaintext database password, S3 keys, and tokens, and anything a tool prints stays in the conversation. Use the bundled script:
 
 ```bash
-python skills/spyglass/scripts/scrub_dj_config.py
+python "$SPYGLASS_SKILL_DIR/scripts/scrub_dj_config.py"
 # Or, with an explicit path:
-python skills/spyglass/scripts/scrub_dj_config.py path/to/dj_local_conf.json
+python "$SPYGLASS_SKILL_DIR/scripts/scrub_dj_config.py" path/to/dj_local_conf.json
 ```
 
-The script masks `password`, `access_key`, `secret_key`, `token`, `credential`, `api_key`, and `auth` leaves (anywhere in the tree, including nested `stores.*` and `custom.kachery_cloud.*` sections) while preserving host / user / port / dir paths so the rest of the config is still inspectable. Header goes to stderr, scrubbed body to stdout — pipe the body into `jq` or similar without contamination.
+It masks passwords, keys, tokens, and similar fields anywhere in the file and leaves host, user, port, and paths readable. The scrubbed JSON goes to stdout, so it can be piped into `jq`. If the script is unavailable, ask the user to report the specific non-secret fields you need; don't improvise a filter.
 
-If the script isn't available in the current checkout, the equivalent inline patterns — **these only strip `database.password`**. They miss S3 store credentials (`stores.*.access_key` / `stores.*.secret_key`) and Kachery tokens (`custom.kachery_cloud.*`); if your config has either, run the script rather than the fallback:
+To check what Spyglass resolves rather than what the file says:
 
 ```bash
-jq 'del(.["database.password"])' dj_local_conf.json
-python3 -c 'import json; d=json.load(open("dj_local_conf.json")); d.pop("database.password", None); print(json.dumps(d, indent=2))'
+python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py" --check dj_config_loaded --check base_dir_resolved
 ```
-
-Use these forms from the `Bash` tool (not the `Read` tool). Apply the same pattern for `~/.datajoint_config.json`. If you need to inspect `dj.config` at runtime from Python, print `{k: v for k, v in dj.config.items() if k != "database.password"}` — never bare `dict(dj.config)`.
-
-**For *validating* config resolution rather than *reading* config values**, use the skill-side triage script: `python skills/spyglass/scripts/verify_spyglass_env.py --check dj_config --check base_dir_resolved`. It confirms the resolved values without echoing secrets — the right tool when the goal is "does Spyglass see the config it should?" rather than "what's in the file?"
 
 ### Generating Config Programmatically
 
-`SpyglassConfig` can generate and save DataJoint config files:
+Have the user run this in their own session, because it asks before replacing an existing file:
 
 ```python
 from spyglass.settings import SpyglassConfig
 
-config = SpyglassConfig()
-config.save_dj_config(
-    save_method="global",          # "global", "local", or "custom"
-    output_filename="~/my_config.json",  # for custom
-    base_dir="/path/to/data",
-    database_user="testuser",
+SpyglassConfig().save_dj_config(
+    save_method="global",              # ~/.datajoint_config.json; "local" writes ./dj_local_conf.json
+    base_dir="/path/to/spyglass_data",
     database_host="db.example.test",
-    database_port=3306,
+    database_user="testuser",
+    database_use_tls=True,             # False for localhost
+    set_password=False,
 )
 ```
 
-Save methods:
+- Pass `database_host`. The default is the Frank Lab server.
+- Pass `set_password=False`. The default (`True`) prompts for a new password and changes it on the MySQL server.
+- Add `output_filename` only to write somewhere else. When it is given, `save_method` is ignored.
+- The whole in-memory config is saved. If `DJ_PASS` is set, or a password was typed or loaded earlier, it lands in the file as plaintext. The same is true of `dj.config.save_local()` and `dj.config.save_global()`.
 
-- **`global`**: Saves to `~/.datajoint_config.json`
-- **`local`**: Saves to `./dj_local_conf.json` in the current directory
-- **`custom`**: Saves to the path specified by `output_filename`
+From a shell, `python scripts/install.py --config-only` does the same job; see [setup_install.md](setup_install.md#config-only-mode-no-environment-creation).
 
 ### Stores Configuration
 
-DataJoint "stores" tell the database where externally stored files (raw data, analysis results) live on disk. These are set automatically by `SpyglassConfig` based on the directory configuration:
+DataJoint "stores" say where external files (raw data, analysis results) live on this machine:
 
 ```json
 {
@@ -121,71 +115,40 @@ DataJoint "stores" tell the database where externally stored files (raw data, an
 }
 ```
 
-**Cross-machine mount drift.** The resolved `dj.config['stores']` is
-machine-local — it carries absolute filesystem paths (`location`)
-that point at where the data is mounted on *this* machine. When
-`SpyglassConfig.load_config()` runs, `_set_dj_config_stores()`
-(`src/spyglass/settings.py:268, 316`) refreshes the **in-memory**
-`dj.config['stores']` from the resolved dirs, applying this
-precedence (`settings.py:133`):
+Importing `spyglass.settings` sets `dj.config["stores"]` from the resolved directories, **in memory only**. Two consequences:
 
-1. explicit `SpyglassConfig(base_dir=...)`
-2. `dj.config['custom']['spyglass_dirs']`
-3. env vars (`SPYGLASS_*_DIR`)
-4. resolved `<base>/<X>`
+- **The file can go stale.** It holds absolute paths, so a config copied to a machine that mounts the shared drive elsewhere points at the wrong place. Code that uses DataJoint without importing Spyglass then fails with `FileNotFoundError: Inaccessible local directory ...`. Fix the base directory for that machine, then save a config there.
+- **Import order matters.** `DataJointError: The filepath data type is disabled` usually means a table was used before any `spyglass` import, since Spyglass also sets `DJ_SUPPORT_FILEPATH_MANAGEMENT`. Import `spyglass.settings` first.
 
-But the *persisted* config file does NOT auto-regenerate when env
-vars change. If the persisted stores block was written for one
-machine's mount point and you connect from another machine where
-the same shared drive is mounted at a different path
-(`/data/shared/...` vs `/mnt/shared/...`), and `SpyglassConfig`
-hasn't been imported / loaded on the new machine to refresh
-`dj.config['stores']` from local env vars, fetches fail with
-`FileNotFoundError: Inaccessible local directory ...`. Two configs
-are persisted by default: `~/.datajoint_config.json` (global —
-`dj.config.save_global()` and `SpyglassConfig.save_dj_config()`'s
-default) and `dj_local_conf.json` in the cwd (local — only with
-`save_method='local'` or `dj.config.save_local()`).
-
-Fix: confirm the resolved `dj.config['stores']['raw']['location']`
-matches `SPYGLASS_BASE_DIR` on the current machine, then save the
-per-machine config — `SpyglassConfig().save_dj_config(...)` (writes
-global by default) or `dj.config.save_local()` if you want a
-project-scoped override. A useful check at session start:
+To see the resolved locations:
 
 ```python
-import datajoint as dj, os
-assert 'stores' in dj.config, 'dj.config has no stores block'
-raw_loc = dj.config['stores']['raw']['location']
-assert raw_loc.startswith(os.environ['SPYGLASS_BASE_DIR']), (
-    f'stores.raw.location={raw_loc} does not share prefix with '
-    f'SPYGLASS_BASE_DIR={os.environ["SPYGLASS_BASE_DIR"]}'
-)
+import datajoint as dj
+from spyglass.settings import SpyglassConfig
+
+print(SpyglassConfig().base_dir)
+print({name: store["location"] for name, store in dj.config["stores"].items()})
 ```
 
 ## Directory Configuration
 
-Spyglass organizes data into a tree of directories under a base path. The directory structure is defined in `src/spyglass/directory_schema.json` (the single source of truth).
+Spyglass keeps its data in a tree under one base directory. `directory_schema.json` in the `spyglass` package defines the layout.
 
 ### Setting the Base Directory
 
-The base directory can be set via (in order of precedence):
+In order of precedence:
 
-1. **`SpyglassConfig(base_dir="...")`** -- passed directly to the constructor
-2. **`dj.config['custom']['spyglass_dirs']['base']`** -- in the DataJoint config file
-3. **`SPYGLASS_BASE_DIR` environment variable**
-4. No default — errors if unset. The installer prompts with `~/spyglass_data/` as a suggestion, but this is not a runtime fallback
+1. `SpyglassConfig(base_dir="...")`
+2. `dj.config['custom']['spyglass_dirs']['base']` in the DataJoint config file
+3. The `SPYGLASS_BASE_DIR` environment variable
 
-Which of the tiers actually resolved the base dir on a given machine is often what you want to know when debugging "my SPYGLASS_BASE_DIR isn't what I expected." `python skills/spyglass/scripts/verify_spyglass_env.py --check base_dir_resolved` walks this exact priority order and reports the winning source.
+There is no default. A value in the config file beats the environment variable, which is the usual reason an `export SPYGLASS_BASE_DIR=...` seems to be ignored. `verify_spyglass_env.py --check base_dir_resolved` reports which source won.
 
 ```bash
-# Environment variable approach
 export SPYGLASS_BASE_DIR=/data/spyglass
 ```
 
 ### Directory Tree
-
-All subdirectories are relative to the base directory. The schema is loaded from `directory_schema.json` at runtime. The standard layout (check the JSON file for current values):
 
 ```text
 $SPYGLASS_BASE_DIR/
@@ -208,12 +171,13 @@ $SPYGLASS_BASE_DIR/
     video/          # MoSeq video files
 ```
 
+Missing directories are created when Spyglass is imported, so an unwritable one makes the import fail; see [setup_troubleshooting.md](setup_troubleshooting.md#import-time-failures-from-spyglasssettings-).
+
 ### Per-Directory Overrides
 
-Individual directories can be overridden independently via `dj.config` or environment variables:
+Any directory can be set on its own, in the config file:
 
-```python
-# In dj_local_conf.json under "custom":
+```json
 {
   "custom": {
     "spyglass_dirs": {
@@ -225,13 +189,14 @@ Individual directories can be overridden independently via `dj.config` or enviro
 }
 ```
 
+or through the environment:
+
 ```bash
-# Or via environment variables
 export SPYGLASS_RAW_DIR=/fast_disk/raw
 export SPYGLASS_ANALYSIS_DIR=/fast_disk/analysis
 ```
 
-The environment variable naming pattern is `{PREFIX}_{KEY}_DIR` where prefix is `SPYGLASS`, `KACHERY`, `DLC`, or `MOSEQ`. See `SpyglassConfig.dir_to_var()` in `settings.py`.
+The config sections are `spyglass_dirs`, `kachery_dirs`, `dlc_dirs`, and `moseq_dirs`. The variable name is `{PREFIX}_{KEY}_DIR` with prefix `SPYGLASS`, `KACHERY`, `DLC`, or `MOSEQ`. The config file wins over the variable, and these per-directory variables are ignored when `SpyglassConfig(base_dir=...)` is called with a base directory.
 
 ### Accessing Directories at Runtime
 
@@ -239,142 +204,99 @@ The environment variable naming pattern is `{PREFIX}_{KEY}_DIR` where prefix is 
 from spyglass.settings import SpyglassConfig
 
 config = SpyglassConfig()
-config.base_dir        # Base directory
-config.raw_dir         # Raw data directory
-config.analysis_dir    # Analysis output directory
-config.recording_dir   # Recording directory
-config.sorting_dir     # Spike sorting directory
-config.waveforms_dir   # Waveforms directory
-config.temp_dir        # Temporary files
-config.video_dir       # Video directory
-config.export_dir      # Export directory
-config.dlc_project_dir # DLC projects
-config.dlc_video_dir   # DLC video
-config.dlc_output_dir  # DLC output
-config.moseq_project_dir  # MoSeq projects (`settings.py:628`)
-config.moseq_video_dir    # MoSeq video
+config.base_dir           # Base directory
+config.raw_dir            # Raw NWB files
+config.analysis_dir       # Analysis output
+config.recording_dir      # Extracted recordings
+config.sorting_dir        # Spike sorting
+config.waveforms_dir      # Waveforms
+config.temp_dir           # Temporary files
+config.video_dir          # Video
+config.export_dir         # Exports
+config.dlc_project_dir    # DLC projects (also dlc_video_dir, dlc_output_dir)
+config.moseq_project_dir  # MoSeq projects (also moseq_video_dir)
 ```
-
-All directories are created automatically on first config load if they do not exist.
 
 ### Additional Environment Variables
 
-`SpyglassConfig` sets several environment variables on load. Most defaults live in `env_defaults` (`settings.py`); `KACHERY_ZONE` is handled separately via a `kachery_zone_dict` that reads `os.environ["KACHERY_ZONE"]` first, then falls back to `dj.config['custom']['kachery_zone']`, then to the `franklab.default` zone (`settings.py:245-264`):
+Spyglass sets these on import unless they are already set:
 
-| Variable | Default | Source | Purpose |
-| ---------- | --------- | --------- | --------- |
-| `FIGURL_CHANNEL` | `franklab2` | `env_defaults` | figurl visualization channel |
-| `DJ_SUPPORT_FILEPATH_MANAGEMENT` | `TRUE` | `env_defaults` | Enable DataJoint filepath management |
-| `KACHERY_CLOUD_EPHEMERAL` | `TRUE` | `env_defaults` | Kachery cloud mode |
-| `HDF5_USE_FILE_LOCKING` | `FALSE` | `env_defaults` | HDF5 file locking |
-| `KACHERY_ZONE` | `franklab.default` | `kachery_zone_dict` (env → dj.config → default) | Kachery zone for data sharing |
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `FIGURL_CHANNEL` | `franklab2` | FigURL visualization channel |
+| `DJ_SUPPORT_FILEPATH_MANAGEMENT` | `TRUE` | Lets DataJoint use external files |
+| `KACHERY_CLOUD_EPHEMERAL` | `TRUE` | Kachery cloud mode |
+| `HDF5_USE_FILE_LOCKING` | `FALSE` | HDF5 file locking |
+| `KACHERY_ZONE` | `franklab.default` | Kachery zone; also settable as `custom.kachery_zone` |
 
-> **Note:** `FIGURL_CHANNEL` and `KACHERY_ZONE` defaults are hardcoded
-> to Frank Lab values in `settings.py` (historical). Labs running their
-> own figurl/kachery infrastructure should override these in the shell
-> or via `dj.config['custom']` before importing `spyglass.settings` —
-> the defaults will not match your zone.
+The `FIGURL_CHANNEL` and `KACHERY_ZONE` defaults belong to the Frank Lab. Other labs should set their own before importing Spyglass.
 
-**Fresh-workstation setup — the one piece of state that doesn't travel with the source.** `dj.config['stores']` is machine-local (filesystem paths), so `git pull` or a fresh `pip install` leaves it unset on a new machine. Populate it via either of:
+## Sharing Files (Shared Store)
 
-```bash
-python scripts/install.py --config-only --base-dir /path/to/spyglass_data
-```
+The shared store lets other labs read a file by name. A lab-run web service, the broker, checks who may read each file. If `spyglass-store` is not a command, or `Nwbfile` has no `share_file` method, this install has only [Kachery](#data-sharing-tables-kachery). `notebooks/03_Data_Sync.ipynb` is the walkthrough.
+
+**Set up once.**
+
+1. Add the broker address, supplied by whoever runs it, to the DataJoint config:
+
+   ```json
+   {
+     "custom": {
+       "backends": {
+         "store": {"url": "https://store.example.org", "auto_upload": false}
+       }
+     }
+   }
+   ```
+
+2. Have the user run `spyglass-store login` in a terminal. It signs in through GitHub. `spyglass-store status` shows the current login.
+3. Have a database admin link the GitHub login to the lab member: `LabMember.set_github_user_name("Jane Doe", "jane-gh")`. Ordinary users get a `PermissionError` that spells out the update to send to the admin. Until linked, a person can read only public files.
+
+**Share a file.** Sharing uploads data off the machine, so agree the file and the scope with the user first. The defaults are the widest: `scope="public"` and an immediate upload.
 
 ```python
-from spyglass.settings import SpyglassConfig
-SpyglassConfig(base_dir="/path/to/spyglass_data").save_dj_config(
-    save_method="global", base_dir="/path/to/spyglass_data",
-    database_user="<your-db-user>",
+from spyglass.common import AnalysisNwbfile, Nwbfile
+
+Nwbfile().share_file(
+    nwb_file_name,
+    scope="group",              # "private", "group", or "public" (the default)
+    teams=["Example Team"],     # existing LabTeam names; required for "group"
 )
+AnalysisNwbfile().share_file(analysis_file_name, scope="private")
 ```
 
-`save_method="global"` writes `~/.datajoint_config.json` (no extra `dj.config.save_global()` needed). Avoid the legacy `config/dj_config.py` helper in the Spyglass repo — it passes `filename=` to `SpyglassConfig.save_dj_config` (now `output_filename=`, `src/spyglass/settings.py:388`), and crashes with no args by assigning `None` to `SPYGLASS_BASE_DIR` (`config/dj_config.py:8`).
+- `populate=False` records the choice without uploading. `SharedRawFile.populate()` or `SharedAnalysisFile.populate()` (from `spyglass.sharing`) uploads later.
+- Calling `share_file` again replaces the scope and teams. For an uploaded file, only its owner can do this. **It also changes the analysis files that inherited their scope from this file**, uploaded ones included, so making a raw file public can make its results public. Files whose scope was set by hand keep it. **After narrowing, check the log:** an uploaded result owned by someone else keeps its old scope, with only a warning, so it can stay public.
+- With `auto_upload` set to `true`, analysis files made from a shared raw file are uploaded automatically.
+- Narrowing the scope does not recall copies already downloaded.
 
-Sanity check at session start:
-
-```python
-import datajoint as dj
-from spyglass.settings import SpyglassConfig  # ensures env_defaults applied
-assert 'stores' in dj.config
-assert 'raw' in dj.config['stores'] and 'analysis' in dj.config['stores']
-```
-
-> **On `DataJointError: The filepath data type is disabled…`.**
-> `DJ_SUPPORT_FILEPATH_MANAGEMENT=TRUE` IS set automatically by
-> `SpyglassConfig` on import (see the env-var defaults table above).
-> If you still hit the error, it's almost always an import-order
-> problem: DataJoint was imported / called before anything under
-> `spyglass.*` pulled `SpyglassConfig` in. Fix by importing
-> `spyglass.settings` (or any `spyglass.*` module) BEFORE your first
-> `fetch1_dataframe()`. Exporting the env var in your shell rc is a
-> last-resort workaround; the correct fix is ensuring Spyglass's
-> settings module runs first.
+**Read a shared file.** Call `fetch_nwb()` as usual. Spyglass tries the local file, then the store, then Kachery, then DANDI. A file you lack permission for looks the same as a missing one, so check the login, the GitHub link, and the file's scope before concluding it is gone. Set `custom.prefer_download` to `true` to download whole files instead of streaming.
 
 ## Data Sharing Tables (Kachery)
 
-Three tables configure kachery-cloud sharing alongside the env vars above. The chain is `KacheryZone` (manual registry of available zones) → `AnalysisNwbfileKacherySelection` (manual selection pairing a zone with an analysis-NWB row) → `AnalysisNwbfileKachery` (computed; FKs to the selection at `sharing/sharing_kachery.py:113`). Skip the selection in your mental model and the populate path doesn't make sense.
+Kachery is the older sharing route and is being retired. Where the shared store exists, use that for new shares. Kachery needs the `kachery-cloud` package; if it is missing, install the extra with `pip install "spyglass-neuro[kachery-legacy]"` (`[kachery-cloud]` on installs that lack that name).
+
+Sharing takes three tables, in order:
 
 ```python
-from spyglass.sharing import (
-    KacheryZone,
-    AnalysisNwbfileKacherySelection,
-    AnalysisNwbfileKachery,
+from spyglass.sharing.sharing_kachery import (
+    KacheryZone,                      # Manual: zones this install can publish to
+    AnalysisNwbfileKacherySelection,  # Manual: pairs a zone with an analysis file
+    AnalysisNwbfileKachery,           # Computed: uploads the selected pairs
 )
 ```
 
-**KacheryZone** (Manual)
+`AnalysisNwbfileKachery.populate()` handles only the pairs in the selection table. Linked files are recorded in its part table, `AnalysisNwbfileKachery.LinkedFile`.
 
-- Key: `kachery_zone_name`
-- Registers the kachery zone(s) this install can publish to.
+**When Kachery calls fail** ("Client not registered", server errors, or no access):
 
-**AnalysisNwbfileKacherySelection** (Manual)
-
-- Pairs a `KacheryZone` row with an `AnalysisNwbfile` row — the manual selection step that says "publish *this* analysis file under *that* zone."
-- `AnalysisNwbfileKachery.populate(...)` reads its rows; an unselected pair will not appear in the output.
-
-**AnalysisNwbfileKachery** (Computed)
-
-- Part table: `AnalysisNwbfileKachery.LinkedFile`
-- Links analysis files to kachery-cloud for sharing.
-
-Use `KACHERY_ZONE` / `KACHERY_CLOUD_EPHEMERAL` env vars above to pick the zone and mode.
-
-**Common kachery failure modes + diagnostics.**
-
-**`KACHERY_CLOUD_DIR` mismatch.** By default, Spyglass sets `KACHERY_CLOUD_DIR` to `${SPYGLASS_BASE_DIR}/.kachery-cloud` on import (note the hyphen — see `directory_schema.json` `kachery.cloud: ".kachery-cloud"`). The default can be overridden by `dj.config['custom']['kachery_dirs']` or, if no custom config value is set, by exporting `KACHERY_CLOUD_DIR` before import — `dj.config['custom']['kachery_dirs']` takes precedence over the env var.
-`kachery-cloud-init` by default writes a `client_id` to
-`~/.kachery-cloud`. If the two don't agree, the Spyglass process can't
-find the client and Kachery calls fail with "Client not registered" or
-silent 500s.
-
-**Zone authorization.** `KACHERY_ZONE` must be set BEFORE importing
-Spyglass, and the DB admin must have added your github user to that
-zone. Ask your DB admin for the correct zone name; Kachery admins
-manage access via the kachery-gateway admin page at
-<https://kachery-gateway.figurl.org/admin>.
-
-**Diagnostic recipe.**
+- **Client directory.** Spyglass points `KACHERY_CLOUD_DIR` at `$SPYGLASS_BASE_DIR/.kachery-cloud`, but `kachery-cloud-init` run in a plain shell uses `~/.kachery-cloud`. Set one location, either `custom.kachery_dirs.cloud` in the config or `KACHERY_CLOUD_DIR` in the shell (the config wins), then run `kachery-cloud-init` with `KACHERY_CLOUD_DIR` exported to that path.
+- **Zone.** Set `KACHERY_ZONE` before importing Spyglass. Here the environment variable beats `custom.kachery_zone`. The zone's admin must have added the user's GitHub account.
 
 ```python
-import os
 from spyglass.settings import config
-# SpyglassConfig.load_config() stores env-var-style keys, so the
-# spyglass-side lookup uses the SAME name as the env var:
-print('KACHERY_ZONE (env)        =', os.environ.get('KACHERY_ZONE'))
-print('KACHERY_CLOUD_DIR (env)   =', os.environ.get('KACHERY_CLOUD_DIR'))
-print('KACHERY_CLOUD_DIR (config)=', config.get('KACHERY_CLOUD_DIR'))
-print('KACHERY_ZONE (config)     =', config.get('KACHERY_ZONE'))
+
+print(config.get("KACHERY_CLOUD_DIR"), config.get("KACHERY_ZONE"))
 ```
 
-`KACHERY_CLOUD_DIR` (a path) and `KACHERY_ZONE` (a zone name) are
-distinct concepts — check each independently. If the directory env
-var and the spyglass-config value of `KACHERY_CLOUD_DIR` don't agree,
-align them (set the env var to the spyglass config value, OR put
-`kachery_dirs` in `dj.config['custom']` so a single source of truth
-covers every user), then re-run `kachery-cloud-init`. Do the same
-zone-vs-zone check for `KACHERY_ZONE`.
-
-VSCode-over-SSH frequently drops env vars from `~/.bashrc`; prefer
-`dj.config['custom']['kachery_dirs']` + `dj.config.save_global()` over
-bashrc so all shells/kernels pick it up.
+VS Code over SSH often skips `~/.bashrc`, so the config file is the more reliable place for both.

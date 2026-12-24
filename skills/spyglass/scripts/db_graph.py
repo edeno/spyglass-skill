@@ -1,18 +1,32 @@
 #!/usr/bin/env python3
-"""DB-resolved Spyglass inspection (read-only).
+"""DB-resolved Spyglass inspection (sends no writes through DataJoint).
 
-Lifecycle
----------
+Sibling to ``code_graph.py`` (source-only): this script answers "what rows /
+runtime DataJoint tables exist in the configured session?" rather than "what
+does the checked-out source declare?"
 
-Prototype here. Upstream candidate: ``spyglass.utils.db_graph`` or
-``spyglass.cli.db_graph``. Sibling to ``code_graph.py`` (source-only): this
-script answers "what rows / runtime DataJoint tables exist in the
-configured session?" rather than "what does the checked-out source
-declare?"
+Read-only enforcement
+---------------------
 
-Read-only by construction. The script never inserts, deletes, updates,
-populates, alters, drops, or executes raw SQL. The CLI surface intentionally
-exposes no path that could mutate state.
+Importing a module that defines tables is not read-only in DataJoint: it can
+create the schema, create the tables, fill ``Lookup`` contents, and (for
+``spyglass.common``) load ``entries.yaml``. Before importing any Spyglass or
+``--import`` module, this script therefore replaces two DataJoint methods for
+the life of the process:
+
+* ``Connection.query`` passes only SELECT / SHOW / DESCRIBE / EXPLAIN.
+  Anything else raises before it reaches the server.
+* ``Table.insert`` does nothing while a module is being imported, so the
+  import can finish without filling tables. The skipped calls are counted on
+  stderr.
+
+A module whose schema does not exist yet cannot be imported this way; the
+script exits ``6`` instead of creating it.
+
+The guard covers DataJoint only. A module you ``--import`` is still arbitrary
+Python: it can write files or open its own database connection. Importing
+Spyglass also creates its configured directories if they are missing, and
+fetching a ``filepath@`` field can copy the file into the local stage.
 
 Boundary
 --------
@@ -37,6 +51,10 @@ Subcommands
   cost.
 * ``db_graph.py find-instance --class CLS [...]`` — bounded row lookup,
   count, merge-key resolution, conservative set ops, and grouped counts.
+* ``db_graph.py describe CLASS`` — a table's heading, parents, children and
+  parts as the server has them, and optionally its row count.
+* ``db_graph.py path (--to A B | --up CLS | --down CLS)`` — foreign-key
+  traversal over the server's tables.
 
 Exit codes
 ----------
@@ -49,10 +67,12 @@ Exit codes
   ``--import``.
 * ``4`` — class/table not found (distinct from "0 rows": this means the
   thing the user named could not be located at all).
-* ``5`` — DB/session error: connection, auth, schema, or DataJoint import
-  failure. Distinct from ``code_graph.py``'s exit ``5`` (heuristic
+* ``5`` — environment or DB/session error: DataJoint or Spyglass missing, a
+  module that raises on import, no credentials, connection, auth, or schema.
+  Distinct from ``code_graph.py``'s exit ``5`` (heuristic
   refusal). The ``info --json.comparison`` block flags this divergence.
-* ``6`` — refused unsafe request.
+* ``6`` — refused: the request would write, or the read-only guard cannot be
+  installed in this DataJoint version.
 * ``7`` — query succeeded but ``--fail-on-empty`` was set and ``count == 0``.
 
 Lazy-import discipline
@@ -61,10 +81,8 @@ Lazy-import discipline
 Top-of-module imports stay stdlib + ``_index`` + ``code_graph``. Both
 co-located helpers are stdlib-only (no ``datajoint``, no ``spyglass``).
 DataJoint and Spyglass are imported only when the resolver actually
-needs them: ``importlib.import_module`` runs inside ``_import_walk``
-when a class needs to be retrieved, and the ``UserTable`` predicate
-inside ``_is_datajoint_user_table`` imports ``datajoint.user_tables``.
-Resolution paths that fail before the predicate (ambiguous, malformed
+needs them, always through ``_import_module``, which installs the read-only
+guard first. Resolution paths that fail earlier (ambiguous, malformed
 input, missing module) never pay the DataJoint or Spyglass import cost,
 and ``info --json`` runs on a Python where neither is installed. This is
 the property that lets an LLM call ``info`` to introspect the tool
@@ -74,14 +92,21 @@ before paying import + connection cost.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import decimal
 import importlib
+import importlib.metadata
+import importlib.util
 import inspect
 import json
 import math
 import os
+import re
+import struct
 import sys
 import time
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -91,8 +116,7 @@ from pathlib import Path
 # `code_graph` import is intentional: db_graph reuses code_graph's
 # class-resolution logic (`_resolve_class`) rather than duplicating the
 # same-qualname-disambiguation rules. The leading-underscore convention
-# marks it as module-private, but the cross-script reuse is sanctioned
-# by the implementation plan ("use the existing source-index helpers").
+# marks it as module-private; the reuse keeps the two CLIs' rules identical.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _index  # noqa: E402
 import code_graph  # noqa: E402
@@ -119,8 +143,53 @@ EXIT_UNSAFE = 6
 # ``count: 0`` because "I checked; there are zero rows" is a valid answer.
 EXIT_EMPTY = 7
 
+# Rows are printed as one JSON document that an agent reads in full: 100 keys
+# is a few thousand tokens, and past 1000 rows a script using DataJoint
+# directly is the better tool. ``count`` is exact whatever the limit.
 LIMIT_DEFAULT = 100
 LIMIT_HARD_MAX = 1000
+# Same default as code_graph.py, so a source walk and a runtime walk of the
+# same table are comparable. The longest Spyglass chain is ~8 hops.
+MAX_DEPTH_DEFAULT = 12
+
+# Shared by every ``--help`` epilog and ``info``.
+EXIT_CODES = {
+    "0": "ok. Zero rows is still success: `count: 0` is an answer.",
+    "2": (
+        "usage error, or a query DataJoint would silently mishandle "
+        "(`invalid_query`: unknown field, null, blob, attachment)."
+    ),
+    "3": (
+        "class name ambiguous; re-run with a dotted qualname (`Master.Part`) "
+        "or `module:Class`. --import alone does not disambiguate."
+    ),
+    "4": "no such class or module, or it is not a DataJoint table.",
+    "5": (
+        "environment or DB/session error; `error.kind` says which. (In "
+        "code_graph.py, 5 means a heuristic was refused.)"
+    ),
+    "6": (
+        "refused: the request would write to the database, or read-only "
+        "access cannot be enforced (`unsafe` payload, error.kind `read_only`)."
+    ),
+    "7": "--fail-on-empty was set and count == 0.",
+}
+
+# ``error.kind`` values of the exit-5 and exit-6 payloads.
+ERROR_KINDS = {
+    "datajoint_import": "DataJoint is not installed for this Python.",
+    "spyglass_import": "Spyglass is not installed for this Python.",
+    "import_error": "The module exists but raised while being imported.",
+    "config": (
+        "No saved database user or password, so DataJoint would prompt; or "
+        "database.host is a URL and not a bare host name."
+    ),
+    "auth": "The server rejected the credentials or privileges.",
+    "connection": "The server could not be reached, or the connection dropped.",
+    "schema": "The table or schema is not declared on this server.",
+    "runtime": "Any other error; read `error.message`.",
+    "read_only": "Refused write (exit 6).",
+}
 
 # Result-shape enum surfaced via ``info --json.result_shapes``.
 RESULT_SHAPE_VALUES = (
@@ -134,8 +203,10 @@ RESULT_SHAPE_VALUES = (
 )
 
 # Timings keys promised by the contract: every successful DB-reaching
-# payload has all of these populated (integer milliseconds; ``total >=
-# sum(parts) - 1`` to allow rounding).
+# payload has all of these (integer milliseconds; ``total >= sum(parts) - 1``
+# to allow rounding). Importing the module and connecting happen while the
+# class is resolved, so they count as ``resolve``, and ``import`` and
+# ``connect`` are always 0.
 TIMINGS_KEYS = (
     "import",
     "connect",
@@ -198,11 +269,10 @@ def _stamp_envelope(
 class _Timer:
     """Cumulative ms timer tracked across the canonical phases.
 
-    The keys mirror ``TIMINGS_KEYS``; ``total`` is filled by ``finalize()``
-    rather than tracked as a phase, because the phases may overlap (e.g.,
-    serialize starts before query fully closes when streaming) and ``total``
-    is wall-clock. Use ``mark(name)`` to start a phase and ``stop()`` to
-    end the most recently started one. Missing phases stay ``0``.
+    The keys mirror ``TIMINGS_KEYS``; ``total`` is the wall-clock time and
+    also covers what happens outside any phase. ``mark(name)`` ends the
+    current phase and starts another; ``stop()`` only ends it. Missing phases
+    stay ``0``.
     """
 
     def __init__(self) -> None:
@@ -264,6 +334,15 @@ class _Resolved:
     source: str  # "module_path" | "stock_index" | "imported_module"
     src_root: Path | None  # populated when source == "stock_index"
 
+    def query_fields(self) -> dict:
+        """The ``query`` fields that say which class this is."""
+        return {
+            "resolved_class": f"{self.module}.{self.qualname}",
+            "module": self.module,
+            "qualname": self.qualname,
+            "resolution_source": self.source,
+        }
+
 
 class _ClassResolutionError(Exception):
     """Base for class-resolution failures.
@@ -274,12 +353,8 @@ class _ClassResolutionError(Exception):
     short-circuit at the point of failure.
     """
 
-    exit_code: int = EXIT_NOT_FOUND
-
 
 class _AmbiguousClass(_ClassResolutionError):
-    exit_code = EXIT_AMBIGUOUS
-
     def __init__(self, name: str, candidates: list) -> None:
         super().__init__(f"{name!r} resolves to multiple classes")
         self.name = name
@@ -287,23 +362,17 @@ class _AmbiguousClass(_ClassResolutionError):
 
 
 class _ClassNotFound(_ClassResolutionError):
-    exit_code = EXIT_NOT_FOUND
-
     def __init__(
         self,
         name: str,
         hint: str = "",
-        suggestions: tuple[str, ...] = (),
     ) -> None:
         super().__init__(f"{name!r} not found")
         self.name = name
         self.hint = hint
-        self.suggestions = tuple(suggestions)
 
 
 class _NotADataJointTable(_ClassResolutionError):
-    exit_code = EXIT_NOT_FOUND
-
     def __init__(
         self, name: str, qualname: str, module: str, actual_kind: str
     ) -> None:
@@ -314,31 +383,271 @@ class _NotADataJointTable(_ClassResolutionError):
         self.actual_kind = actual_kind
 
 
-class _DataJointUnavailable(_ClassResolutionError):
-    """DataJoint cannot be imported, blocking the UserTable predicate.
+class _ImportFailed(_ClassResolutionError):
+    """The class may exist, but this interpreter cannot import it.
 
-    Distinct from ``_NotADataJointTable`` (class exists but is the wrong
-    type): this signals the runtime environment cannot run the type
-    check at all. Maps to the canonical exit-5 ``db_error`` shape with
-    ``error.kind="datajoint_import"`` so an LLM can distinguish "your
-    class is the wrong type" from "I can't even check the type."
+    Kept apart from ``_ClassNotFound`` because the recovery differs: fix the
+    environment, not the class name. ``kind`` becomes ``error.kind``.
     """
 
-    exit_code = EXIT_DB
+    def __init__(self, kind: str, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+        self.hint = hint
 
-    def __init__(self, name: str, original: ImportError) -> None:
-        super().__init__(f"DataJoint not importable: {original}")
-        self.name = name
-        self.original = original
+
+_WRONG_PYTHON_HINT = (
+    f"This ran under {sys.executable}. Run db_graph.py with the Python that "
+    "runs your Spyglass session (activate that environment, or call its "
+    "`python` by path)."
+)
+
+
+# ---------------------------------------------------------------------------
+# Read-only guard
+# ---------------------------------------------------------------------------
+
+# First keyword of the statements that may reach the server. WITH is left out
+# because MySQL accepts `WITH ... DELETE`. A leading "(" is DataJoint's UNION.
+_READ_STATEMENT_RE = re.compile(
+    r"[\s(]*(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b", re.IGNORECASE
+)
+
+
+@dataclass
+class _GuardState:
+    """What the read-only guard has done so far in this process."""
+
+    installed: bool = False
+    importing: bool = False
+    skipped_inserts: int = 0
+
+
+_guard = _GuardState()
+
+
+def _is_url(host: object) -> bool:
+    """Whether a database.host value can hold more than a host, such as a password."""
+    return "@" in str(host) or "/" in str(host)
+
+
+def _install_read_only_guard() -> None:
+    """Make DataJoint refuse writes for the rest of this process.
+
+    It also refuses to connect to a host that may contain a password, and to
+    ask for one on the terminal.
+
+    See "Read-only enforcement" in the module docstring. Raises
+    ``_ImportFailed`` when DataJoint is missing (``datajoint_import``) or has
+    no method to guard (``read_only``): without the guard, importing a table
+    module could write, so there is no unguarded fallback.
+    """
+    if _guard.installed:
+        return
+    try:
+        connection = importlib.import_module("datajoint.connection")
+        table = importlib.import_module("datajoint.table")
+        errors = importlib.import_module("datajoint.errors")
+    except ImportError as exc:
+        raise _ImportFailed(
+            "datajoint_import",
+            f"DataJoint is not importable: {exc}",
+            hint=_WRONG_PYTHON_HINT,
+        ) from exc
+    try:
+        original_connect = connection.Connection.__init__
+        original_query = connection.Connection.query
+        original_insert = table.Table.insert
+        access_error = errors.AccessError
+    except AttributeError as exc:
+        raise _ImportFailed(
+            "read_only",
+            f"cannot enforce read-only access with this DataJoint: {exc}",
+            hint="Query the table from a Python session instead.",
+        ) from exc
+
+    class ReadOnlyViolation(access_error):  # type: ignore[misc, valid-type]
+        """A write reached the guard.
+
+        An ``AccessError`` because ``Table.declare`` tolerates that type: a
+        missing table then stays undeclared and the import continues, as it
+        does for a database user without CREATE privilege.
+        """
+
+        def __init__(self, blocked: str) -> None:
+            super().__init__(f"db_graph.py is read-only; refused: {blocked}")
+            self.blocked = blocked
+
+    def connect(self, host, *args, **kwargs):  # noqa: ANN001, ANN202
+        # The client's error message would repeat the host, password included.
+        if _is_url(host):
+            raise _ImportFailed(
+                "config",
+                "database.host must be a bare host name, such as "
+                "db.example.org, not a URL. Put the user in database.user and "
+                "the password in database.password (DJ_HOST, DJ_USER and "
+                "DJ_PASS set the same three).",
+            )
+        original_connect(self, host, *args, **kwargs)
+
+    def query(self, query, *args, **kwargs):  # noqa: ANN001, ANN202
+        if not _READ_STATEMENT_RE.match(query):
+            raise ReadOnlyViolation(" ".join(query.split())[:80])
+        return original_query(self, query, *args, **kwargs)
+
+    def insert(self, *args, **kwargs):  # noqa: ANN001, ANN202
+        if _guard.importing:
+            _guard.skipped_inserts += 1
+            return None
+        return original_insert(self, *args, **kwargs)
+
+    def refuse_prompt(prompt: str = "", *_args: object) -> str:
+        # DataJoint asks on the terminal for a missing user or password; an
+        # agent's shell would hang there until its timeout.
+        raise _ImportFailed(
+            "config",
+            (
+                "DataJoint has no saved credentials (it asked: "
+                f"{prompt.strip()!r}). Set database.user and "
+                "database.password in the DataJoint config that applies to "
+                "this directory, or DJ_USER / DJ_PASS."
+            ),
+        )
+
+    connection.Connection.__init__ = connect
+    connection.Connection.query = query
+    table.Table.insert = insert
+    # ``conn()`` looks both names up in its own module.
+    connection.input = refuse_prompt
+    connection.getpass = refuse_prompt
+    _guard.installed = True
+
+
+@contextlib.contextmanager
+def _import_phase(module_name: str) -> Iterator[None]:
+    """Skip inserts, and keep the module's prints out of the JSON on stdout."""
+    before = _guard.skipped_inserts
+    _guard.importing = True
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            yield
+    finally:
+        _guard.importing = False
+        skipped = _guard.skipped_inserts - before
+        if skipped:
+            print(
+                f"db_graph.py: read-only: skipped {skipped} insert call(s) "
+                f"made while importing {module_name!r} (Lookup contents or "
+                "prepopulated rows not in the database yet)",
+                file=sys.stderr,
+            )
+
+
+def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """Yield ``exc`` and the exceptions that caused it, outermost first."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _import_module(user_name: str, module_name: str) -> object:
+    """Import ``module_name`` under the read-only guard.
+
+    Raises ``_ClassNotFound`` when there is no such module (the name is
+    wrong) and ``_ImportFailed`` when the module exists but this environment
+    cannot import it.
+    """
+    top_level = module_name.partition(".")[0]
+    not_found = _ClassNotFound(
+        user_name,
+        hint=(
+            f"module {module_name!r} not importable: no such module on this "
+            "interpreter's path. For a module outside site-packages, add its "
+            "directory to PYTHONPATH (the current directory is not searched)."
+        ),
+    )
+    if not all(part.isidentifier() for part in module_name.split(".")):
+        raise not_found
+    if top_level not in sys.modules and importlib.util.find_spec(top_level) is None:
+        if top_level == "spyglass":
+            raise _ImportFailed(
+                "spyglass_import",
+                "Spyglass is not installed for this interpreter.",
+                hint=_WRONG_PYTHON_HINT,
+            )
+        raise not_found
+
+    _install_read_only_guard()
+    try:
+        with _import_phase(module_name):
+            # spyglass.common loads entries.yaml when this is true, and reads
+            # back rows whose insert the guard skipped. A lab module can
+            # import spyglass.common too.
+            if importlib.util.find_spec("spyglass") is not None:
+                try:
+                    settings = importlib.import_module("spyglass.settings")
+                    settings.prepopulate = False
+                except Exception:
+                    if top_level == "spyglass":
+                        raise
+            return importlib.import_module(module_name)
+    except (Exception, SystemExit) as exc:
+        if isinstance(exc, ModuleNotFoundError) and exc.name is not None:
+            if f"{module_name}.".startswith(f"{exc.name}."):
+                raise not_found from exc
+        for cause in _exception_chain(exc):
+            if isinstance(cause, _ImportFailed):
+                raise cause from exc
+        kind = _classify_dj_error(exc)
+        # Truncated: a failed native library lists every path it tried.
+        # Scrubbed first, so the cut can't split a credential from its "@".
+        message = (
+            f"importing {module_name!r} failed: {type(exc).__name__}: "
+            f"{_scrub_secrets(str(exc))[:500]}"
+        )
+        hint = ""
+        if kind == "read_only":
+            blocked = next(
+                c.blocked for c in _exception_chain(exc) if hasattr(c, "blocked")
+            )
+            message = (
+                f"importing {module_name!r} would write to the database; "
+                f"refused: {blocked}"
+            )
+            if blocked.lstrip().upper().startswith("CREATE DATABASE"):
+                hint = (
+                    "The schema does not exist on this server yet. Check the "
+                    "host and schema name; if creating it is intended, import "
+                    "the module from a Python session."
+                )
+            else:
+                hint = (
+                    "The module runs this statement when it is imported. Move "
+                    "it into a function, or inspect the table from a Python "
+                    "session."
+                )
+        elif kind == "schema" and type(exc).__module__.startswith("datajoint"):
+            hint = (
+                "A table this module depends on is not declared on this "
+                "server, and db_graph.py does not create it."
+            )
+        elif kind not in ("auth", "connection"):
+            # "table" in a non-DataJoint message says nothing about the server.
+            kind = "import_error"
+        raise _ImportFailed(kind, _scrub_secrets(message), hint=hint) from exc
 
 
 def _select_src_root(arg_src: str | None) -> Path | None:
     """Pick a Spyglass source root, with installed-package fallback.
 
-    Plan order:
+    In order:
 
     1. ``--src PATH`` if supplied (highest priority).
-    2. Installed-package parent: ``Path(spyglass.__file__).resolve().parent.parent``.
+    2. Installed-package parent (located, not imported).
        This is the directory containing the ``spyglass/`` package, which is
        what ``_index.scan`` requires (it looks up ``src_root / "spyglass"``).
     3. ``$SPYGLASS_SRC`` (lowest priority).
@@ -353,23 +662,14 @@ def _select_src_root(arg_src: str | None) -> Path | None:
     fallback. The divergence is documented in ``info --json.comparison``.
     """
     if arg_src:
-        candidate = Path(arg_src).resolve()
-        if (candidate / "spyglass").is_dir():
-            return candidate
-        # User asked for a specific src_root that does not contain
-        # spyglass/ — fall through so the resolver can surface a clear
-        # error rather than silently swallowing the bogus path.
-        return candidate
-    try:
-        import spyglass
-
-        spyglass_file = getattr(spyglass, "__file__", None)
-        if spyglass_file is not None:
-            candidate = Path(spyglass_file).resolve().parent.parent
-            if (candidate / "spyglass").is_dir():
-                return candidate
-    except ImportError:
-        pass
+        # Returned even without a spyglass/ package in it, so that the resolver
+        # can report the wrong path instead of silently using another tree.
+        return Path(arg_src).resolve()
+    # ``find_spec`` locates the package without running it: importing Spyglass
+    # creates its directories, and a broken install would raise here.
+    spec = importlib.util.find_spec("spyglass")
+    if spec is not None and spec.origin is not None:
+        return Path(spec.origin).resolve().parent.parent
     env = os.environ.get("SPYGLASS_SRC")
     if env:
         return Path(env).resolve()
@@ -392,34 +692,17 @@ def _record_module_path(record: _index.ClassRecord) -> str:
     return ".".join(parts)
 
 
-def _is_datajoint_user_table(obj: object, *, name_hint: str) -> bool:
+def _is_datajoint_user_table(obj: object) -> bool:
     """Predicate for the DataJoint-table check.
 
-    Plan: ``inspect.isclass(cls) and issubclass(cls, UserTable)``.
     Avoids ``isinstance(cls(), dj.Table)`` because instantiation can
-    connect to the database, which would defeat the no-DB guarantee of
-    class resolution.
-
-    ``UserTable`` is the public superclass for ``dj.Manual``, ``dj.Lookup``,
-    ``dj.Imported``, ``dj.Computed``, and ``dj.Part`` in the currently
-    installed DataJoint version (verified against
-    ``datajoint==0.14.6``).
-
-    Raises ``_DataJointUnavailable`` (exit 5 ``db_error``) when datajoint
-    cannot be imported — distinct from returning ``False`` (which means
-    the class loaded but is not a UserTable subclass, exit 4
-    ``not_a_table``). Keeping the import lazy means resolution paths that
-    fail before reaching the predicate (ambiguous, not_found,
-    malformed-input) do not pay the DataJoint import cost. ``name_hint``
-    propagates the user-supplied class name into the exception so the
-    payload can cite it.
+    connect to the database. ``UserTable`` is the public superclass for
+    ``dj.Manual``, ``dj.Lookup``, ``dj.Imported``, ``dj.Computed``, and
+    ``dj.Part``. Only called after ``_import_module``, which has already
+    established that DataJoint is importable.
     """
-    try:
-        # IDE type-checker may not see conda site-packages; runtime path
-        # uses --python-env so this resolves correctly when invoked.
-        from datajoint.user_tables import UserTable  # ty: ignore[unresolved-import]
-    except ImportError as exc:
-        raise _DataJointUnavailable(name=name_hint, original=exc) from exc
+    from datajoint.user_tables import UserTable  # ty: ignore[unresolved-import]
+
     return inspect.isclass(obj) and issubclass(obj, UserTable)
 
 
@@ -447,15 +730,7 @@ def _import_walk(
     ``_NotADataJointTable`` when the resolved object is not a
     ``UserTable`` subclass.
     """
-    try:
-        module = importlib.import_module(module_name)
-    except ImportError as exc:
-        raise _ClassNotFound(
-            user_name,
-            hint=f"module {module_name!r} not importable: {exc}",
-        ) from exc
-
-    obj: object = module
+    obj = _import_module(user_name, module_name)
     for piece in qualname_tail.split("."):
         try:
             obj = getattr(obj, piece)
@@ -468,7 +743,7 @@ def _import_walk(
                 ),
             ) from exc
 
-    if not _is_datajoint_user_table(obj, name_hint=user_name):
+    if not _is_datajoint_user_table(obj):
         actual_kind = (
             obj.__name__ if inspect.isclass(obj) else type(obj).__name__
         )
@@ -512,18 +787,8 @@ def resolve_class(
 
     Raises ``_ClassResolutionError`` subclasses on every failure mode.
     """
-    # User --import statements. Failures here surface as not_found
-    # because the user's intent was "find this class via this module"
-    # — module import failure is a precondition, not a separate
-    # error class.
     for mod_name in imports:
-        try:
-            importlib.import_module(mod_name)
-        except ImportError as exc:
-            raise _ClassNotFound(
-                name,
-                hint=f"--import {mod_name!r} failed: {exc}",
-            ) from exc
+        _import_module(name, mod_name)
 
     # Explicit `module:Class` form.
     if ":" in name:
@@ -544,30 +809,21 @@ def resolve_class(
     # message that mis-blames an unset --src when the user actually
     # supplied a bogus one).
     src_root = _select_src_root(src)
-    index_attempted = False
-    src_root_invalid = False
-    if src_root is not None:
-        if (src_root / "spyglass").is_dir():
-            index_attempted = True
-            idx = _index.scan(src_root)
-            record, error_kind, candidates = code_graph._resolve_class(name, idx)
-            if error_kind is None and record is not None:
-                module_name = _record_module_path(record)
-                return _import_walk(
-                    name,
-                    module_name,
-                    record.qualname,
-                    source="stock_index",
-                    src_root=src_root,
-                )
-            if error_kind == "ambiguous":
-                raise _AmbiguousClass(name, list(candidates))
-            # `error_kind == "not_found"` — fall through to module-path attempt.
-        else:
-            # `src_root` resolved (from --src, installed package, or env)
-            # but does not actually contain a `spyglass/` package. Most
-            # commonly: user passed --src to a wrong directory.
-            src_root_invalid = True
+    has_index = src_root is not None and (src_root / "spyglass").is_dir()
+    if has_index:
+        idx = _index.scan(src_root)
+        record, error_kind, candidates = code_graph._resolve_class(name, idx)
+        if record is not None:
+            return _import_walk(
+                name,
+                _record_module_path(record),
+                record.qualname,
+                source="stock_index",
+                src_root=src_root,
+            )
+        if error_kind == "ambiguous":
+            raise _AmbiguousClass(name, list(candidates))
+        # `error_kind == "not_found"` — fall through to module-path attempt.
 
     # Dotted module-path fallback (only if no `:`, since that branch
     # already returned).
@@ -579,7 +835,7 @@ def resolve_class(
 
     # Genuine not_found. Pick the hint that describes what was
     # actually tried, not a generic "no source root" message.
-    if src_root_invalid:
+    if src_root is not None and not has_index:
         hint = (
             f"resolved source root {str(src_root)!r} does not contain "
             "a 'spyglass/' package. If --src was supplied, point it at "
@@ -588,7 +844,7 @@ def resolve_class(
             "MODULE plus module:Class (or a dotted module path) to "
             "resolve a non-stock class without an _index lookup."
         )
-    elif not index_attempted:
+    elif src_root is None:
         hint = (
             "No Spyglass source root resolved: --src not given, "
             "spyglass package not importable, $SPYGLASS_SRC unset. "
@@ -603,6 +859,12 @@ def resolve_class(
             "module:Class (or a dotted module path) — --import alone "
             "does not make a short name resolvable."
         )
+        if idx.skipped:
+            files = ", ".join(skipped.file for skipped in idx.skipped)
+            hint += (
+                f" These source files could not be parsed, so their classes "
+                f"were not looked at: {files}."
+            )
     raise _ClassNotFound(name, hint=hint)
 
 
@@ -610,23 +872,15 @@ def resolve_class(
 # Payload envelope catalogue (the contract surfaced by ``info``)
 # ---------------------------------------------------------------------------
 
-# Every payload kind's top-level field set, in stable order. Field validation
-# errors (exit 2) and empty-success results (exit 0, count: 0) reuse the
-# ``find-instance`` envelope; the values differ but the shape does not.
+_EVERY_PAYLOAD = ["schema_version", "kind", "graph", "authority", "source_root"]
+_ERROR_PAYLOAD = [*_EVERY_PAYLOAD, "db", "query", "error", "timings_ms"]
+
+# Every payload kind's top-level field set, in stable order. A query that
+# matches nothing (exit 0, count: 0) is an ordinary ``find-instance`` payload.
 PAYLOAD_ENVELOPES: dict[str, list[str]] = {
-    "every_payload": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
-    ],
+    "every_payload": _EVERY_PAYLOAD,
     "find-instance": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         "count",
@@ -637,11 +891,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
         "rows",
     ],
     "merge": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         "merge",
@@ -653,11 +903,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
         "rows",
     ],
     "grouped_count": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         "count",
@@ -673,11 +919,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
     # shape compact and lets later additions extend the runtime view
     # without churn.
     "describe": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         "describe",
@@ -689,11 +931,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
     # with ``query.mode`` discriminating ("to" vs "ancestors" vs
     # "descendants").
     "path": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         # All three list fields are emitted on every path payload —
@@ -716,13 +954,10 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
         "timings_ms",
     ],
     "info": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "subcommands",
         "exit_codes",
+        "error_kinds",
         "payload_envelopes",
         "result_shapes",
         "timings_keys",
@@ -735,51 +970,17 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
     # the diagnostic value of seeing where time went outweighs the per-key
     # cost. db_error is the canonical example; the others mirror it for
     # contract symmetry.
-    "not_found": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
-        "db",
-        "query",
-        "error",
-        "timings_ms",
-    ],
+    "not_found": _ERROR_PAYLOAD,
     "ambiguous": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
+        *_EVERY_PAYLOAD,
         "db",
         "query",
         "candidates",
         "hint",
         "timings_ms",
     ],
-    "db_error": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
-        "db",
-        "query",
-        "error",
-        "timings_ms",
-    ],
-    "unsafe": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
-        "db",
-        "query",
-        "error",
-        "timings_ms",
-    ],
+    "db_error": _ERROR_PAYLOAD,
+    "unsafe": _ERROR_PAYLOAD,
     # Field-validation / restriction-malformed shape: the class was
     # resolved successfully but the user-supplied query is malformed in
     # a way DataJoint would silently no-op (unknown field, blob
@@ -787,17 +988,7 @@ PAYLOAD_ENVELOPES: dict[str, list[str]] = {
     # usage error in the same family as "argparse complained" — but the
     # structured payload lets an LLM see exactly which field was bad and
     # what the valid alternatives are.
-    "invalid_query": [
-        "schema_version",
-        "kind",
-        "graph",
-        "authority",
-        "source_root",
-        "db",
-        "query",
-        "error",
-        "timings_ms",
-    ],
+    "invalid_query": _ERROR_PAYLOAD,
 }
 
 
@@ -810,10 +1001,8 @@ def _nonnegative_int(raw: str) -> int:
     """argparse ``type=`` validator: parse ``raw`` as an int >= 0.
 
     Raises ``argparse.ArgumentTypeError`` on negatives and on values
-    that are not parseable ints. Used by ``path --max-depth`` because
-    a negative depth was previously accepted and produced a payload
-    with ``truncated: true``, ``truncated_at_depth: 0``, and an
-    empty walk — surface-level "safe" but nonsensical for the caller.
+    that are not parseable ints. Used by ``path --max-depth``, where a
+    negative depth would give an empty walk that looks like an answer.
     """
     try:
         value = int(raw)
@@ -828,21 +1017,42 @@ def _nonnegative_int(raw: str) -> int:
     return value
 
 
+_SRC_HELP = (
+    "Spyglass source root for short-name lookup: the directory containing "
+    "`spyglass/`. Default: the installed package's parent directory, then "
+    "$SPYGLASS_SRC."
+)
+
+
 def _build_parser() -> argparse.ArgumentParser:
+    epilog = "exit codes:\n" + "\n".join(
+        f"  {code}  {meaning}" for code, meaning in EXIT_CODES.items()
+    )
     parser = argparse.ArgumentParser(
         description=(__doc__ or "").split("\n\n")[0],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "See module docstring for full usage and limits. "
+            epilog + "\n\n"
             "`db_graph.py info --json` dumps the machine-readable contract."
         ),
     )
+    parser.add_argument("--src", default=None, help=_SRC_HELP)
+
+    # Subcommands take --src too, so it works on either side of the
+    # subcommand. SUPPRESS keeps an omitted one from overwriting the other.
+    src_parent = argparse.ArgumentParser(add_help=False)
+    src_parent.add_argument("--src", default=argparse.SUPPRESS, help=_SRC_HELP)
+    common = {
+        "formatter_class": argparse.RawDescriptionHelpFormatter,
+        "epilog": epilog,
+    }
 
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     # info
     p_info = sub.add_parser(
         "info",
+        **common,
         help="Dump the tool's machine-readable contract (no DataJoint import).",
         description=(
             "Static contract dump. Does not import DataJoint or Spyglass — "
@@ -852,16 +1062,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_info.add_argument("--json", action="store_true", help="Emit JSON.")
 
     # describe — runtime introspection. Smaller surface than
-    # `code_graph.py describe`: heading, parent/child/part class names,
+    # `code_graph.py describe`: heading, parent/child/part full table names,
     # optional row count. Where ``code_graph.py describe`` is the
     # canonical source-only view (definitions, body methods, mixin
     # inheritance), ``db_graph.py describe`` is the runtime-truth
     # view — useful when the source graph and live-DB schema disagree.
     p_describe = sub.add_parser(
         "describe",
+        parents=[src_parent],
+        **common,
         help=(
             "Runtime view: heading (PK / secondary attrs / types), "
-            "parent / child / part class names, optional row count."
+            "the full table names of its parents, children and parts, "
+            "optional row count."
         ),
         description=(
             "Read-only runtime introspection of a DataJoint table. "
@@ -875,7 +1088,6 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="CLASS",
         help="Class short name, dotted module path, or `module:Class`.",
     )
-    p_describe.add_argument("--src", default=None, help="Spyglass source root override.")
     p_describe.add_argument(
         "--import",
         dest="imports",
@@ -908,6 +1120,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # needs to be walked.
     p_path = sub.add_parser(
         "path",
+        parents=[src_parent],
+        **common,
         help=(
             "Runtime graph traversal: BFS over DataJoint parents / "
             "children. --to A B / --up CLASS / --down CLASS."
@@ -939,14 +1153,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_path.add_argument(
         "--max-depth",
         type=_nonnegative_int,
-        default=8,
+        default=MAX_DEPTH_DEFAULT,
         help=(
-            "Cap walk depth (default 8). Must be >= 0; "
+            f"Cap walk depth (default {MAX_DEPTH_DEFAULT}). Must be >= 0; "
             "``--max-depth 0`` returns just the start node. Truncation "
             "is reported in the payload's `truncated_at_depth` field."
         ),
     )
-    p_path.add_argument("--src", default=None, help="Spyglass source root override.")
     p_path.add_argument(
         "--import",
         dest="imports",
@@ -961,6 +1174,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # fetch, count, merge-key, set ops, grouped counts).
     p_fi = sub.add_parser(
         "find-instance",
+        parents=[src_parent],
+        **common,
         help=(
             "Bounded row lookup / count / merge-key resolution / set ops / "
             "grouped counts. Read-only."
@@ -983,15 +1198,6 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_fi.add_argument(
-        "--src",
-        default=None,
-        help=(
-            "Spyglass source root override for stock short-name resolution. "
-            "Default is the installed `spyglass` package's parent directory; "
-            "fall back to $SPYGLASS_SRC when the package cannot be imported."
-        ),
-    )
-    p_fi.add_argument(
         "--import",
         dest="imports",
         action="append",
@@ -1011,8 +1217,10 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FIELD=VALUE",
         help=(
-            "Equality restriction (repeatable). Scalar literals only "
-            "(string, int, float, bool); `null` is refused in MVP."
+            "Equality restriction (repeatable). VALUE is read as a number "
+            "for numeric columns and as text for the others. `null` and "
+            "`none` are refused, and so are blob, file-path and attachment "
+            "columns."
         ),
     )
     p_fi.add_argument(
@@ -1021,8 +1229,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FIELD=JSON",
         help=(
-            "JSON-typed restriction (repeatable). For DataJoint `json` "
-            "attribute types only; blob restrictions are refused."
+            "Equality restriction with one JSON text or number (repeatable), "
+            "for text that --key refuses, such as 'name=\"none\"'."
         ),
     )
     p_fi.add_argument(
@@ -1064,7 +1272,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="except_class",
         default=None,
         metavar="CLASS",
-        help="DB-side antijoin: `L - R.proj()` along shared attributes.",
+        help="DB-side antijoin: the rows of L that --intersect leaves out.",
     )
     p_fi.add_argument(
         "--join",
@@ -1104,7 +1312,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fi.add_argument(
         "--json",
         action="store_true",
-        help="Emit JSON (the only output format in MVP).",
+        help="Emit JSON (the only output format).",
     )
 
     return parser
@@ -1164,7 +1372,8 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "--intersect / --except / --join CLASS. DB-side "
                     "relational operations along shared attribute "
                     "names: intersect → `L & R.proj()`, except → "
-                    "`L - R.proj()`, join → `L * R`. Refuses with "
+                    "`L - (L & R.proj()).proj()`, which keeps rows of L "
+                    "whose link to R is NULL, join → `L * R`. Refuses with "
                     "kind=invalid_query / no_shared_attributes when "
                     "the actual operator's shared attributes are "
                     "empty: for intersect/except this is "
@@ -1178,14 +1387,28 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "applies to R (before R.proj() for "
                     "intersect/except); a key on both applies to "
                     "both. The chosen application point is recorded "
-                    "in `query.restriction_applied_to`."
+                    "in `query.restriction_applied_to`. "
+                    "`query.shared_attributes` lists the fields compared, "
+                    "and `query.unused_shared_fields` those that both tables "
+                    "have but that were not. `query.warnings` always repeats "
+                    "this and names the other key fields left out. R may hold "
+                    "one of those under another name. If the question depends "
+                    "on a field left out, the count doesn't answer it."
                 ),
                 "grouped_count": (
                     "--group-by f1,f2 --count-distinct FIELD: "
                     "`dj.U(f1, f2).aggr(C, n=count(distinct FIELD))`. "
                     "--group-by-table CLASS --count-distinct FIELD: "
-                    "`G.aggr(C * G.proj(), n=count(distinct FIELD))` — "
-                    "one row per matching G primary-key tuple. The "
+                    "`dj.U(*G.primary_key).aggr(C * G.proj(), "
+                    "n=count(distinct FIELD))` — one row per matching G "
+                    "primary-key tuple. `query.joined_on` lists the fields "
+                    "that link C to G: those of G's primary key that C has, "
+                    "or, if there are none, G's other fields that are in C's "
+                    "primary key. `query.unlinked_group_fields` lists the rest "
+                    "of G's primary key; groups that differ only in those get "
+                    "the same count. `query.unused_shared_fields` lists other "
+                    "fields that G and C share but that don't link "
+                    "the rows. `query.warnings` reports both. The "
                     "FIELD must exist on the COUNTED relation C, not "
                     "the grouping table."
                 ),
@@ -1193,8 +1416,15 @@ def cmd_info(args: argparse.Namespace) -> int:
             "hints": [
                 "Default --limit is 100; hard max is 1000.",
                 "Empty result is exit 0 with count: 0; opt into exit 7 via --fail-on-empty.",
-                "--key field=null is refused in MVP (DataJoint silently drops it).",
-                "--merge-master requires --part; either alone exits 2.",
+                (
+                    "--key values are read as numbers for numeric columns and as "
+                    "text for the others. `null` and `none` are refused."
+                ),
+                "Read `query.warnings` before citing a count.",
+                (
+                    "--merge-master requires --part, and exits 2 with set "
+                    "operations, grouping or --count-distinct."
+                ),
                 (
                     "Source resolution order: --src > installed `spyglass` "
                     "package parent > $SPYGLASS_SRC."
@@ -1212,8 +1442,8 @@ def cmd_info(args: argparse.Namespace) -> int:
             "purpose": (
                 "Runtime introspection of a DataJoint table: heading "
                 "(primary_key / secondary_attributes / per-attribute "
-                "type), parent / child / part class names from the "
-                "live server, optional row count. The runtime-truth "
+                "type), the full table names of its parents, children and "
+                "parts, optional row count. The runtime-truth "
                 "sibling of `code_graph.py describe` (source-only)."
             ),
             "modes": {
@@ -1262,31 +1492,41 @@ def cmd_info(args: argparse.Namespace) -> int:
                 "--to FROM TO": (
                     "Find a runtime parent→child path between two "
                     "classes. Returns `hops` (ordered list of "
-                    "full_table_name + depth) when reachable; empty "
+                    "full_table_name, depth and kind) when reachable; empty "
                     "hops when no path was found within --max-depth."
                 ),
                 "--up CLASS": (
-                    "BFS over `parents()` from CLASS, bounded by "
+                    "BFS over `parents()` from CLASS, and from a master to "
+                    "its parts, bounded by "
                     "--max-depth. Returns `nodes` + `edges` with "
                     "`mode: 'ancestors'`."
                 ),
                 "--down CLASS": (
-                    "BFS over `children()` from CLASS, bounded by "
+                    "BFS over `children()` from CLASS, and from a part to "
+                    "its master, bounded by "
                     "--max-depth. Returns `nodes` + `edges` with "
                     "`mode: 'descendants'`."
                 ),
             },
             "hints": [
                 (
-                    "--max-depth defaults to 8; check `truncated` and "
+                    "`kind` on a hop or edge is `fk`, or `part` for the link "
+                    "from a part to its master (null on the first hop). No "
+                    "mode goes from a part through its master to a sibling "
+                    "part: a master row comes from one part."
+                ),
+                (
+                    f"--max-depth defaults to {MAX_DEPTH_DEFAULT}; check `truncated` and "
                     "`truncated_at_depth` to decide whether to re-run "
                     "with a larger cap."
                 ),
                 (
                     "ALWAYS check `incomplete` before concluding `--to` "
                     "found no path: `hops: []` with `incomplete: false` "
+                    "and `truncated: false` "
                     "means the BFS finished and no parent→child chain "
-                    "exists, but `hops: []` with `incomplete: true` "
+                    "exists. With `truncated: true` a longer chain may exist "
+                    "beyond --max-depth. `hops: []` with `incomplete: true` "
                     "means the traversal hit failures and the answer "
                     "is unknown. The `errors` array lists which nodes' "
                     "neighbor lookups raised."
@@ -1306,9 +1546,11 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "absent."
                 ),
                 (
-                    "Returns DataJoint full table names. To map back "
-                    "to Python class qualnames, use `code_graph.py "
-                    "describe` or `db_graph.py describe`."
+                    "Returns DataJoint full table names. The class name is "
+                    "the table name in CamelCase, without the leading `#` "
+                    "(Lookup), `_` (Imported) or `__` (Computed); "
+                    "`master__part` is a part. `code_graph.py describe` "
+                    "takes that class name, not the table name."
                 ),
             ],
         },
@@ -1321,38 +1563,8 @@ def cmd_info(args: argparse.Namespace) -> int:
             ],
         },
     }
-    payload["exit_codes"] = {
-        "0": (
-            "ok. Empty rows count as success — `count: 0` is a valid answer."
-        ),
-        "2": (
-            "usage error (argparse default; also missing required flag combos "
-            "such as --merge-master without --part)."
-        ),
-        "3": (
-            "class resolution ambiguous; re-run with a dotted qualname "
-            "(e.g. `Master.Part`) or `module:Class`. --import alone does "
-            "not disambiguate; pair it with module:Class."
-        ),
-        "4": (
-            "class/table not found in the resolved source/runtime. Distinct "
-            "from `count: 0`: this means the thing the user named could not "
-            "be located at all."
-        ),
-        "5": (
-            "DB/session error: connection, auth, schema unavailable, or "
-            "DataJoint import failure. Payload's `error.kind` discriminates "
-            "(`connection|auth|schema|datajoint_import`). NOTE: differs from "
-            "`code_graph.py`'s exit 5 (heuristic refusal); see `comparison`."
-        ),
-        "6": (
-            "refused unsafe request (e.g., write method invocation, raw SQL)."
-        ),
-        "7": (
-            "query succeeded but --fail-on-empty was set and count == 0. "
-            "Opt-in only; default on empty is exit 0."
-        ),
-    }
+    payload["exit_codes"] = dict(EXIT_CODES)
+    payload["error_kinds"] = dict(ERROR_KINDS)
     payload["payload_envelopes"] = {
         k: list(v) for k, v in PAYLOAD_ENVELOPES.items()
     }
@@ -1360,22 +1572,34 @@ def cmd_info(args: argparse.Namespace) -> int:
     payload["timings_keys"] = list(TIMINGS_KEYS)
     payload["security_profile"] = {
         "read_only": True,
+        "enforcement": (
+            "Before any Spyglass or --import module is imported, DataJoint's "
+            "Connection.query is replaced: only SELECT / SHOW / DESCRIBE / "
+            "EXPLAIN reach the server. Table.insert is a no-op while a module "
+            "is being imported, so Lookup contents and entries.yaml are not "
+            "loaded; the count of skipped inserts goes to stderr."
+        ),
         "writes_refused": [
             "insert",
             "insert1",
+            "update1",
             "delete",
             "delete_quick",
             "drop",
             "drop_quick",
             "populate",
             "alter",
+            "CREATE DATABASE / CREATE TABLE at import",
+        ],
+        "not_covered": [
+            "An --import module is arbitrary Python: it can write files or "
+            "open its own database connection.",
+            "Importing Spyglass creates its configured directories if missing.",
+            "Fetching a `filepath@` field can copy the file into the local "
+            "stage and checksum it.",
         ],
         "raw_sql": False,
         "python_eval": False,
-        "import_side_effects": (
-            "Modules named via --import execute their normal Python import "
-            "side effects. The user supplies these names; no eval is provided."
-        ),
         "secrets_policy": (
             "Connection passwords, credentials, and full tracebacks are never "
             "printed. Use scrub_dj_config.py to inspect a DataJoint config."
@@ -1384,14 +1608,19 @@ def cmd_info(args: argparse.Namespace) -> int:
     payload["null_policy"] = {
         "key_null_refused": True,
         "reason": (
-            "`{field: None}` is silently dropped by DataJoint — it does not "
-            "generate `field IS NULL`. Refusing it in MVP avoids the silent-"
-            "no-op footgun. Workaround: filter NULLs in a follow-up step."
+            "`null` and `none` could mean NULL or the text itself, so --key "
+            "refuses both. This tool doesn't filter on NULL: fetch the rows and "
+            "filter them. For the text, use --key-json 'field=\"none\"'."
         ),
         "blob_restriction_refused": True,
         "blob_reason": (
             "DataJoint cannot restrict on blob/longblob attributes server-"
-            "side. --key-json is for `json` attribute types only."
+            "side."
+        ),
+        "file_restriction_refused": True,
+        "file_reason": (
+            "File-path and attachment columns hold a hash that points to the "
+            "file, so a path never matches."
         ),
     }
     payload["comparison"] = {
@@ -1411,10 +1640,8 @@ def cmd_info(args: argparse.Namespace) -> int:
             ),
             "src_root_resolution": (
                 "db_graph adds an installed-package fallback "
-                "(Path(spyglass.__file__).resolve().parent.parent) before "
-                "$SPYGLASS_SRC. code_graph requires --src or $SPYGLASS_SRC. "
-                "Backporting the fallback to a shared helper is a deferred "
-                "follow-up; until then the divergence is intentional."
+                "(located without importing it) before "
+                "$SPYGLASS_SRC. code_graph requires --src or $SPYGLASS_SRC."
             ),
         },
     }
@@ -1565,7 +1792,7 @@ def _emit_not_found(
         "kind": "not_found",
         "message": f"class {exc.name!r} not found",
         "hint": exc.hint,
-        "suggestions": list(exc.suggestions),
+        "suggestions": [],
     }
     payload["timings_ms"] = timer.finalize()
     print(json.dumps(payload))
@@ -1607,6 +1834,37 @@ def _emit_not_a_table(
     return EXIT_NOT_FOUND
 
 
+def _emit_query_error(
+    *,
+    args: argparse.Namespace,
+    timer: _Timer,
+    exc: Exception,
+    src_root: Path | None,
+    resolved: _Resolved,
+) -> int:
+    """Report an exception raised while running the query.
+
+    A value that MySQL can't convert to the column's type is a mistake in the
+    request (exit 2); anything else is a database error (exit 5).
+    """
+    if _mysql_error_code(exc) == 1525:  # e.g. Incorrect DATE value: 'x'
+        return _emit_invalid_query(
+            args=args,
+            timer=timer,
+            resolved=resolved,
+            exc=_InvalidQuery("bad_value", str(exc.args[-1])),
+            src_root=src_root,
+        )
+    return _emit_db_error(
+        args=args,
+        timer=timer,
+        error_kind=_classify_dj_error(exc),
+        message=_scrub_secrets(str(exc)),
+        src_root=src_root,
+        resolved=resolved,
+    )
+
+
 def _emit_db_error(
     *,
     args: argparse.Namespace,
@@ -1615,37 +1873,34 @@ def _emit_db_error(
     message: str,
     src_root: Path | None,
     resolved: _Resolved | None = None,
+    hint: str = "",
 ) -> int:
-    """Print the db_error payload, return exit 5.
+    """Print the db_error payload and return exit 5.
 
-    ``error_kind`` discriminates the failure mode for the LLM:
-    ``datajoint_import`` (DataJoint not installed), ``connection``
-    (refused / lost), ``auth``, ``schema`` (missing table or column),
-    or ``runtime`` (unclassified). When a ``_Resolved`` is supplied,
+    A ``read_only`` refusal uses the ``unsafe`` payload and exit 6 instead.
+    ``error_kind`` is one of ``ERROR_KINDS``. When a ``_Resolved`` is supplied,
     the payload's ``query`` block carries the resolution provenance so
     a follow-up tool call can see *which class* triggered the failure
     rather than just the raw ``--class`` argument.
     """
-    payload = _stamp_envelope("db_error", source_root=src_root)
+    refused = error_kind == "read_only"
+    payload = _stamp_envelope(
+        "unsafe" if refused else "db_error", source_root=src_root
+    )
     payload["db"] = _build_db_envelope() if resolved is not None else None
     query: dict[str, object] = _failure_query_block(args)
     if resolved is not None:
-        query.update(
-            {
-                "resolved_class": f"{resolved.module}.{resolved.qualname}",
-                "module": resolved.module,
-                "qualname": resolved.qualname,
-                "resolution_source": resolved.source,
-            }
-        )
+        query.update(resolved.query_fields())
     payload["query"] = query
     payload["error"] = {
         "kind": error_kind,
         "message": message,
     }
+    if hint:
+        payload["error"]["hint"] = hint
     payload["timings_ms"] = timer.finalize()
     print(json.dumps(payload))
-    return EXIT_DB
+    return EXIT_UNSAFE if refused else EXIT_DB
 
 
 # ---------------------------------------------------------------------------
@@ -1657,16 +1912,13 @@ class _InvalidQuery(Exception):
     """Field-validation or restriction error before the query reaches DataJoint.
 
     Distinct from ``_ClassResolutionError`` (which fires before we have a
-    table to query) and from ``_DataJointUnavailable`` (which fires when
-    the runtime can't even check the type). ``_InvalidQuery`` means the
+    table to query, or when the module cannot be imported). ``_InvalidQuery`` means the
     class was resolved, the runtime is healthy, but the user-supplied
     query is malformed in a way DataJoint would silently no-op
     (unknown field, blob restriction, etc.). Maps to the ``invalid_query``
     envelope and exit ``2`` so an LLM does not interpret it as a runtime
     failure.
     """
-
-    exit_code: int = EXIT_USAGE
 
     def __init__(self, kind: str, message: str, **extra: object) -> None:
         super().__init__(message)
@@ -1675,56 +1927,201 @@ class _InvalidQuery(Exception):
         self.extra = extra
 
 
-def _parse_scalar_value(raw: str) -> str | int | float | bool:
-    """Parse a ``--key field=VALUE`` value into a Python scalar.
+_NUMERIC_TYPE_RE = re.compile(
+    r"(tiny|small|medium|big)?int|integer|bool|float|double|real|decimal|numeric|year",
+    re.IGNORECASE,
+)
+_FLOAT_TYPE_RE = re.compile(r"float", re.IGNORECASE)
+_REAL_TYPE_RE = re.compile(r"float|double|real", re.IGNORECASE)
+_TEXT_TYPE_RE = re.compile(
+    r"(var)?char|enum|set\b|(tiny|medium|long)?text|uuid|date|time", re.IGNORECASE
+)
 
-    Order of attempts: bool, int, float, string. ``null`` / ``None`` is
-    intentionally rejected at the parser level (DataJoint silently drops
-    ``{f: None}`` from a restriction; emitting SQL ``IS NULL`` is out of
-    MVP scope). Strings are the catch-all so ``--key
-    nwb_file_name=j1620210710_.nwb`` parses without quoting.
+
+def _coerce_key_values(
+    restriction: dict[str, object], heading_attributes: dict
+) -> dict[str, object]:
+    """Convert each key value to its column's type.
+
+    ``--key`` values arrive as text. MySQL compares text with a number by
+    converting the text, so ``name = 0`` matches every name that doesn't start
+    with a digit, and ``bad_channel = 0`` matches nothing. A number therefore
+    goes only to a numeric column, and text only to the others. Columns of an
+    unknown type are left alone.
+
+    Values that DataJoint would turn into a different query are refused: it
+    compares a list as its printed text, and doesn't escape a double quote.
     """
-    if raw == "":
-        return ""
-    lowered = raw.lower()
-    if lowered in ("null", "none"):
+    out: dict[str, object] = {}
+    for field, value in restriction.items():
+        attr = heading_attributes.get(field)
+        column_type = str(getattr(attr, "type", "") or "")
+        if isinstance(value, (list, dict)):
+            raise _InvalidQuery(
+                "one_value_per_key",
+                (
+                    f"--key-json {field}=... must be a single text or number. "
+                    "DataJoint would compare a list or object as its printed "
+                    "text. Run one query per value instead."
+                ),
+                field=field,
+            )
+        if isinstance(value, str) and _NUMERIC_TYPE_RE.match(column_type):
+            value = _parse_number(field, value, column_type)
+        elif isinstance(value, (bool, int, float)) and _TEXT_TYPE_RE.match(
+            column_type
+        ):
+            raise _InvalidQuery(
+                "text_column_needs_text",
+                (
+                    f"{field!r} is a {column_type} column, and {value!r} is not "
+                    "text. MySQL would compare them as numbers and match "
+                    f"the wrong rows. Pass --key {field}=VALUE instead."
+                ),
+                field=field,
+            )
+        if isinstance(value, str) and '"' in value:
+            raise _InvalidQuery(
+                "double_quote_refused",
+                (
+                    f"the value for {field!r} contains a double quote, which "
+                    "DataJoint doesn't escape, so it would change the query. "
+                    "Restrict on another field, or fetch the rows and filter them."
+                ),
+                field=field,
+            )
+        if isinstance(value, str):
+            _check_text_value(field, value, column_type)
+        if _FLOAT_TYPE_RE.match(column_type) and isinstance(value, (int, float)):
+            value = _as_single_precision(value)
+        out[field] = value
+    return out
+
+
+def _check_text_value(field: str, value: str, column_type: str) -> None:
+    """Refuse a value the column can't hold, which would match nothing."""
+    kind = column_type.lower()
+    if kind == "uuid":
+        import uuid
+
+        try:
+            uuid.UUID(value)
+        except ValueError as exc:
+            raise _InvalidQuery(
+                "not_a_uuid",
+                f"{field!r} is a uuid column, but {value!r} is not a UUID.",
+                field=field,
+                received=value,
+            ) from exc
+    # MySQL's own comparison also ignores accents and trailing spaces, and the
+    # type shows a backslash escaped. Those are left to MySQL.
+    elif kind.startswith("enum(") and f"{column_type}{value}".isascii() and (
+        "\\" not in f"{column_type}{value}"
+    ):
+        choices = [
+            c.replace("''", "'") for c in re.findall(r"'((?:[^']|'')*)'", column_type)
+        ]
+        # MySQL ignores case here.
+        if value.rstrip().lower() not in [c.rstrip().lower() for c in choices]:
+            raise _InvalidQuery(
+                "not_an_enum_value",
+                f"{field!r} can only be one of {choices!r}, not {value!r}.",
+                field=field,
+                received=value,
+            )
+    # MySQL refuses a bad date or datetime itself, but a bad time matches nothing.
+    elif re.match(r"time\b", kind) and not re.fullmatch(
+        r"-?([0-7]?[0-9]{1,2}|8[0-2][0-9]|83[0-8]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?",
+        value,
+    ):
         raise _InvalidQuery(
-            "null_restriction_refused",
+            "bad_value",
             (
-                "--key field=null is refused in MVP. DataJoint silently "
-                "drops {field: None} from a restriction; supporting NULL "
-                "filtering correctly requires a SQL string restriction "
-                "which expands the surface this MVP keeps small. Filter "
-                "NULLs in a follow-up step."
+                f"{field!r} is a time column, but {value!r} is not a time "
+                "between -838:59:59 and 838:59:59. Write it as HH:MM:SS."
             ),
+            field=field,
+            received=value,
         )
+
+
+def _restriction_warnings(restriction: dict, heading_attributes: dict) -> list[str]:
+    """Say when a restriction can match fewer rows than its value suggests."""
+    fields = [
+        field for field in restriction
+        if _FLOAT_TYPE_RE.match(
+            str(getattr(heading_attributes.get(field), "type", "") or "")
+        )
+    ]
+    if not fields:
+        return []
+    return [
+        f"{fields!r}: MySQL shows a float column rounded to about 6 digits but "
+        "compares the stored value, so a value copied from a result may match "
+        "nothing. Restrict on another field, or fetch the rows and compare them."
+    ]
+
+
+def _as_single_precision(value: float) -> float:
+    """``value`` as a MySQL ``float`` column stores it.
+
+    The column keeps 24 bits, so 0.1 is stored as 0.10000000149... and
+    ``f = 0.1`` matches nothing.
+    """
+    try:
+        # "<f", because the native "f" turns a too large value into inf.
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+    except OverflowError:  # too large for the column, so no row can hold it
+        return value
+
+
+def _parse_number(field: str, raw: str, column_type: str) -> int | float | str:
+    """Read ``raw`` as a number for the numeric column ``field``.
+
+    For a decimal column the digits are returned as text: MySQL compares those
+    exactly, while a Python float keeps only about 16 of them.
+    """
+    raw = raw.strip()
+    lowered = raw.lower()
     if lowered in ("true", "false"):
-        return lowered == "true"
-    try:
+        return int(lowered == "true")
+    if re.fullmatch(r"[+-]?[0-9]+", raw):
         return int(raw)
-    except ValueError:
-        pass
     try:
-        parsed_float = float(raw)
+        number = None if "_" in raw else float(raw)
     except ValueError:
-        return raw
-    # Reject non-finite floats. NaN / Inf are not valid SQL restriction
-    # operands (DataJoint can't generate the right comparison) AND
-    # ``json.dumps`` emits them as the non-strict literals ``NaN`` /
-    # ``Infinity``, which break LLM consumers that pipe through
-    # strict JSON parsers. Refuse them here so the contract stays
-    # ``allow_nan=False``-compatible end-to-end.
-    if not math.isfinite(parsed_float):
+        number = None
+    if number is None:
+        raise _InvalidQuery(
+            "not_a_number",
+            f"{field!r} is a {column_type} column, but {raw!r} is not a number.",
+            field=field,
+            received=raw,
+        )
+    # NaN / Inf can't be compared in SQL, and ``json.dumps`` would echo them
+    # as literals that strict JSON parsers reject.
+    if not math.isfinite(number):
         raise _InvalidQuery(
             "non_finite_restriction",
             (
                 f"--key value {raw!r} parses to a non-finite float "
-                f"({parsed_float}); DataJoint cannot restrict on NaN / "
+                f"({number}); DataJoint cannot restrict on NaN / "
                 "Inf and the value would emit non-strict JSON."
             ),
+            field=field,
             received=raw,
         )
-    return parsed_float
+    if column_type.lower().startswith(("decimal", "numeric")):
+        exact = decimal.Decimal(raw)
+        if abs(exact.adjusted()) > 65:
+            raise _InvalidQuery(
+                "bad_value",
+                f"{raw!r} has more digits than a decimal column can hold (65).",
+                field=field,
+                received=raw,
+            )
+        return format(exact, "f")
+    return number
 
 
 def _parse_key_args(
@@ -1733,9 +2130,11 @@ def _parse_key_args(
     """Parse ``--key`` and ``--key-json`` flags into a single restriction dict.
 
     Each flag value is ``FIELD=VALUE``; the FIELD before ``=`` is the
-    DataJoint attribute name and VALUE is parsed as a scalar (``--key``)
-    or as JSON (``--key-json``). Duplicate FIELDs across both flag types
-    are rejected because the restriction would be ambiguous.
+    DataJoint attribute name. A ``--key`` VALUE stays text here, because its
+    type depends on the column; ``_coerce_key_values`` converts it once the
+    heading is loaded. A ``--key-json`` VALUE is parsed as JSON. Duplicate
+    FIELDs across both flag types are rejected because the restriction would
+    be ambiguous.
     """
     out: dict[str, object] = {}
     for flag, items in (("--key", key_args), ("--key-json", key_json_args)):
@@ -1790,8 +2189,38 @@ def _parse_key_args(
                         received=value,
                     )
 
+                def _exact_float(
+                    token: str, *, field: str = field, value: str = value
+                ) -> float:
+                    number = float(token)
+                    if not math.isfinite(number):  # an overflow such as 1e999
+                        raise _InvalidQuery(
+                            "non_finite_restriction",
+                            (
+                                f"--key-json {field}=... contains a non-finite "
+                                f"float ({number}); DataJoint cannot restrict on "
+                                "NaN / Inf and the value would emit non-strict JSON."
+                            ),
+                            field=field,
+                            received=value,
+                        )
+                    if decimal.Decimal(repr(number)) != decimal.Decimal(token):
+                        raise _InvalidQuery(
+                            "bad_value",
+                            (
+                                f"--key-json {field}=... has more digits than "
+                                f"a JSON number keeps. Pass --key {field}={token}."
+                            ),
+                            field=field,
+                            received=value,
+                        )
+                    return number
+
                 try:
-                    parsed = json.loads(value, parse_constant=_refuse_constant)
+                    parsed = json.loads(
+                        value, parse_constant=_refuse_constant,
+                        parse_float=_exact_float,
+                    )
                 except json.JSONDecodeError as exc:
                     raise _InvalidQuery(
                         "malformed_key",
@@ -1799,63 +2228,33 @@ def _parse_key_args(
                         field=field,
                         received=value,
                     ) from exc
-                # JSON ``null`` would degenerate to the same DataJoint
-                # silent-drop footgun that ``--key field=null`` is
-                # refused for: DataJoint discards the restriction and
-                # returns the unrestricted relation, which an LLM
-                # would mis-cite as "filter applied, no rows match."
                 if parsed is None:
                     raise _InvalidQuery(
                         "null_restriction_refused",
                         (
-                            "--key-json field=null is refused. DataJoint "
-                            "silently drops null restrictions; the tool "
-                            "refuses them so an LLM cannot mistake an "
-                            "unrestricted relation for a filtered one."
+                            "--key-json field=null is refused: this tool "
+                            "doesn't filter on NULL. Fetch the rows and "
+                            "filter them instead."
                         ),
                         field=field,
                         received=value,
                     )
-                # ``json.loads`` with the default ``parse_float=float``
-                # also accepts numerics like ``1e999`` that overflow to
-                # ``inf`` after parsing. Walk the structure so a
-                # non-finite buried inside an object/array still gets
-                # refused.
-                _refuse_non_finite(parsed, field=field, received=value)
                 out[field] = parsed
             else:
-                out[field] = _parse_scalar_value(value)
+                if value.lower() in ("null", "none"):
+                    raise _InvalidQuery(
+                        "null_restriction_refused",
+                        (
+                            f"--key {field}={value} could mean NULL, which this "
+                            "tool doesn't filter on: fetch the rows and filter "
+                            f"them instead. For the text {value!r}, pass "
+                            f"--key-json '{field}=\"{value}\"'."
+                        ),
+                        field=field,
+                        received=value,
+                    )
+                out[field] = value
     return out
-
-
-def _refuse_non_finite(value: object, *, field: str, received: str) -> None:
-    """Raise ``_InvalidQuery`` if ``value`` contains a non-finite float.
-
-    ``json.loads`` accepts overflow literals (``1e999`` → ``inf``) even
-    with the default float parser, and ``parse_constant`` only catches
-    bare ``NaN`` / ``Infinity`` tokens. Walk objects and arrays so a
-    non-finite value at any depth is refused rather than emitted in the
-    payload as non-strict JSON.
-    """
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise _InvalidQuery(
-                "non_finite_restriction",
-                (
-                    f"--key-json {field}=... contains a non-finite "
-                    f"float ({value}); DataJoint cannot restrict on "
-                    "NaN / Inf and the value would emit non-strict JSON."
-                ),
-                field=field,
-                received=received,
-            )
-        return
-    if isinstance(value, dict):
-        for v in value.values():
-            _refuse_non_finite(v, field=field, received=received)
-    elif isinstance(value, list):
-        for v in value:
-            _refuse_non_finite(v, field=field, received=received)
 
 
 def _parse_fields_arg(fields_raw: str) -> list[str]:
@@ -1921,38 +2320,53 @@ def _validate_blob_restrictions(
     restriction: dict[str, object],
     heading_attributes: dict,
 ) -> None:
-    """Reject restrictions on blob/longblob attributes.
+    """Reject restrictions on blob, file-path and attachment attributes.
 
     DataJoint cannot restrict on blob attributes server-side; the
     restriction would either silently no-op or raise an opaque error
     deep in the SQL layer. Refusing here gives the LLM a clear message
-    pointing to the actual cause.
+    pointing to the actual cause. A ``filepath`` or ``attach`` column holds a
+    hash that points to the file, so a path or file name never matches it.
     """
-    blob_types = ("blob", "longblob", "tinyblob", "mediumblob")
-    bad: list[str] = []
-    for field in restriction:
-        attr = heading_attributes.get(field)
-        if attr is None:
-            continue
-        attr_type = getattr(attr, "type", "") or ""
-        if any(blob_type in str(attr_type).lower() for blob_type in blob_types):
-            bad.append(field)
+    bad = [
+        field for field in restriction
+        if "blob" in str(getattr(heading_attributes.get(field), "type", "")).lower()
+    ]
     if bad:
         raise _InvalidQuery(
             "blob_restriction_refused",
             (
                 f"fields {bad!r} are blob/longblob types; DataJoint cannot "
-                "restrict on blob attributes server-side. Use --key-json for "
-                "DataJoint json-typed attributes only."
+                "restrict on blob attributes server-side."
             ),
             blob_fields=bad,
+        )
+    files = [
+        field for field in restriction
+        if str(getattr(heading_attributes.get(field), "type", "") or "")
+        .lower().startswith(("filepath", "attach"))
+    ]
+    if files:
+        raise _InvalidQuery(
+            "file_restriction_refused",
+            (
+                f"fields {files!r} hold a hash that points to the file, so a path "
+                "or file name never matches. Restrict on another field, such as "
+                "the table's file name, or fetch the rows and compare the paths."
+            ),
+            file_fields=files,
         )
 
 
 def _validate_fetch_fields(
-    fetch_fields: list[str], heading_names: tuple[str, ...]
+    fetch_fields: list[str],
+    heading_names: tuple[str, ...],
+    heading_attributes: dict,
 ) -> None:
-    """Refuse ``--fields`` entries that don't exist on the heading.
+    """Refuse ``--fields`` entries that are unknown or are attachments.
+
+    Fetching an attachment makes DataJoint write the file into the current
+    directory, so it is not a read-only request.
 
     The ``KEY`` sentinel is always valid (DataJoint expands it to the
     primary key). All other entries must be in ``heading_names``.
@@ -1966,6 +2380,21 @@ def _validate_fetch_fields(
             ),
             unknown_fields=unknown,
             valid_fields=list(heading_names),
+        )
+    attachments = [
+        f
+        for f in fetch_fields
+        if getattr(heading_attributes.get(f), "is_attachment", False)
+    ]
+    if attachments:
+        raise _InvalidQuery(
+            "attachment_fetch_refused",
+            (
+                f"fetch fields {attachments!r} are attachments; fetching one "
+                "writes the file into the current directory. Leave them out "
+                "of --fields, or fetch them from a Python session."
+            ),
+            attachment_fields=attachments,
         )
 
 
@@ -1988,7 +2417,7 @@ def _safe_serialize_value(
 ) -> object:
     """Coerce DataJoint fetch values to JSON-safe forms, per-field.
 
-    Per the plan: per-field substitution, never aborting the whole
+    Substitutes per field, so one value never aborts the whole
     payload. UUID → string, bytes → ``{type:"bytes", length}``, ndarray
     → ``{type:"ndarray", shape, dtype}``, datetime → ISO-8601, NumPy
     scalars → Python scalars, everything else falls back to ``repr`` if
@@ -2107,6 +2536,26 @@ def _safe_serialize_value(
     return value
 
 
+def _serialize_rows(rows: list[dict], heading_attributes: dict) -> list[dict]:
+    """Rows as JSON-safe dicts, with NULL numbers as null.
+
+    DataJoint fetches a NULL in a float or double column as NaN, which such a
+    column can't hold.
+    """
+    real = {
+        name for name, attr in heading_attributes.items()
+        if _REAL_TYPE_RE.match(str(getattr(attr, "type", "") or ""))
+    }
+    return [
+        {
+            k: None if k in real and v is not None and math.isnan(v)
+            else _safe_serialize_value(v)
+            for k, v in row.items()
+        }
+        for row in rows
+    ]
+
+
 def _build_db_envelope() -> dict:
     """Populate the ``db`` field with sanitized DataJoint config + versions.
 
@@ -2128,7 +2577,8 @@ def _build_db_envelope() -> dict:
         import datajoint as dj  # ty: ignore[unresolved-import]
 
         cfg = getattr(dj, "config", {}) or {}
-        info["host"] = cfg.get("database.host")
+        host = cfg.get("database.host")
+        info["host"] = "(hidden: a URL)" if _is_url(host) else host
         info["user"] = cfg.get("database.user")
         prefix = cfg.get("database.prefix")
         if not prefix:
@@ -2138,18 +2588,14 @@ def _build_db_envelope() -> dict:
         info["datajoint_version"] = getattr(dj, "__version__", None)
     except Exception:
         pass
-    try:
-        import spyglass
-
-        info["spyglass_version"] = getattr(spyglass, "__version__", None)
-    except Exception:
-        pass
+    # Never import Spyglass just to report its version.
+    info["spyglass_version"] = getattr(
+        sys.modules.get("spyglass"), "__version__", None
+    )
     if info["spyglass_version"] is None:
         try:
-            import importlib.metadata as _md
-
-            info["spyglass_version"] = _md.version("spyglass-neuro")
-        except Exception:
+            info["spyglass_version"] = importlib.metadata.version("spyglass-neuro")
+        except importlib.metadata.PackageNotFoundError:
             pass
     return info
 
@@ -2164,10 +2610,8 @@ def _emit_invalid_query(
 ) -> int:
     """Print the invalid_query payload, return exit 2.
 
-    Reuses the find-instance envelope shape with an explicit ``error``
-    block so an LLM sees both the resolved-class context (when the
-    resolution succeeded but the query was malformed) and the specific
-    field that caused the rejection.
+    Its ``error`` block names the field that caused the rejection, and
+    ``query`` the class, when that was resolved.
     """
     payload = _stamp_envelope("invalid_query", source_root=src_root)
     payload["db"] = _build_db_envelope() if resolved is not None else None
@@ -2190,6 +2634,25 @@ def _emit_invalid_query(
     return EXIT_USAGE
 
 
+@contextlib.contextmanager
+def _reporting(
+    args: argparse.Namespace,
+    timer: _Timer,
+    src_root: Path | None,
+    resolved: _Resolved,
+) -> Iterator[None]:
+    """Report an error raised in the block as a payload, and exit with its code."""
+    context = {
+        "args": args, "timer": timer, "src_root": src_root, "resolved": resolved,
+    }
+    try:
+        yield
+    except _InvalidQuery as exc:
+        sys.exit(_emit_invalid_query(exc=exc, **context))
+    except Exception as exc:
+        sys.exit(_emit_query_error(exc=exc, **context))
+
+
 # ---------------------------------------------------------------------------
 # Merge-aware lookup
 # ---------------------------------------------------------------------------
@@ -2198,7 +2661,6 @@ def _emit_invalid_query(
 def _identify_master_key_fields(
     part_cls: object,
     master_cls: object,
-    _part_heading,
     master_heading,
 ) -> tuple[str, ...]:
     """Identify the part columns that link to the master.
@@ -2226,9 +2688,6 @@ def _identify_master_key_fields(
     Raises ``_MergeLinkUndecidable`` (exit 3 ambiguous-shaped payload)
     in cases 2 and 3. The hint includes a fix suggestion so an LLM
     can act on it without re-reading source.
-
-    ``part_heading`` is unused today (kept in the signature for the
-    future heading.foreign_keys path).
     """
     declared_master = getattr(part_cls, "master", None)
     if declared_master is None:
@@ -2262,8 +2721,6 @@ class _MergeLinkUndecidable(Exception):
     because no source-index records are involved — the ambiguity is
     structural in the DataJoint metadata.
     """
-
-    exit_code: int = EXIT_AMBIGUOUS
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -2320,8 +2777,9 @@ def _cmd_find_instance_merge(
     fields the user wants to filter on), the part-master link is
     identified via DataJoint's structural metadata, and the master is
     queried by the resolved key set rather than by the user's keys
-    directly. ``query.restriction`` echoes the user's keys verbatim;
-    the ``merge`` block records which class actually saw them.
+    directly. ``query.restriction`` has the user's keys with their values
+    converted to the columns' types; the ``merge`` block records which class
+    actually saw them.
 
     Failure modes:
 
@@ -2336,21 +2794,15 @@ def _cmd_find_instance_merge(
     * No structural link identifiable → same.
     """
     timer.mark("resolve")
-    master_or_rc = _handle_resolve(
+    master = _handle_resolve(
         args, args.merge_master, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(master_or_rc, int):
-        return master_or_rc
-    master = master_or_rc
-    part_or_rc = _handle_resolve(
+    part = _handle_resolve(
         args, args.part, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(part_or_rc, int):
-        return part_or_rc
-    part = part_or_rc
 
     timer.mark("heading")
-    try:
+    with _reporting(args, timer, src_root_used, part):
         master_callable = master.cls
         part_callable = part.cls
         master_rel = master_callable()  # ty: ignore[call-non-callable]
@@ -2359,130 +2811,67 @@ def _cmd_find_instance_merge(
         part_heading = part_rel.heading
         part_heading_names: tuple[str, ...] = tuple(part_heading.names)
         part_heading_attrs = dict(part_heading.attributes)
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=part,
-        )
 
-    # Validate restriction against the PART heading. This is the merge
-    # algorithm's central discipline: every user key must be a real
-    # part-heading attribute. Restrictions on master-only fields are
-    # caught here, not silently applied to the master and lost.
-    try:
+        # Validate restriction against the PART heading. This is the merge
+        # algorithm's central discipline: every user key must be a real
+        # part-heading attribute. Restrictions on master-only fields are
+        # caught here, not silently applied to the master and lost.
         _validate_restriction_fields(restriction, part_heading_names)
         _validate_blob_restrictions(restriction, part_heading_attrs)
-        _validate_fetch_fields(fetch_fields, tuple(master_heading.names))
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=part,
-            exc=exc,
-            src_root=src_root_used,
+        restriction = _coerce_key_values(restriction, part_heading_attrs)
+        _validate_fetch_fields(
+            fetch_fields,
+            tuple(master_heading.names),
+            master_heading.attributes,
         )
 
-    # Identify the part→master link.
-    try:
-        master_key_fields = _identify_master_key_fields(
-            part.cls,
-            master.cls,
-            part_heading,
-            master_heading,
-        )
-    except _MergeLinkUndecidable as exc:
-        return _emit_merge_link_undecidable(
-            args=args, timer=timer, master=master, part=part,
-            exc=exc, src_root=src_root_used,
-        )
-
-    timer.mark("query")
-    try:
-        restricted_part = part_rel & restriction if restriction else part_rel
-        # Compute the true master-row count DB-side from the FULL
-        # restricted part (no pagination), so ``count`` is unbounded
-        # by ``--limit``. Pagination below only governs how many master
-        # rows we round-trip back to the caller.
-        master_count_relation = master_rel & restricted_part.proj(
-            *master_key_fields
-        )
-        count = len(master_count_relation)
-
-        if args.count:
-            fetched_master_keys: list[dict] = []
-            fetched_rows: list[dict] = []
-            truncated = False
-        else:
-            # Paginate from the master-key PROJECTION of the restricted
-            # part — projecting collapses duplicate part rows that share
-            # a master key, so an underfilled page can never hide
-            # distinct master IDs that would have fit under ``--limit``.
-            # (Paginating raw part rows would: 150 part rows for the
-            # same merge_id followed by one row for a different
-            # merge_id would fill the page with the first merge_id and
-            # silently drop the second.)
-            distinct_master_keys_rel = restricted_part.proj(
-                *master_key_fields
+        # Identify the part→master link.
+        try:
+            master_key_fields = _identify_master_key_fields(
+                part.cls,
+                master.cls,
+                master_heading,
             )
+        except _MergeLinkUndecidable as exc:
+            return _emit_merge_link_undecidable(
+                args=args, timer=timer, master=master, part=part,
+                exc=exc, src_root=src_root_used,
+            )
+
+        timer.mark("query")
+        restricted_part = part_rel & restriction if restriction else part_rel
+        import datajoint as dj  # ty: ignore[unresolved-import]
+
+        # The DISTINCT master keys of the restricted part. ``proj`` would keep
+        # the part's own primary key: its duplicates, and its other key
+        # fields, which would then be matched against the master's.
+        distinct_master_keys_rel = dj.U(*master_key_fields) & restricted_part
+        # Counted without pagination, so ``count`` is unbounded by
+        # ``--limit``. Pagination below only governs how many master
+        # rows we round-trip back to the caller.
+        count = len(master_rel & distinct_master_keys_rel)
+
+        fetched_master_keys: list[dict] = []
+        fetched_rows: list[dict] = []
+        if not args.count:
+            # Paginate the distinct keys, not the part rows: many part rows
+            # can share one master key and would fill the page with it.
             fetched_master_keys = distinct_master_keys_rel.fetch(
                 *master_key_fields, as_dict=True, limit=args.limit + 1
             )
-            truncated = len(fetched_master_keys) > args.limit
-            fetched_master_keys = fetched_master_keys[: args.limit]
-            master_keys_for_restrict = [
-                {k: r[k] for k in master_key_fields}
-                for r in fetched_master_keys
-            ]
-            if master_keys_for_restrict:
-                master_restricted = master_rel & master_keys_for_restrict
-                fetched_rows = master_restricted.fetch(
-                    *fetch_fields, as_dict=True, limit=args.limit + 1
-                )
-                rows_truncated = len(fetched_rows) > args.limit
-                truncated = truncated or rows_truncated
-                fetched_rows = fetched_rows[: args.limit]
-            else:
-                fetched_rows = []
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args, timer=timer, resolved=part,
-            exc=exc, src_root=src_root_used,
-        )
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=part,
-        )
+        truncated = len(fetched_master_keys) > args.limit
+        fetched_master_keys = fetched_master_keys[: args.limit]
+        if fetched_master_keys:
+            fetched_rows = (master_rel & fetched_master_keys).fetch(
+                *fetch_fields, as_dict=True
+            )
 
     timer.mark("serialize")
-    serialized_rows = [
-        {k: _safe_serialize_value(v) for k, v in row.items()}
-        for row in fetched_rows
+    serialized_rows = _serialize_rows(fetched_rows, dict(master_heading.attributes))
+    serialized_merge_ids = [
+        {k: _safe_serialize_value(v) for k, v in r.items()}
+        for r in fetched_master_keys
     ]
-    # Multiple part rows can point to the same master-key tuple (a
-    # part typically has its own primary key on top of the master FK).
-    # The ``merge_ids`` payload field names a SET of master keys, so
-    # dedupe on the master-key tuple in arrival order — otherwise a
-    # downstream LLM would over-count "distinct master rows" by
-    # treating part-row evidence as unique.
-    seen_master_key_tuples: set[tuple] = set()
-    serialized_merge_ids: list[dict] = []
-    for r in fetched_master_keys:
-        key_tuple = tuple(r.get(f) for f in master_key_fields)
-        if key_tuple in seen_master_key_tuples:
-            continue
-        seen_master_key_tuples.add(key_tuple)
-        serialized_merge_ids.append(
-            {k: _safe_serialize_value(v) for k, v in r.items()}
-        )
 
     payload = _stamp_envelope(
         "merge", source_root=master.src_root or part.src_root
@@ -2493,6 +2882,7 @@ def _cmd_find_instance_merge(
         "merge_master_resolved": f"{master.module}.{master.qualname}",
         "part_resolved": f"{part.module}.{part.qualname}",
         "restriction": restriction,
+        "warnings": _restriction_warnings(restriction, part_heading_attrs),
         "fields": fetch_fields,
         "mode": "count" if args.count else "rows",
     }
@@ -2521,6 +2911,36 @@ def _cmd_find_instance_merge(
 # ---------------------------------------------------------------------------
 
 
+def _unused_fields_note(table_name: str, fields: list[str]) -> str:
+    if not fields:
+        return ""
+    return f" {table_name} also has {fields!r}, which was not used to match rows."
+
+
+def _matching_note(
+    args: argparse.Namespace, partner_name: str, *, shared: list[str],
+    unused: list[str], pinned: list[str], base: object, partner: object,
+) -> str:
+    """Say which fields a set operation compared, and which it did not.
+
+    Given for every set operation. Whether a field left out makes the count
+    wrong depends on the question, and the partner may hold it under another
+    name, so the reader has to judge.
+    """
+    known = {*shared, *unused, *pinned}
+    left_out = [f"{unused!r} (in both tables)"] if unused else []
+    for name, heading in ((args.class_name, base), (partner_name, partner)):
+        rest = [f for f in heading.primary_key if f not in known]
+        if rest:
+            left_out.append(f"{rest!r} (key of {name})")
+    note = f"Rows are matched on {shared!r}."
+    if pinned:
+        note += f" The --key value limits {pinned!r} in both tables."
+    if left_out:
+        note += " Not compared: " + ", ".join(left_out) + "."
+    return note
+
+
 def _set_op_canonical_form(op: str) -> str:
     """Render the canonical DataJoint expression for a set-op flag.
 
@@ -2529,35 +2949,9 @@ def _set_op_canonical_form(op: str) -> str:
     """
     return {
         "intersect": "L & R.proj()",
-        "except": "L - R.proj()",
+        "except": "L - (L & R.proj()).proj()",
         "join": "L * R",
     }[op]
-
-
-def _resolve_setop_pair(
-    args: argparse.Namespace,
-    *,
-    src_root_used: Path | None,
-    timer: _Timer,
-    partner_name: str,
-) -> tuple[_Resolved, _Resolved] | int:
-    """Resolve --class L and the partner R; return (L, R) or an exit code.
-
-    The exit-code return is the rc from the appropriate emitter when
-    either resolution fails, so callers can ``return`` it directly.
-    """
-    timer.mark("resolve")
-    base_or_rc = _handle_resolve(
-        args, args.class_name, timer=timer, src_root_used=src_root_used
-    )
-    if isinstance(base_or_rc, int):
-        return base_or_rc
-    partner_or_rc = _handle_resolve(
-        args, partner_name, timer=timer, src_root_used=src_root_used
-    )
-    if isinstance(partner_or_rc, int):
-        return partner_or_rc
-    return base_or_rc, partner_or_rc
 
 
 def _cmd_find_instance_setop(
@@ -2575,13 +2969,14 @@ def _cmd_find_instance_setop(
 
     * intersect: ``L & R.proj()`` — DataJoint natural restriction along
       shared attribute names.
-    * except:    ``L - R.proj()`` — DataJoint antijoin along shared
-      attributes.
+    * except:    ``L - (L & R.proj()).proj()`` — the rows of L that the
+      intersection leaves out. ``L - R.proj()`` would become ``NOT IN``,
+      which also drops the rows of L whose link to R is NULL.
     * join:      ``L * R`` — DataJoint natural join.
 
-    Shared-attribute requirement: at least one heading attribute name
-    must appear in both ``L.heading.names`` and ``R.heading.names``.
-    Zero overlap is refused with exit 2 (``invalid_query`` /
+    Shared-attribute requirement: at least one attribute of L must also be in
+    R, for intersect and except in R's primary key, which is all that
+    ``R.proj()`` keeps. Zero overlap is refused with exit 2 (``invalid_query`` /
     ``no_shared_attributes``); silently degenerating to a Cartesian
     product would be the wrong-shape footgun this tool exists to close.
     """
@@ -2592,16 +2987,16 @@ def _cmd_find_instance_setop(
     else:
         op, partner_name = "join", args.join
 
-    pair = _resolve_setop_pair(
-        args, src_root_used=src_root_used, timer=timer,
-        partner_name=partner_name,
+    timer.mark("resolve")
+    base = _handle_resolve(
+        args, args.class_name, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(pair, int):
-        return pair
-    base, partner = pair
+    partner = _handle_resolve(
+        args, partner_name, timer=timer, src_root_used=src_root_used
+    )
 
     timer.mark("heading")
-    try:
+    with _reporting(args, timer, src_root_used, base):
         base_callable = base.cls
         partner_callable = partner.cls
         base_rel = base_callable()  # ty: ignore[call-non-callable]
@@ -2610,42 +3005,30 @@ def _cmd_find_instance_setop(
         partner_heading_names: tuple[str, ...] = tuple(
             partner_rel.heading.names
         )
+        partner_heading_attrs = dict(partner_rel.heading.attributes)
         base_heading_attrs = dict(base_rel.heading.attributes)
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=base,
-        )
 
-    # Shared-attribute requirement. The actual operator's shared-attr
-    # set depends on the op: intersect / except use ``R.proj()`` which
-    # drops R to its primary key, so the overlap that matters is
-    # ``base.heading.names ∩ partner.heading.primary_key``. ``join``
-    # uses the full natural-join overlap.
-    partner_primary_key: tuple[str, ...] = tuple(partner_rel.heading.primary_key)
-    if op == "join":
-        shared = sorted(
-            set(base_heading_names) & set(partner_heading_names)
-        )
-    else:
-        shared = sorted(
-            set(base_heading_names) & set(partner_primary_key)
-        )
-    if not shared:
-        partner_overlap_field = (
-            "heading.names"
-            if op == "join"
-            else "primary_key (R.proj() drops R to its PK)"
-        )
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=base,
-            exc=_InvalidQuery(
+        # Shared-attribute requirement. The actual operator's shared-attr
+        # set depends on the op: intersect / except use ``R.proj()`` which
+        # drops R to its primary key, so the overlap that matters is
+        # ``base.heading.names ∩ partner.heading.primary_key``. ``join``
+        # uses the full natural-join overlap.
+        partner_primary_key: tuple[str, ...] = tuple(partner_rel.heading.primary_key)
+        if op == "join":
+            shared = sorted(
+                set(base_heading_names) & set(partner_heading_names)
+            )
+        else:
+            shared = sorted(
+                set(base_heading_names) & set(partner_primary_key)
+            )
+        if not shared:
+            partner_overlap_field = (
+                "heading.names"
+                if op == "join"
+                else "primary_key (R.proj() drops R to its PK)"
+            )
+            raise _InvalidQuery(
                 "no_shared_attributes",
                 (
                     f"--{op} requires at least one shared attribute "
@@ -2659,51 +3042,44 @@ def _cmd_find_instance_setop(
                 partner_heading=list(partner_heading_names),
                 partner_primary_key=list(partner_primary_key),
                 op=op,
-            ),
-            src_root=src_root_used,
-        )
+            )
 
-    # Narrower-owner restriction routing per plan:
-    #
-    # * field unique to the base → applied as ``L & {field: val}``.
-    # * field unique to the partner → applied as ``R & {field: val}``
-    #   BEFORE ``.proj()`` for intersect / except so the partner is
-    #   filtered before projecting to its PK.
-    # * field on BOTH → applied to both operands (semantically AND-of-
-    #   filters; equivalent to applying after the operation when the
-    #   shared attr survives the operator).
-    # * field on NEITHER → invalid_query / unknown_field.
-    #
-    # The chosen application point is recorded in
-    # ``query.restriction_applied_to`` so an LLM can see how the keys
-    # were routed without re-deriving from headings.
-    partner_heading_attrs = dict(partner_rel.heading.attributes)
-    base_keys: dict = {}
-    partner_keys: dict = {}
-    application_map: dict[str, str] = {}
-    unknown_keys: list[str] = []
-    for field, value in restriction.items():
-        in_base = field in base_heading_names
-        in_partner = field in partner_heading_names
-        if not in_base and not in_partner:
-            unknown_keys.append(field)
-            continue
-        if in_base:
-            base_keys[field] = value
-        if in_partner:
-            partner_keys[field] = value
-        if in_base and in_partner:
-            application_map[field] = "both"
-        elif in_base:
-            application_map[field] = "base"
-        else:
-            application_map[field] = "partner"
-    if unknown_keys:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=base,
-            exc=_InvalidQuery(
+        if op == "join" and base.cls is partner.cls:
+            raise _InvalidQuery(
+                "same_table", "--join needs two different tables."
+            )
+        dependent = sorted(
+            set(shared) - {*base_rel.heading.primary_key, *partner_primary_key}
+        )
+        if dependent:
+            raise _InvalidQuery(
+                "dependent_attribute",
+                (
+                    f"{args.class_name!r} and {partner_name!r} share "
+                    f"{dependent!r}, which is in neither primary key. DataJoint "
+                    "refuses to join on such a field."
+                ),
+                fields=dependent,
+            )
+
+        # Each restriction field goes to the operand that has it:
+        #
+        # * field unique to the base → applied as ``L & {field: val}``.
+        # * field unique to the partner → applied as ``R & {field: val}``
+        #   BEFORE ``.proj()`` for intersect / except so the partner is
+        #   filtered before projecting to its PK.
+        # * field on BOTH → applied to both operands (semantically AND-of-
+        #   filters; equivalent to applying after the operation when the
+        #   shared attr survives the operator).
+        # * field on NEITHER → invalid_query / unknown_field.
+        #
+        # The chosen application point is recorded in
+        # ``query.restriction_applied_to`` so an LLM can see how the keys
+        # were routed without re-deriving from headings.
+        heading_attrs = {**partner_heading_attrs, **base_heading_attrs}
+        unknown_keys = [f for f in restriction if f not in heading_attrs]
+        if unknown_keys:
+            raise _InvalidQuery(
                 "unknown_field",
                 (
                     f"restriction fields {unknown_keys!r} are not in "
@@ -2714,44 +3090,35 @@ def _cmd_find_instance_setop(
                 unknown_fields=unknown_keys,
                 base_heading=list(base_heading_names),
                 partner_heading=list(partner_heading_names),
-            ),
-            src_root=src_root_used,
-        )
-    try:
+            )
+        base_keys = {
+            f: v for f, v in restriction.items() if f in base_heading_attrs
+        }
+        partner_keys = {
+            f: v for f, v in restriction.items() if f in partner_heading_attrs
+        }
+        application_map = {
+            f: "partner" if f not in base_keys
+            else "both" if f in partner_keys else "base"
+            for f in restriction
+        }
         _validate_blob_restrictions(base_keys, base_heading_attrs)
         _validate_blob_restrictions(partner_keys, partner_heading_attrs)
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args, timer=timer, resolved=base, exc=exc,
-            src_root=src_root_used,
-        )
+        base_keys = _coerce_key_values(base_keys, base_heading_attrs)
+        partner_keys = _coerce_key_values(partner_keys, partner_heading_attrs)
+        restriction = {**restriction, **partner_keys, **base_keys}
 
-    if op == "join":
-        # Join's output heading is the union of both operands; validate
-        # fields against the union.
-        post_join_names = tuple(
-            sorted(set(base_heading_names) | set(partner_heading_names))
-        )
-        try:
-            _validate_fetch_fields(fetch_fields, post_join_names)
-        except _InvalidQuery as exc:
-            return _emit_invalid_query(
-                args=args, timer=timer, resolved=base, exc=exc,
-                src_root=src_root_used,
+        # A join has the fields of both tables; intersect / except keep L's.
+        if op == "join":
+            _validate_fetch_fields(
+                fetch_fields, tuple(sorted(heading_attrs)), heading_attrs
             )
-    else:
-        # intersect / except preserve the base's heading. Validate
-        # fetch fields against the base.
-        try:
-            _validate_fetch_fields(fetch_fields, base_heading_names)
-        except _InvalidQuery as exc:
-            return _emit_invalid_query(
-                args=args, timer=timer, resolved=base, exc=exc,
-                src_root=src_root_used,
+        else:
+            _validate_fetch_fields(
+                fetch_fields, base_heading_names, base_heading_attrs
             )
 
-    timer.mark("query")
-    try:
+        timer.mark("query")
         if base_keys:
             base_rel = base_rel & base_keys
         if partner_keys:
@@ -2759,7 +3126,7 @@ def _cmd_find_instance_setop(
         if op == "intersect":
             result = base_rel & partner_rel.proj()
         elif op == "except":
-            result = base_rel - partner_rel.proj()
+            result = base_rel - (base_rel & partner_rel.proj()).proj()
         else:  # join
             result = base_rel * partner_rel
 
@@ -2774,46 +3141,43 @@ def _cmd_find_instance_setop(
             truncated = len(fetched) > args.limit
             count = len(result) if truncated else len(fetched)
             fetched = fetched[: args.limit]
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=base,
-        )
 
     timer.mark("serialize")
-    serialized_rows = [
-        {k: _safe_serialize_value(v) for k, v in row.items()}
-        for row in fetched
+    serialized_rows = _serialize_rows(fetched, heading_attrs)
+    in_both = [
+        f for f in base_heading_names
+        if f in partner_heading_names and f not in shared
     ]
+    pinned = [f for f in in_both if f in restriction]
+    unused = [f for f in in_both if f not in restriction]
 
     payload = _stamp_envelope("find-instance", source_root=base.src_root)
     payload["db"] = _build_db_envelope()
     payload["query"] = {
         "class": args.class_name,
-        "resolved_class": f"{base.module}.{base.qualname}",
-        "module": base.module,
-        "qualname": base.qualname,
-        "resolution_source": base.source,
+        **base.query_fields(),
         "set_op": op,
         "set_op_partner": partner_name,
         "set_op_partner_resolved": f"{partner.module}.{partner.qualname}",
         "set_op_form": _set_op_canonical_form(op),
         "shared_attributes": shared,
+        "unused_shared_fields": unused,
         "restriction": restriction,
         "restriction_applied_to": application_map,
+        "warnings": [
+            *_restriction_warnings(restriction, heading_attrs),
+            _matching_note(
+                args, partner_name, shared=shared, unused=unused, pinned=pinned,
+                base=base_rel.heading, partner=partner_rel.heading,
+            ),
+        ],
         "fields": fetch_fields,
         "mode": "count" if args.count else "rows",
     }
     payload["count"] = count
     payload["limit"] = args.limit
     payload["truncated"] = truncated
-    # Set ops run DB-side; ``incomplete`` reserves the
-    # bounded-Python-fallback marker for a future iteration. Always
-    # False today.
+    # Set ops run on the server, so the answer is never partial.
     payload["incomplete"] = False
     payload["timings_ms"] = timer.finalize()
     payload["rows"] = serialized_rows
@@ -2837,68 +3201,66 @@ def _cmd_find_instance_grouped_count(
     named fields and returns a stable, bounded JSON shape; DataJoint
     remains responsible for the actual group-by / count-distinct query.
 
-    Two forms (per plan):
+    Two forms:
 
     * Explicit fields: ``--group-by f1,f2 --count-distinct FIELD`` →
       group by (f1, f2) on the counted relation, count distinct
       ``FIELD`` per group.
     * By table: ``--group-by-table G --count-distinct FIELD`` →
-      ``G.aggr(C * G.proj(), count_distinct_FIELD="count(distinct FIELD)")``
+      ``dj.U(*G.primary_key).aggr(C * G.proj(), count_distinct_FIELD=...)``
       groups by G's primary key, counts distinct FIELD on C per group.
+      ``G.aggr`` would also match G's secondary fields against C, and MySQL
+      refuses it when G has only key fields. When G's primary key shares
+      nothing with C, as for the part of a merge table, the join uses the
+      secondary fields of G that are in C's primary key.
 
     ``count`` in the payload is the number of groups; rows are
     enumerated under ``groups``. ``count-distinct`` field must exist on
     the counted relation (``C``); group-by fields must exist on C; the
-    grouping table (when supplied) is resolved separately and only its
-    primary key participates.
+    grouping table (when supplied) is resolved separately. ``joined_on``
+    lists the fields that link the two tables, and ``unlinked_group_fields``
+    the rest of G's primary key, on which the count can't depend.
     """
     timer.mark("resolve")
-    base_or_rc = _handle_resolve(
+    base = _handle_resolve(
         args, args.class_name, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(base_or_rc, int):
-        return base_or_rc
-    base = base_or_rc
 
     grouping: _Resolved | None = None
     if args.group_by_table:
-        grouping_or_rc = _handle_resolve(
+        grouping = _handle_resolve(
             args, args.group_by_table, timer=timer, src_root_used=src_root_used
         )
-        if isinstance(grouping_or_rc, int):
-            return grouping_or_rc
-        grouping = grouping_or_rc
 
     timer.mark("heading")
-    try:
+    with _reporting(args, timer, src_root_used, base):
         base_callable = base.cls
         base_rel = base_callable()  # ty: ignore[call-non-callable]
         base_heading_names: tuple[str, ...] = tuple(base_rel.heading.names)
         base_heading_attrs = dict(base_rel.heading.attributes)
         grouping_rel = None
         grouping_pk: tuple[str, ...] = ()
+        joined_on: list[str] = []
+        unlinked: list[str] = []
+        unused: list[str] = []
         if grouping is not None:
             grouping_callable = grouping.cls
             grouping_rel = grouping_callable()  # ty: ignore[call-non-callable]
             grouping_pk = tuple(grouping_rel.heading.primary_key)
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=base,
-        )
+            joined_on = [f for f in grouping_pk if f in base_heading_names] or [
+                f for f in grouping_rel.heading.names
+                if f in base_rel.heading.primary_key
+            ]
+            unlinked = [f for f in grouping_pk if f not in joined_on]
+            unused = [
+                f for f in grouping_rel.heading.names
+                if f in base_heading_names and f not in joined_on
+            ]
 
-    # Validate count-distinct field is on the counted relation, NOT
-    # the grouping table — the eval-#19 ground truth pins this.
-    if args.count_distinct not in base_heading_names:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=base,
-            exc=_InvalidQuery(
+        # Validate count-distinct field is on the counted relation, NOT
+        # the grouping table — the eval-#19 ground truth pins this.
+        if args.count_distinct not in base_heading_names:
+            raise _InvalidQuery(
                 "unknown_field",
                 (
                     f"--count-distinct field {args.count_distinct!r} is "
@@ -2908,52 +3270,55 @@ def _cmd_find_instance_grouped_count(
                 ),
                 unknown_fields=[args.count_distinct],
                 valid_fields=list(base_heading_names),
-            ),
-            src_root=src_root_used,
-        )
+            )
 
-    # Validate explicit-group-by fields against the counted heading.
-    explicit_group_fields: list[str] = []
-    if args.group_by:
-        explicit_group_fields = [
-            f.strip() for f in args.group_by.split(",") if f.strip()
-        ]
-        unknown = [
-            f for f in explicit_group_fields if f not in base_heading_names
-        ]
-        if unknown:
-            return _emit_invalid_query(
-                args=args,
-                timer=timer,
-                resolved=base,
-                exc=_InvalidQuery(
+        # DataJoint accepts a join with nothing in common and returns every
+        # combination, which would give each group the full total.
+        if grouping is not None and not joined_on:
+            raise _InvalidQuery(
+                "no_shared_attributes",
+                (
+                    f"--group-by-table {args.group_by_table!r} and "
+                    f"{args.class_name!r} share no field that is in the primary "
+                    "key of either, so its rows can't group the counted ones."
+                ),
+                base_heading=list(base_heading_names),
+                grouping_primary_key=list(grouping_pk),
+            )
+
+        # Validate explicit-group-by fields against the counted heading.
+        explicit_group_fields: list[str] = []
+        if args.group_by:
+            explicit_group_fields = [
+                f.strip() for f in args.group_by.split(",") if f.strip()
+            ]
+            unknown = [
+                f for f in explicit_group_fields if f not in base_heading_names
+            ]
+            if unknown:
+                raise _InvalidQuery(
                     "unknown_field",
                     f"--group-by fields {unknown!r} are not in heading.",
                     unknown_fields=unknown,
                     valid_fields=list(base_heading_names),
-                ),
-                src_root=src_root_used,
-            )
+                )
 
-    # Validate restriction.
-    try:
+        # Validate restriction.
+        _validate_fetch_fields(
+            explicit_group_fields, base_heading_names, base_heading_attrs
+        )
         _validate_restriction_fields(restriction, base_heading_names)
         _validate_blob_restrictions(restriction, base_heading_attrs)
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args, timer=timer, resolved=base, exc=exc,
-            src_root=src_root_used,
-        )
+        restriction = _coerce_key_values(restriction, base_heading_attrs)
 
-    timer.mark("query")
-    agg_name = f"count_distinct_{args.count_distinct}"
-    agg_expr = f"count(distinct {args.count_distinct})"
-    try:
+        timer.mark("query")
+        agg_name = f"count_distinct_{args.count_distinct}"
+        agg_expr = f"count(distinct `{args.count_distinct}`)"
         if restriction:
             base_rel = base_rel & restriction
         if grouping_rel is not None:
-            joined = base_rel * grouping_rel.proj()
-            result = grouping_rel.aggr(joined, **{agg_name: agg_expr})
+            linking = [f for f in joined_on if f not in grouping_pk]
+            joined = base_rel * grouping_rel.proj(*linking)
             group_key_fields = grouping_pk
         else:
             # Explicit ``--group-by f1,f2`` form. ``dj.U(*fields)`` is a
@@ -2964,11 +3329,11 @@ def _cmd_find_instance_grouped_count(
             # set of fields"; using ``base_rel.proj(*group_fields)``
             # would not work because DataJoint's ``proj`` preserves the
             # original PK and the group key would still be the PK.
-            import datajoint as dj  # ty: ignore[unresolved-import]
-
-            universal = dj.U(*explicit_group_fields)
-            result = universal.aggr(base_rel, **{agg_name: agg_expr})
+            joined = base_rel
             group_key_fields = tuple(explicit_group_fields)
+        import datajoint as dj  # ty: ignore[unresolved-import]
+
+        result = dj.U(*group_key_fields).aggr(joined, **{agg_name: agg_expr})
 
         groups_data = result.fetch(
             *group_key_fields,
@@ -2981,30 +3346,27 @@ def _cmd_find_instance_grouped_count(
         # report the true total.
         count = len(result) if truncated else len(groups_data)
         groups_data = groups_data[: args.limit]
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=base,
-        )
 
     timer.mark("serialize")
-    serialized_groups = [
-        {k: _safe_serialize_value(v) for k, v in row.items()}
-        for row in groups_data
-    ]
+    serialized_groups = _serialize_rows(groups_data, base_heading_attrs)
+    warnings = _restriction_warnings(restriction, base_heading_attrs)
+    if unlinked or unused:
+        warnings.append(
+            f"{args.class_name} is linked to {args.group_by_table} only by "
+            f"{joined_on!r}."
+            + (
+                f" Groups that differ only in {unlinked!r} get the same rows and "
+                "the same count."
+                if unlinked else ""
+            )
+            + _unused_fields_note(args.group_by_table, unused)
+        )
 
     payload = _stamp_envelope("grouped_count", source_root=base.src_root)
     payload["db"] = _build_db_envelope()
     payload["query"] = {
         "class": args.class_name,
-        "resolved_class": f"{base.module}.{base.qualname}",
-        "module": base.module,
-        "qualname": base.qualname,
-        "resolution_source": base.source,
+        **base.query_fields(),
         "group_by": args.group_by,
         "group_by_table": args.group_by_table,
         "group_by_table_resolved": (
@@ -3013,9 +3375,13 @@ def _cmd_find_instance_grouped_count(
             else None
         ),
         "group_key_fields": list(group_key_fields),
+        "joined_on": joined_on,
+        "unlinked_group_fields": unlinked if grouping is not None else None,
+        "unused_shared_fields": unused if grouping is not None else None,
         "count_distinct_field": args.count_distinct,
         "count_distinct_alias": agg_name,
         "restriction": restriction,
+        "warnings": warnings,
         "mode": "grouped_count",
     }
     payload["count"] = count
@@ -3052,6 +3418,36 @@ def _full_table_name(cls: object) -> str | None:
     return str(name) if name is not None else None
 
 
+def _declared_table_name(cls: object) -> str | None:
+    """``_full_table_name``, or None if the server has no such table.
+
+    DataJoint computes the name in Python, so having one doesn't mean that
+    the table exists. If the check itself fails, the name is returned and
+    the walk reports the error.
+    """
+    name = _full_table_name(cls)
+    try:
+        declared = getattr(cls(), "is_declared", True)
+    except Exception:
+        return name
+    return name if declared else None
+
+
+def _load_schema_of(dj: object, conn: object, table_name: str) -> None:
+    """Make the foreign keys around ``table_name`` visible to DataJoint.
+
+    ``parents()`` and ``children()`` only see foreign keys that touch a
+    schema registered on the connection, and importing one module registers
+    few of them. Without this the walk ends early and looks complete.
+    """
+    schemas = getattr(conn, "schemas", None)
+    database = table_name.split("`")[1] if table_name.count("`") >= 2 else None
+    if schemas is not None and database is not None and database not in schemas:
+        dj.Schema(  # registers itself on the connection
+            database, connection=conn, create_schema=False, create_tables=False
+        )
+
+
 def _path_neighbors(name: str, *, direction: str) -> tuple[list[str], str | None]:
     """Return (neighbors, error_message) for a single graph step.
 
@@ -3066,11 +3462,54 @@ def _path_neighbors(name: str, *, direction: str) -> tuple[list[str], str | None
     except ImportError as exc:
         return [], f"datajoint not importable: {exc}"
     try:
-        ft = dj.FreeTable(dj.conn(), name)
+        conn = dj.conn()
+        _load_schema_of(dj, conn, name)
+        ft = dj.FreeTable(conn, name)
         result = ft.parents() if direction == "parents" else ft.children()
     except Exception as exc:
         return [], _scrub_secrets(str(exc))
     return list(result) if result is not None else [], None
+
+
+def _master_of(full_table_name: str) -> str | None:
+    r"""The master of a part table, or None for any other table.
+
+    DataJoint names a part ``\`schema\`.\`master__part\```.
+    """
+    match = re.fullmatch(r"(`[^`]+`\.`#?\w+)__\w+`", full_table_name)
+    return f"{match[1]}`" if match else None
+
+
+def _path_steps(
+    name: str, *, direction: str, skip_parts: bool
+) -> tuple[list[tuple[str, str, bool]], str | None]:
+    """The next tables of a walk, and the error if a lookup failed.
+
+    Each step is ``(table, kind, skip_parts for that table)``. ``kind`` is
+    ``"fk"``, or ``"part"`` between a part and its master: a master's rows
+    stand for those of its parts, so a walk down goes from a part to its
+    master, and a walk up from a master to its parts.
+
+    A master row comes from one part. A walk that reached the master from a part
+    (``skip_parts``) therefore leaves out the master's other parts.
+    """
+    neighbors, error = _path_neighbors(name, direction=direction)
+    master = _master_of(name)
+    if direction == "parents":
+        steps = [(parent, "fk", parent == master) for parent in neighbors]
+        if not skip_parts:
+            children, children_error = _path_neighbors(name, direction="children")
+            error = error or children_error
+            steps += [(c, "part", False) for c in children if _master_of(c) == name]
+        return steps, error
+    steps = [
+        (child, "fk", False)
+        for child in neighbors
+        if not (skip_parts and _master_of(child) == name)
+    ]
+    if master is not None:
+        steps.append((master, "part", True))
+    return steps, error
 
 
 def _bfs_walk(
@@ -3080,48 +3519,50 @@ def _bfs_walk(
 
     Returns ``(nodes, edges, truncated, truncated_at_depth)``. Each
     node carries ``full_table_name`` and ``depth``; each edge carries
-    ``parent`` and ``child`` (canonical direction regardless of walk
-    direction). ``truncated_at_depth`` records the depth at which the
-    walk hit the cap so an LLM can decide whether to re-run with a
-    larger ``--max-depth``.
+    ``parent``, ``child`` (canonical direction regardless of walk
+    direction) and ``kind`` (see ``_path_steps``). ``truncated_at_depth``
+    records the depth at which the walk hit the cap so an LLM can decide
+    whether to re-run with a larger ``--max-depth``.
     """
-    visited: dict[str, int] = {start: 0}
-    nodes: list[dict] = [{"full_table_name": start, "depth": 0, "error": None}]
-    edges: list[dict] = []
+    visited = code_graph.Visited(start)
+    nodes = {start: {"full_table_name": start, "depth": 0, "error": None}}
+    edges: dict[tuple[str, str], str] = {}
     truncated = False
     truncated_at_depth: int | None = None
-    queue: deque[tuple[str, int]] = deque([(start, 0)])
+    queue: deque[tuple[str, int, bool]] = deque([(start, 0, False)])
     while queue:
-        name, depth = queue.popleft()
+        name, depth, skip_parts = queue.popleft()
         if depth >= max_depth:
             if not truncated:
                 truncated = True
                 truncated_at_depth = depth
             continue
-        neighbors, err = _path_neighbors(name, direction=direction)
+        steps, err = _path_steps(name, direction=direction, skip_parts=skip_parts)
         if err is not None:
             # Annotate the originating node; do not abort the walk.
-            for node in nodes:
-                if node["full_table_name"] == name and node["error"] is None:
-                    node["error"] = err
-                    break
-            continue
-        for neighbor in neighbors:
-            if direction == "parents":
-                edges.append({"parent": neighbor, "child": name})
-            else:
-                edges.append({"parent": name, "child": neighbor})
-            if neighbor not in visited:
-                visited[neighbor] = depth + 1
-                nodes.append(
-                    {
-                        "full_table_name": neighbor,
-                        "depth": depth + 1,
-                        "error": None,
-                    }
-                )
-                queue.append((neighbor, depth + 1))
-    return nodes, edges, truncated, truncated_at_depth
+            nodes[name]["error"] = err
+        for neighbor, kind, next_skip in steps:
+            edge = (neighbor, name) if direction == "parents" else (name, neighbor)
+            # A part and its master point at each other; the first link counts.
+            if edge[::-1] not in edges:
+                edges.setdefault(edge, kind)
+            if not visited.is_news(neighbor, next_skip):
+                continue
+            visited.add(neighbor, next_skip)
+            nodes.setdefault(
+                neighbor,
+                {"full_table_name": neighbor, "depth": depth + 1, "error": None},
+            )
+            queue.append((neighbor, depth + 1, next_skip))
+    return (
+        list(nodes.values()),
+        [
+            {"parent": parent, "child": child, "kind": kind}
+            for (parent, child), kind in edges.items()
+        ],
+        truncated,
+        truncated_at_depth,
+    )
 
 
 def _bfs_path(
@@ -3132,8 +3573,8 @@ def _bfs_path(
     Returns ``(hops, truncated, truncated_at_depth, errors, incomplete)``.
 
     * ``hops`` is empty when no path was found within ``max_depth``;
-      otherwise it is the sequence of full-table names from
-      ``from_name`` to ``to_name``.
+      otherwise it lists the tables from ``from_name`` to ``to_name``, each
+      with its ``depth`` and the ``kind`` of link to it (see ``_path_steps``).
     * ``errors`` is a list of ``{"full_table_name", "error"}`` entries
       for every node whose ``children()`` lookup raised. The walk
       continues past those nodes — one bad neighbor lookup does not
@@ -3145,41 +3586,49 @@ def _bfs_path(
       the payload should treat the latter as "the tool does not know"
       rather than "no path."
     """
-    parent_of: dict[str, str | None] = {from_name: None}
-    queue: deque[tuple[str, int]] = deque([(from_name, 0)])
+    visited = code_graph.Visited(from_name)
+    # State (table, skip_parts) → the state before it and the kind of link.
+    came_from: dict[tuple[str, bool], tuple[tuple[str, bool] | None, str | None]] = {
+        (from_name, False): (None, None)
+    }
+    queue: deque[tuple[tuple[str, bool], int]] = deque([((from_name, False), 0)])
     truncated = False
     truncated_at_depth: int | None = None
-    errors: list[dict] = []
-    incomplete = False
+    errors: dict[str, str] = {}
+    hops: list[dict] = []
     while queue:
-        name, depth = queue.popleft()
+        state, depth = queue.popleft()
+        name, skip_parts = state
         if name == to_name:
-            chain: list[str] = []
-            current: str | None = name
+            current: tuple[str, bool] | None = state
             while current is not None:
-                chain.append(current)
-                current = parent_of[current]
-            chain.reverse()
-            hops = [
-                {"full_table_name": p, "depth": i}
-                for i, p in enumerate(chain)
-            ]
-            return hops, truncated, truncated_at_depth, errors, incomplete
+                before, kind = came_from[current]
+                hops.append({"full_table_name": current[0], "kind": kind})
+                current = before
+            hops.reverse()
+            for i, hop in enumerate(hops):
+                hop["depth"] = i
+            break
         if depth >= max_depth:
             if not truncated:
                 truncated = True
                 truncated_at_depth = depth
             continue
-        children, err = _path_neighbors(name, direction="children")
+        steps, err = _path_steps(name, direction="children", skip_parts=skip_parts)
         if err is not None:
-            errors.append({"full_table_name": name, "error": err})
-            incomplete = True
-            continue
-        for child in children:
-            if child not in parent_of:
-                parent_of[child] = name
-                queue.append((child, depth + 1))
-    return [], truncated, truncated_at_depth, errors, incomplete
+            errors[name] = err
+        for child, kind, next_skip in steps:
+            if visited.is_news(child, next_skip):
+                visited.add(child, next_skip)
+                came_from[child, next_skip] = (state, kind)
+                queue.append(((child, next_skip), depth + 1))
+    return (
+        hops,
+        truncated,
+        truncated_at_depth,
+        [{"full_table_name": n, "error": e} for n, e in errors.items()],
+        bool(errors),
+    )
 
 
 def _handle_resolve(
@@ -3188,7 +3637,7 @@ def _handle_resolve(
     *,
     timer: _Timer,
     src_root_used: Path | None,
-) -> _Resolved | int:
+) -> _Resolved:
     """Resolve a class; on failure, return an emitter exit code.
 
     Returns the ``_Resolved`` object on success, or the rc from the
@@ -3215,25 +3664,26 @@ def _handle_resolve(
             name, src=args.src, imports=tuple(args.imports)
         )
     except _AmbiguousClass as exc:
-        return _emit_ambiguous(
+        sys.exit(_emit_ambiguous(
             args=args, timer=timer, exc=exc, src_root=src_root_used
-        )
+        ))
     except _NotADataJointTable as exc:
-        return _emit_not_a_table(
+        sys.exit(_emit_not_a_table(
             args=args, timer=timer, exc=exc, src_root=src_root_used
-        )
-    except _DataJointUnavailable as exc:
-        return _emit_db_error(
+        ))
+    except _ImportFailed as exc:
+        sys.exit(_emit_db_error(
             args=args,
             timer=timer,
-            error_kind="datajoint_import",
-            message=f"DataJoint is not importable: {exc.original}",
+            error_kind=exc.kind,
+            message=exc.message,
+            hint=exc.hint,
             src_root=src_root_used,
-        )
+        ))
     except _ClassNotFound as exc:
-        return _emit_not_found(
+        sys.exit(_emit_not_found(
             args=args, timer=timer, exc=exc, src_root=src_root_used
-        )
+        ))
     if had_class_name:
         args.class_name = previous
     else:
@@ -3270,24 +3720,18 @@ def cmd_path(args: argparse.Namespace) -> int:
         from_resolved = _handle_resolve(
             args, from_name, timer=timer, src_root_used=src_root_used
         )
-        if isinstance(from_resolved, int):
-            return from_resolved
         to_resolved = _handle_resolve(
             args, to_name, timer=timer, src_root_used=src_root_used
         )
-        if isinstance(to_resolved, int):
-            return to_resolved
-        from_full = _full_table_name(from_resolved.cls)
-        to_full = _full_table_name(to_resolved.cls)
+        from_full = _declared_table_name(from_resolved.cls)
+        to_full = _declared_table_name(to_resolved.cls)
         if not from_full or not to_full:
             return _emit_db_error(
                 args=args,
                 timer=timer,
                 error_kind="schema",
                 message=(
-                    "could not retrieve full_table_name for one or both "
-                    "endpoints; the table may not be declared on the "
-                    "server"
+                    "one or both endpoints are not declared on this server"
                 ),
                 src_root=src_root_used,
                 resolved=from_resolved,
@@ -3340,17 +3784,14 @@ def cmd_path(args: argparse.Namespace) -> int:
     resolved = _handle_resolve(
         args, target_name, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(resolved, int):
-        return resolved
-    full_name = _full_table_name(resolved.cls)
+    full_name = _declared_table_name(resolved.cls)
     if not full_name:
         return _emit_db_error(
             args=args,
             timer=timer,
             error_kind="schema",
             message=(
-                f"could not retrieve full_table_name for {target_name!r}; "
-                "the table may not be declared on the server"
+                f"{target_name!r} is not declared on this server"
             ),
             src_root=src_root_used,
             resolved=resolved,
@@ -3467,15 +3908,12 @@ def cmd_describe(args: argparse.Namespace) -> int:
     src_root_used = _select_src_root(args.src)
 
     timer.mark("resolve")
-    result = _handle_resolve(
+    resolved = _handle_resolve(
         args, args.class_name, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(result, int):
-        return result
-    resolved = result
 
     timer.mark("heading")
-    try:
+    with _reporting(args, timer, src_root_used, resolved):
         cls_callable = resolved.cls
         rel = cls_callable()  # ty: ignore[call-non-callable]
         heading = rel.heading
@@ -3488,15 +3926,6 @@ def cmd_describe(args: argparse.Namespace) -> int:
             n: _describe_attribute(n, heading.attributes.get(n), primary_key)
             for n in all_names
         }
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=resolved,
-        )
 
     parents, parents_status, parents_error = _safe_runtime_metadata(
         rel, "parents"
@@ -3509,26 +3938,14 @@ def cmd_describe(args: argparse.Namespace) -> int:
     count: int | None = None
     if args.count:
         timer.mark("query")
-        try:
+        with _reporting(args, timer, src_root_used, resolved):
             count = len(rel)
-        except Exception as exc:
-            return _emit_db_error(
-                args=args,
-                timer=timer,
-                error_kind=_classify_dj_error(exc),
-                message=_scrub_secrets(str(exc)),
-                src_root=src_root_used,
-                resolved=resolved,
-            )
 
     payload = _stamp_envelope("describe", source_root=resolved.src_root)
     payload["db"] = _build_db_envelope()
     payload["query"] = {
         "class": args.class_name,
-        "resolved_class": f"{resolved.module}.{resolved.qualname}",
-        "module": resolved.module,
-        "qualname": resolved.qualname,
-        "resolution_source": resolved.source,
+        **resolved.query_fields(),
     }
     payload["describe"] = {
         "primary_key": list(primary_key),
@@ -3588,25 +4005,15 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
 
     # Parse user input BEFORE anything that imports Spyglass or
     # DataJoint. Malformed --key / --key-json / --fields are detected
-    # synchronously, with no cold Spyglass init cost — the entire
-    # invalid_query path stays under ~10 ms even on a slow interpreter.
-    # ``_select_src_root`` is intentionally NOT called here because its
-    # installed-package fallback does ``import spyglass``; resolving it
-    # eagerly would defeat the parser-fast-path discipline.
+    # synchronously, with no cold Spyglass init cost.
     try:
         restriction = _parse_key_args(args.key, args.key_json)
         fetch_fields = _parse_fields_arg(args.fields)
     except _InvalidQuery as exc:
         return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=None,
-            exc=exc,
-            src_root=None,
+            args=args, timer=timer, resolved=None, exc=exc, src_root=None,
         )
 
-    # Resolve src_root (may import spyglass for the installed-package
-    # fallback) and resolve the class.
     src_root_used = _select_src_root(args.src)
 
     # Merge-aware lookup branches off here. The merge handler shares
@@ -3643,12 +4050,9 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
         )
 
     timer.mark("resolve")
-    result = _handle_resolve(
+    resolved = _handle_resolve(
         args, args.class_name, timer=timer, src_root_used=src_root_used
     )
-    if isinstance(result, int):
-        return result
-    resolved = result
 
     timer.mark("heading")
 
@@ -3656,7 +4060,7 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
     # DataJoint connection / auth / schema errors; surface them as
     # db_error with the `error.kind` discriminator that ``info --json``
     # documents.
-    try:
+    with _reporting(args, timer, src_root_used, resolved):
         # `_Resolved.cls` is annotated `object` (the lazy-import discipline
         # forbids importing UserTable at type-check time). Runtime
         # narrowing via `_is_datajoint_user_table` already proved this is
@@ -3667,35 +4071,17 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
         heading = rel.heading
         heading_names: tuple[str, ...] = tuple(heading.names)
         heading_attributes = dict(heading.attributes)
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=resolved,
-        )
 
-    # Validate fields against the runtime heading. Both restriction
-    # keys and fetch fields are checked here; either being malformed
-    # is exit 2 invalid_query.
-    try:
+        # Validate fields against the runtime heading. Both restriction
+        # keys and fetch fields are checked here; either being malformed
+        # is exit 2 invalid_query.
         _validate_restriction_fields(restriction, heading_names)
         _validate_blob_restrictions(restriction, heading_attributes)
-        _validate_fetch_fields(fetch_fields, heading_names)
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=resolved,
-            exc=exc,
-            src_root=src_root_used,
-        )
+        restriction = _coerce_key_values(restriction, heading_attributes)
+        _validate_fetch_fields(fetch_fields, heading_names, heading_attributes)
 
-    # Apply restriction and run the query.
-    timer.mark("query")
-    try:
+        # Apply restriction and run the query.
+        timer.mark("query")
         restricted = rel & restriction if restriction else rel
         rows: list[dict] = []
         truncated = False
@@ -3712,27 +4098,7 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
             count = len(restricted) if truncated else len(fetched)
             fetched = fetched[: args.limit]
             timer.mark("serialize")
-            rows = [
-                {k: _safe_serialize_value(v) for k, v in row.items()}
-                for row in fetched
-            ]
-    except _InvalidQuery as exc:
-        return _emit_invalid_query(
-            args=args,
-            timer=timer,
-            resolved=resolved,
-            exc=exc,
-            src_root=src_root_used,
-        )
-    except Exception as exc:
-        return _emit_db_error(
-            args=args,
-            timer=timer,
-            error_kind=_classify_dj_error(exc),
-            message=_scrub_secrets(str(exc)),
-            src_root=src_root_used,
-            resolved=resolved,
-        )
+            rows = _serialize_rows(fetched, heading_attributes)
 
     # Build the success payload. Shape and field order match
     # ``PAYLOAD_ENVELOPES["find-instance"]``; the schema-envelope
@@ -3741,11 +4107,9 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
     payload["db"] = _build_db_envelope()
     payload["query"] = {
         "class": args.class_name,
-        "resolved_class": f"{resolved.module}.{resolved.qualname}",
-        "module": resolved.module,
-        "qualname": resolved.qualname,
-        "resolution_source": resolved.source,
+        **resolved.query_fields(),
         "restriction": restriction,
+        "warnings": _restriction_warnings(restriction, heading_attributes),
         "fields": fetch_fields,
         "mode": "count" if args.count else "rows",
     }
@@ -3767,26 +4131,48 @@ def cmd_find_instance(args: argparse.Namespace) -> int:
 def _classify_dj_error(exc: BaseException) -> str:
     """Map a DataJoint / pymysql exception to a stable ``error.kind``.
 
-    The discriminator promised by ``info --json``: ``connection`` /
-    ``auth`` / ``schema`` / ``datajoint_import``. Falls back to a
-    generic ``runtime`` for anything we cannot classify.
+    Returns ``read_only`` / ``config`` / ``auth`` / ``connection`` /
+    ``schema``, or ``runtime`` for anything we cannot classify.
+
+    A guard refusal is searched for along the whole exception chain because
+    DataJoint re-raises it as its own error (e.g. "could not be created").
 
     Auth-message check goes BEFORE the class-name check because pymysql
     raises ``OperationalError("(1045, 'Access denied...')")`` for
     auth failures — classifying that as ``connection`` would point an
     LLM at the wrong recovery (network / VPN troubleshooting instead
     of credential review). Message-text wins on the auth path; the
-    class-name list is the second-pass guard for true network failures.
+    class-name list then catches true network failures.
     """
+    for cause in _exception_chain(exc):
+        if hasattr(cause, "blocked"):
+            return "read_only"
+        if isinstance(cause, _ImportFailed):
+            return cause.kind
     name = type(exc).__name__
     msg = str(exc).lower()
+    code = _mysql_error_code(exc)
     if name == "AccessError" or "access denied" in msg:
         return "auth"
-    if name in ("LostConnectionError", "OperationalError", "InterfaceError"):
+    if name in ("LostConnectionError", "OperationalError", "InterfaceError") and (
+        code is None or 2000 <= code < 3000 or code in _SERVER_CONNECTION_ERRORS
+    ):
         return "connection"
-    if "schema" in msg or "table" in msg:
+    if "schema" in msg or "table" in msg or "unknown database" in msg:
         return "schema"
     return "runtime"
+
+
+# Too many connections, handshake failed, shutting down, host blocked or not
+# allowed, idle connection closed. Codes 2000 to 2999 come from the client and
+# are all about the connection; pymysql raises OperationalError for many
+# other server codes too, such as a lock timeout or a bad date.
+_SERVER_CONNECTION_ERRORS = frozenset({0, 1040, 1043, 1053, 1129, 1130, 4031})
+
+
+def _mysql_error_code(exc: BaseException) -> int | None:
+    code = exc.args[0] if exc.args else None
+    return code if isinstance(code, int) else None
 
 
 def _scrub_secrets(text: str) -> str:
@@ -3795,15 +4181,18 @@ def _scrub_secrets(text: str) -> str:
     Plan: never print raw passwords, connection URLs with credentials,
     or full tracebacks. DataJoint error text occasionally embeds parts
     of the connection string (especially ``OperationalError`` from
-    pymysql). Replace anything that looks like ``user:password@host``.
+    pymysql). Replace anything that looks like ``user:password@host``, and the
+    configured host if it is a URL.
     """
-    import re
-
-    # Replace `name:secret@host` with `name:***@host`.
-    text = re.sub(r"([\w\-.]+):[^@\s]+@", r"\1:***@", text)
+    host = getattr(sys.modules.get("datajoint"), "config", {}).get("database.host")
+    if host and _is_url(host):
+        text = text.replace(str(host), "***")
+    # Replace `name:secret@host` with `name:***@host`. Greedy, because a
+    # password can itself contain "@".
+    text = re.sub(r"([\w\-.]+):(?!//)\S+@", r"\1:***@", text)
     # Replace bare-password mentions.
     text = re.sub(
-        r"(password|secret|token|credential|api_key)[^\s]*[:=]\s*\S+",
+        r"(password|passwd|pwd|passphrase|secret|token|credential|api_key)[^\s]*[:=]\s*\S+",
         r"\1=***",
         text,
         flags=re.IGNORECASE,
@@ -3821,6 +4210,27 @@ def main() -> int:
     args = parser.parse_args()
     if args.cmd == "info":
         return cmd_info(args)
+    # Inside a paper export Spyglass logs every fetch to the export tables;
+    # a lookup made with this script is not part of the paper.
+    os.environ.pop("SPYGLASS_EXPORT_ID", None)
+    try:
+        return _dispatch(parser, args)
+    except Exception as exc:
+        # The contract is one JSON document; a traceback could also show
+        # connection details.
+        return _emit_db_error(
+            args=args,
+            timer=_Timer(),
+            error_kind=_classify_dj_error(exc),
+            message=_scrub_secrets(f"{type(exc).__name__}: {exc}"),
+            src_root=None,
+        )
+
+
+def _dispatch(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> int:
+    """Check cross-flag rules argparse cannot express, then run the command."""
     if args.cmd == "describe":
         return cmd_describe(args)
     if args.cmd == "path":
@@ -3841,6 +4251,23 @@ def main() -> int:
                 "--class is required (or use --merge-master MASTER --part PART "
                 "for merge-aware lookup)"
             )
+        if args.merge_master:
+            ignored = [
+                flag
+                for flag, value in (
+                    ("--intersect", args.intersect),
+                    ("--except", args.except_class),
+                    ("--join", args.join),
+                    ("--group-by", args.group_by),
+                    ("--group-by-table", args.group_by_table),
+                    ("--count-distinct", args.count_distinct),
+                )
+                if value
+            ]
+            if ignored:
+                parser.error(
+                    f"--merge-master cannot be combined with {', '.join(ignored)}"
+                )
         # In merge mode, ``args.class_name`` is what shared emitters
         # print as ``query.class``. Default it to merge_master so error
         # payloads always carry a non-null class identifier even when
@@ -3855,7 +4282,7 @@ def main() -> int:
         if (args.group_by or args.group_by_table) and not args.count_distinct:
             parser.error(
                 "--group-by / --group-by-table require --count-distinct FIELD; "
-                "free-form aggregates are out of MVP"
+                "free-form aggregates are not supported"
             )
         if args.count_distinct and not (args.group_by or args.group_by_table):
             parser.error(

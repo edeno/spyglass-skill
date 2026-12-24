@@ -1,33 +1,18 @@
 """Source-only AST index of Spyglass classes.
 
-Imported by `code_graph.py` (its three subcommands all consume this module's
-`scan()` output). No CLI; runs an in-module smoke test under ``__main__`` so
-a developer can sanity-check the AST walk against ``$SPYGLASS_SRC`` before
-building consumers.
+Imported by `code_graph.py`, `db_graph.py` and the repo's validator. No CLI;
+run as a script it scans ``$SPYGLASS_SRC`` and prints the class count and the
+time taken.
 
-Lifecycle
----------
-
-Prototype here. Upstream candidate: ``spyglass.utils.code_graph._index``
-(or wherever Spyglass eventually exposes a structured class-index API).
-Once Spyglass ships an equivalent, retire this module locally and have
-``code_graph.py`` import the upstream module. The three dataclasses
-(``ClassRecord`` / ``FKEdge`` / ``FieldSpec``) and the ``MIXIN_REGISTRY``
-/ ``MIXIN_ALIASES`` shape are stable enough to migrate as-is; the
-``parse_definition`` and ``scan`` functions overlap with what the
-validator's hand-curated ``KNOWN_CLASSES`` does, so an upstream merge
-would naturally fold ``KNOWN_CLASSES`` auto-derivation in at the same
-time (see ``docs/plans/code-graph-impl-plan.md`` § Out-of-scope).
-
-Contract guarantees (per docs/plans/code-graph-impl-plan.md):
+Contract guarantees:
 
 * Pure: no ``import spyglass`` or ``import datajoint`` — runs against a
   checked-out source tree on a machine with neither installed.
-* Bounded: ignores ``__pycache__/``, hidden dirs, and files with
-  ``SyntaxError`` (rather than crashing the whole index on one bad file).
+* Bounded: ignores ``__pycache__/`` and hidden dirs. A file that can't be
+  parsed doesn't stop the scan; it is listed in ``ClassIndex.skipped``.
 * Cached per-process via ``lru_cache(maxsize=1)``. Multiple CLI invocations
   each pay the ~0.4s walk once.
-* Multi-file class returns a list, not a single record. Consumers decide
+* A name maps to every class that has it, not to a single record. Consumers decide
   whether to disambiguate, error, or union.
 
 Schema is at ``schema_version == 1``. The fields below are part of the
@@ -35,28 +20,29 @@ contract; renaming/removing fields is a breaking change and requires a
 version bump.
 """
 
+from __future__ import annotations
+
 import ast
 import os
 import re
 import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, NamedTuple, get_args
 
 FKEdgeKind = Literal["fk", "proj", "nested_part", "merge_part"]
 TableTier = Literal["Manual", "Lookup", "Computed", "Imported", "Part"]
 AmbiguityReason = Literal["ambiguous", "version_mismatch"]
-SchemaStatus = Literal["ok", "unknown", "ambiguous", "version_mismatch", "placeholder"]
 
 _VERSION_FROM_PATH_RE = re.compile(r"/v(\d+)/")
 
 # Substrings that mark a `definition` as a non-DataJoint sentinel rather
 # than a real schema string. Spyglass's `common/custom_nwbfile.py` uses
-# "managed by SpyglassAnalysis" for its `AnalysisNwbfile` shadow; future
-# placeholders will use similar prose. Detection is content-based (not
+# "managed by SpyglassAnalysis" for its `AnalysisNwbfile` shadow.
+# Detection is content-based (not
 # parse-output-based) so a `parse_definition` regression that produced
 # empty fields for a real class is NOT silenced by the same filter.
 _PLACEHOLDER_DEFINITION_MARKERS = (
@@ -78,11 +64,9 @@ def _version_from_path(path: str | None) -> str | None:
     return f"v{m.group(1)}" if m else None
 
 
-def is_placeholder(rec: "ClassRecord") -> bool:
+def is_placeholder(rec: ClassRecord) -> bool:
     """True when ``rec.definition`` is a sentinel placeholder rather
-    than a real DataJoint schema. Public because ``code_graph.py``
-    consumes it cross-module — the previous underscore prefix lied
-    about scope."""
+    than a real DataJoint schema."""
     if rec.definition is None:
         return True
     text = rec.definition
@@ -100,7 +84,8 @@ MIXIN_REGISTRY: MappingProxyType[str, str] = MappingProxyType({
     # * `code_graph.py describe`'s `_walk_base` resolves these names
     #   when they appear as direct bases of a class. Concrete tables
     #   only declare the entry-point mixins (`SpyglassMixin`,
-    #   `SpyglassAnalysis`, `SpyglassIngestion`, `Merge`) as bases;
+    #   `SpyglassMixinPart`, `SpyglassAnalysis`, `SpyglassIngestion`,
+    #   `Merge`) as bases;
     #   transitive sub-mixins are reached by recursing into the
     #   entry mixins' own base chains.
     # * `code_graph.py find-method`'s `_ownership_kind` labels a
@@ -114,10 +99,12 @@ MIXIN_REGISTRY: MappingProxyType[str, str] = MappingProxyType({
     #
     # Entry-point mixins (declared as direct bases of concrete tables):
     "SpyglassMixin": "spyglass/utils/dj_mixin.py",
+    "SpyglassMixinPart": "spyglass/utils/dj_mixin.py",
     "SpyglassAnalysis": "spyglass/utils/dj_mixin.py",
     "SpyglassIngestion": "spyglass/utils/dj_mixin.py",
     "Merge": "spyglass/utils/dj_merge_tables.py",
     # Sub-mixins (reached via SpyglassMixin's base chain):
+    "BaseMixin": "spyglass/utils/mixins/base.py",
     "CautiousDeleteMixin": "spyglass/utils/mixins/cautious_delete.py",
     "ExportMixin": "spyglass/utils/mixins/export.py",
     "FetchMixin": "spyglass/utils/mixins/fetch.py",
@@ -131,9 +118,7 @@ MIXIN_REGISTRY: MappingProxyType[str, str] = MappingProxyType({
 # The merge-master base names that appear in ``ClassRecord.bases`` for
 # classes inheriting from the Merge mixin. Includes the ``_Merge`` alias
 # (see MIXIN_ALIASES below) so ``"_Merge" in MERGE_BASE_NAMES`` is the
-# single membership test downstream consumers use. Hardcoded both forms
-# rather than deriving from MIXIN_ALIASES because future merge bases
-# might not all live behind aliases.
+# single membership test downstream consumers use.
 MERGE_BASE_NAMES = frozenset({"Merge", "_Merge"})
 
 MIXIN_ALIASES: MappingProxyType[str, str] = MappingProxyType({
@@ -154,8 +139,8 @@ MIXIN_ALIASES: MappingProxyType[str, str] = MappingProxyType({
     # Direct callers of `MIXIN_ALIASES.get`: this module's
     # `resolve_base`, plus `_classify_base`, `_ownership_kind`, and
     # `_findmethod_payload` in `code_graph.py`. The merge-base
-    # detection site (`_finalize_fk_kinds` here, `_edge_meta` /
-    # `_master_part_kind` in code_graph.py) consults `MERGE_BASE_NAMES`
+    # detection sites (`_finalize_fk_kinds` here, `_is_merge_master`
+    # in code_graph.py) consult `MERGE_BASE_NAMES`
     # above directly — renaming an alias requires editing both this
     # dict AND the frozenset.
     "_Merge": "Merge",
@@ -170,22 +155,16 @@ assert all(v in MIXIN_REGISTRY for v in MIXIN_ALIASES.values()), (
     f"registry has {sorted(MIXIN_REGISTRY)}"
 )
 
-DATAJOINT_BASES = frozenset(
-    {
-        # Annotated, not walked. describe.py prints "see datajoint API
-        # reference" rather than enumerating these classes' methods.
-        "dj.Manual", "dj.Lookup", "dj.Computed", "dj.Imported", "dj.Part",
-        "Manual", "Lookup", "Computed", "Imported", "Part",
-    }
-)
-
 _TIER_FROM_BASE: dict[str, TableTier] = {
-    "dj.Manual": "Manual", "Manual": "Manual",
-    "dj.Lookup": "Lookup", "Lookup": "Lookup",
-    "dj.Computed": "Computed", "Computed": "Computed",
-    "dj.Imported": "Imported", "Imported": "Imported",
-    "dj.Part": "Part", "Part": "Part",
+    prefix + tier: tier for tier in get_args(TableTier) for prefix in ("dj.", "")
 }
+
+# Annotated, not walked. `code_graph.py describe` prints "see API reference"
+# rather than enumerating these classes' methods.
+DATAJOINT_BASES = frozenset(_TIER_FROM_BASE)
+
+# Spyglass bases that are themselves of one DataJoint tier.
+_TIER_FROM_BASE["SpyglassMixinPart"] = "Part"
 
 
 @dataclass(frozen=True)
@@ -233,6 +212,9 @@ class FKEdge:
     renames: tuple[tuple[str, str], ...] = ()
     evidence: str = ""
     evidence_line: int = 0
+    # For an imported target: the module it came from, as a path without
+    # ``.py`` (``"spyglass/decoding/v0/clusterless"``).
+    target_module: str | None = None
 
     def renames_dict(self) -> dict[str, str]:
         """Return ``{new: old}`` as a fresh dict for consumer ergonomics."""
@@ -264,14 +246,18 @@ class ClassRecord:
     parts: tuple[str, ...]
 
 
+class SkippedFile(NamedTuple):
+    """A source file the scan could not parse, and why."""
+    file: str
+    error: str
+
+
 @dataclass(frozen=True)
 class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
     """Frozen, tuple-backed index returned by ``scan()``.
 
     Wraps ``{class_name: tuple[ClassRecord, ...]}`` with first-class
-    helpers (`by_qualname`, `parent_map`, `child_map`,
-    `reverse_methods`, `resolve_base`) so consumers don't reach for
-    free functions in this module. Implements ``Mapping`` so existing
+    helpers (`reverse_methods`, `resolve_base`). Implements ``Mapping`` so existing
     callers using ``idx.get(name)``, ``idx.items()``, ``idx.values()``,
     ``name in idx`` continue to work.
 
@@ -280,6 +266,8 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
     the lru_cached scan output for every subsequent caller.
     """
     _by_name: Mapping[str, tuple[ClassRecord, ...]]
+    # Files the scan could not parse. Their classes are missing from the index.
+    skipped: tuple[SkippedFile, ...] = ()
 
     def __getitem__(self, name: str) -> tuple[ClassRecord, ...]:
         return self._by_name[name]
@@ -290,38 +278,68 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
     def __len__(self) -> int:
         return len(self._by_name)
 
-    def by_qualname(self, qualname: str) -> ClassRecord | None:
-        """Look up the unique ClassRecord by qualname, or None."""
-        short = qualname.rsplit(".", 1)[-1]
-        for rec in self._by_name.get(short, ()):
-            if rec.qualname == qualname:
-                return rec
-        return None
+    @cached_property
+    def references_by_target(self) -> dict[str, list[tuple[ClassRecord, FKEdge]]]:
+        """``{qualname a foreign key names: [(class declaring it, the edge)]}``."""
+        out: dict[str, list[tuple[ClassRecord, FKEdge]]] = {}
+        for records in self.values():
+            for rec in records:
+                for edge in rec.fk_edges:
+                    out.setdefault(edge.qualname_target, []).append((rec, edge))
+        return out
 
-    def child_map(self) -> dict[str, list[str]]:
-        return _child_map(self)
-
-    def parent_map(self) -> dict[str, list[str]]:
-        return _parent_map(self)
+    @cached_property
+    def parts_by_master(self) -> dict[str, list[ClassRecord]]:
+        """``{master qualname: [its parts]}``."""
+        out: dict[str, list[ClassRecord]] = {}
+        for records in self.values():
+            for rec in records:
+                if rec.master is not None:
+                    out.setdefault(rec.master, []).append(rec)
+        return out
 
     def reverse_methods(self) -> dict[str, list[ClassRecord]]:
-        return _reverse_method_index(self)
+        """``{method_name: [classes that define it at body level]}``.
+
+        Owners are sorted by ``(file, line)``.
+        """
+        out: dict[str, list[ClassRecord]] = {}
+        for records in self.values():
+            for rec in records:
+                for method in rec.methods:
+                    out.setdefault(method.name, []).append(rec)
+        for owners in out.values():
+            owners.sort(key=lambda r: (r.file, r.line))
+        return out
 
     def resolve_base(self, name: str) -> ClassRecord | None:
-        return _resolve_base(name, self)
+        """Resolve a base-class name to its ClassRecord, when possible.
+
+        An alias (``_Merge``) stands for its canonical name. For a registered
+        mixin only the registry path counts: None if no record is there, rather
+        than a same-named class elsewhere. Any other name resolves when exactly
+        one class has it.
+        """
+        canonical = MIXIN_ALIASES.get(name, name)
+        records = self.get(canonical, ())
+        path = MIXIN_REGISTRY.get(canonical)
+        if path is not None:
+            return next((r for r in records if r.file == path), None)
+        return records[0] if len(records) == 1 else None
 
     # ---------- Schema resolution (validator-facing) ----------------
 
     def schema_records(self, class_name: str) -> tuple[ClassRecord, ...]:
-        """Return top-level non-placeholder records for ``class_name``.
+        """Return the non-placeholder records whose qualname is ``class_name``.
 
-        Filters to top-level (`qualname == name`) — nested parts are
-        reachable via `by_qualname`. Filters out placeholder/shadow
-        records (e.g. `common/custom_nwbfile.py`'s `AnalysisNwbfile`
-        with a "managed by SpyglassAnalysis" sentinel definition).
+        A bare name matches top-level classes only; ``"Master.Part"``
+        matches nested parts. Placeholder/shadow records (e.g.
+        `common/custom_nwbfile.py`'s `AnalysisNwbfile` with a "managed
+        by SpyglassAnalysis" sentinel definition) are filtered out.
         """
+        short = class_name.rsplit(".", 1)[-1]
         return tuple(
-            r for r in self._by_name.get(class_name, ())
+            r for r in self._by_name.get(short, ())
             if r.qualname == class_name and not is_placeholder(r)
         )
 
@@ -342,148 +360,138 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
           ``<!-- pipeline-version: vN -->`` marker."
 
         Strict by design — schema SHAPE is a per-version contract that
-        must not be silently merged. Compare with `methods_for`, which
-        unions across versions (method existence is a yes/no question
-        that unions cleanly).
+        must not be silently merged.
         """
         records = self.schema_records(class_name)
-        if not records:
-            return None
-        if len(records) == 1:
-            return records[0]
+        if len(records) <= 1:
+            return records[0] if records else None
         if version is None:
             return None
         matching = [r for r in records if _version_from_path(r.file) == version]
         return matching[0] if len(matching) == 1 else None
 
-    def fields_for(
-        self,
-        class_name: str,
-        version: str | None = None,
-        _seen: set[str] | None = None,
-    ) -> set[str] | None:
-        """Field names accepted in restrictions on ``class_name`` (PK +
-        non-PK + projected FK new-names, walking transitive parents).
+    def _parent_record(
+        self, child: ClassRecord, edge: FKEdge, version: str | None,
+    ) -> ClassRecord | None:
+        """Resolve the table ``edge`` points at, as seen from ``child``.
 
-        Returns None on any unresolvable parent (matching
-        ``insert_fields_for``) so callers can distinguish "unknown"
-        from "ambiguous." Without that propagation a single-version
-        child whose multi-version transitive parent is unmarked would
-        field-check against an incomplete set and warn on legitimately-
-        inherited keys.
+        When several classes share the parent's name, the one in the module
+        the child imported it from wins, then one declared in the child's own
+        file, then one in the child's own pipeline version. ``version`` is the
+        fallback for unversioned children.
         """
-        if _seen is None:
-            _seen = set()
-        if class_name in _seen:
+        name = _edge_parent_name(child, edge)
+        imported = imported_record(self.schema_records(name), edge)
+        if imported is not None:
+            return imported
+        local = [r for r in self.schema_records(name) if r.file == child.file]
+        if len(local) == 1:
+            return local[0]
+        return self.resolve_record(name, _version_from_path(child.file) or version)
+
+    def _primary_key(
+        self,
+        rec: ClassRecord,
+        version: str | None,
+        seen: frozenset[ClassRecord] = frozenset(),
+    ) -> set[str] | None:
+        """Primary-key field names of ``rec``, or None if a parent is unresolved."""
+        if rec in seen:
             return set()  # cycle guard
-        _seen.add(class_name)
+        seen = seen | {rec}
+        fields = {f.name for f in rec.pk_fields}
+        for edge in rec.fk_edges:
+            if edge.in_pk:
+                inherited = self._inherited_fields(rec, edge, version, seen)
+                if inherited is None:
+                    return None
+                fields |= inherited
+        return fields
+
+    def _inherited_fields(
+        self,
+        child: ClassRecord,
+        edge: FKEdge,
+        version: str | None,
+        seen: frozenset[ClassRecord] = frozenset(),
+    ) -> set[str] | None:
+        """Fields ``edge`` adds to ``child``: the parent's primary key, renamed.
+
+        ``renames`` is {new: old} per the FKEdge contract, so ``old`` is
+        dropped and ``new`` added. A projection can also name secondary
+        attributes; those never reach the child, so they are left out.
+        """
+        parent = self._parent_record(child, edge, version)
+        if parent is None:
+            return None
+        parent_pk = self._primary_key(parent, version, seen)
+        if parent_pk is None:
+            return None
+        renames = {
+            new: old for new, old in edge.renames_dict().items() if old in parent_pk
+        }
+        return (parent_pk - set(renames.values())) | set(renames)
+
+    def fields_for(
+        self, class_name: str, version: str | None = None,
+    ) -> set[str] | None:
+        """All field names in the heading of ``class_name``.
+
+        These are the table's own fields plus, for every foreign key, the
+        parent's PRIMARY KEY fields with projection renames applied. A
+        parent's secondary fields never reach the child, whichever side of
+        the ``---`` the foreign key is on.
+
+        ``class_name`` may be a nested part (``"SpikeSortingOutput.CurationV1"``);
+        its ``-> master`` contributes the master's primary key.
+
+        Returns None if the class or any parent it needs is unresolvable,
+        so callers can tell "unknown" from "has no such field" instead of
+        checking against an incomplete set.
+        """
         rec = self.resolve_record(class_name, version)
         if rec is None:
             return None
-        fields = {f.name for f in rec.pk_fields} | {f.name for f in rec.non_pk_fields}
+        fields = {f.name for f in (*rec.pk_fields, *rec.non_pk_fields)}
         for edge in rec.fk_edges:
-            for new_name, _src in edge.renames:
-                fields.add(new_name)
-            parent_fields = self.fields_for(edge.parent, version, set(_seen))
-            if parent_fields is None:
+            inherited = self._inherited_fields(rec, edge, version)
+            if inherited is None:
                 return None
-            fields |= parent_fields
+            fields |= inherited
         return fields
 
     def insert_fields_for(
-        self,
-        class_name: str,
-        version: str | None = None,
-        _seen: set[str] | None = None,
+        self, class_name: str, version: str | None = None,
     ) -> set[str] | None:
-        """Field names valid for inserting into ``class_name``. Like
-        ``fields_for`` but applies projection renames properly:
-        ``-> Parent.proj(new='src')`` excludes ``src`` from the
-        accepted set and includes ``new``.
+        """Field names valid for inserting into ``class_name``.
 
-        Critical for the Apr 2026 linearization bug where
-        ``LinearizationSelection.insert1({"merge_id": ...})`` used the
-        un-projected parent field name (real name: ``pos_merge_id``).
-
-        Returns None on any unresolvable parent (vs. partial union) so
-        callers don't emit false positives when the chain is partially
-        ambiguous.
+        The same set as ``fields_for``: a row holds exactly the heading's
+        attributes, under their renamed names.
         """
-        if _seen is None:
-            _seen = set()
-        if class_name in _seen:
-            return set()
-        _seen.add(class_name)
-        rec = self.resolve_record(class_name, version)
-        if rec is None:
-            return None
-        fields = {f.name for f in rec.pk_fields} | {f.name for f in rec.non_pk_fields}
-        for edge in rec.fk_edges:
-            parent_fields = self.insert_fields_for(edge.parent, version, set(_seen))
-            if parent_fields is None:
-                return None
-            # `renames` is {new: old} per FKEdge contract: a parent field
-            # `old` is exposed on this child as `new`. Drop `old` from the
-            # acceptable set and add `new`.
-            renames = edge.renames_dict()
-            adjusted = set(parent_fields)
-            for old_name in renames.values():
-                adjusted.discard(old_name)
-            fields |= adjusted
-            fields |= set(renames.keys())
-        return fields
+        return self.fields_for(class_name, version)
 
     def pk_fields_for(
-        self,
-        class_name: str,
-        version: str | None = None,
-        _seen: set[str] | None = None,
+        self, class_name: str, version: str | None = None,
     ) -> set[str] | None:
         """Field names in ``class_name``'s primary key (transitively).
 
-        DataJoint propagates a parent's PK into a child's PK only for FK
-        edges declared above the ``---`` divider (``in_pk=True`` on the
-        FKEdge). Edges below ``---`` add non-PK FK columns. Walks only
-        the in_pk subset and applies projection renames the same way as
-        ``insert_fields_for``.
+        A parent's primary key joins the child's only for foreign keys
+        above the ``---`` divider (``in_pk=True`` on the FKEdge).
 
         Used by the partial-PK populate guard: a ``Table.populate({...})``
         whose dict is a strict subset of this set runs against every
         combination of the missing PK fields — usually wider scope than
         intended.
 
-        Returns None on any unresolvable parent (matching the rest of
-        the index API) so callers fail open rather than emit false
-        positives on partially-ambiguous chains.
+        Returns None on any unresolvable parent, like ``fields_for``.
         """
-        if _seen is None:
-            _seen = set()
-        if class_name in _seen:
-            return set()
-        _seen.add(class_name)
         rec = self.resolve_record(class_name, version)
-        if rec is None:
-            return None
-        fields = {f.name for f in rec.pk_fields}
-        for edge in rec.fk_edges:
-            if not edge.in_pk:
-                continue  # non-PK FK; doesn't propagate to PK
-            parent_pk = self.pk_fields_for(edge.parent, version, set(_seen))
-            if parent_pk is None:
-                return None
-            renames = edge.renames_dict()
-            adjusted = set(parent_pk)
-            for old_name in renames.values():
-                adjusted.discard(old_name)
-            fields |= adjusted
-            fields |= set(renames.keys())
-        return fields
+        return None if rec is None else self._primary_key(rec, version)
 
     def find_ambiguous_in_chain(
         self,
         class_name: str,
         version: str | None = None,
-        _seen: set[str] | None = None,
     ) -> tuple[str | None, AmbiguityReason | None]:
         """Walk ``class_name``'s FK chain and return ``(culprit, reason)``
         when the chain contains a class that caused ``resolve_record``
@@ -499,46 +507,70 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
           no record matches (typo, wrong marker, prose names a class
           only present at the other version).
         """
-        if _seen is None:
-            _seen = set()
-        if class_name in _seen:
-            return None, None
-        _seen.add(class_name)
-        records = self.schema_records(class_name)
-        if len(records) > 1:
-            if version is None:
-                return class_name, "ambiguous"
-            matching = [r for r in records if _version_from_path(r.file) == version]
-            if not matching:
-                return class_name, "version_mismatch"
-        elif len(records) == 1 and version is not None:
-            rec_version = _version_from_path(records[0].file)
-            if rec_version is not None and rec_version != version:
-                return class_name, "version_mismatch"
-        rec = self.resolve_record(class_name, version)
+        return self._ambiguity(
+            class_name, self.resolve_record(class_name, version), version, frozenset(),
+        )
+
+    def _ambiguity(
+        self,
+        name: str,
+        rec: ClassRecord | None,
+        version: str | None,
+        seen: frozenset[ClassRecord],
+    ) -> tuple[str | None, AmbiguityReason | None]:
+        """Recursive step of ``find_ambiguous_in_chain`` for one table."""
         if rec is None:
+            if not self.schema_records(name):
+                return None, None
+            return name, "ambiguous" if version is None else "version_mismatch"
+        if rec in seen:
             return None, None
+        if version is not None and len(self.schema_records(name)) == 1:
+            rec_version = _version_from_path(rec.file)
+            if rec_version is not None and rec_version != version:
+                return name, "version_mismatch"
         for edge in rec.fk_edges:
-            culprit, reason = self.find_ambiguous_in_chain(
-                edge.parent, version, set(_seen),
+            culprit, reason = self._ambiguity(
+                _edge_parent_name(rec, edge),
+                self._parent_record(rec, edge, version),
+                version,
+                seen | {rec},
             )
             if culprit is not None:
                 return culprit, reason
         return None, None
 
 
-def resolve_src_root(arg_src: str | None) -> Path:
-    """Pick the Spyglass src/ directory: --src flag wins, else $SPYGLASS_SRC.
+def imported_record(
+    records: tuple[ClassRecord, ...], edge: FKEdge,
+) -> ClassRecord | None:
+    """The one of ``records`` in the module ``edge``'s target was imported from.
 
-    Public because ``code_graph.py`` consumes it cross-module — the
-    previous underscore prefix lied about scope.
+    None when the target isn't imported, or when the module doesn't settle
+    it, such as a package that re-exports the class from elsewhere.
     """
+    if edge.target_module is None:
+        return None
+    module, package = f"{edge.target_module}.py", f"{edge.target_module}/"
+    found = [r for r in records if r.file == module or r.file.startswith(package)]
+    return found[0] if len(found) == 1 else None
+
+
+def _edge_parent_name(child: ClassRecord, edge: FKEdge) -> str:
+    """Real name of the table ``edge`` points at: no ``master``, no import alias."""
+    if edge.parent == "master" and child.master is not None:
+        return child.master
+    return edge.qualname_target
+
+
+def resolve_src_root(arg_src: str | None) -> Path:
+    """Pick the Spyglass src/ directory: --src flag wins, else $SPYGLASS_SRC."""
     if arg_src:
         return Path(arg_src).resolve()
     env = os.environ.get("SPYGLASS_SRC")
     if env:
         return Path(env).resolve()
-    # Exit 2 = usage error per code_graph.py's documented exit codes.
+    # Exit 2 = usage error, as in EXIT_CODES of the CLIs.
     print(
         "ERROR: pass --src PATH or set $SPYGLASS_SRC to the directory "
         "containing the `spyglass/` package.\n"
@@ -564,8 +596,8 @@ def _tier_from_bases(bases: tuple[str, ...]) -> TableTier | None:
     """Map an immediate base-list to a DJ tier, if one is present.
 
     Returns the first matching tier (Manual / Lookup / Computed / Imported /
-    Part) or None. Consumers handle transitive resolution (e.g. _Merge → Manual)
-    via the inheritance walk in describe.py.
+    Part) or None. A tier that comes from a base's own base is not looked up,
+    so a merge master has None.
     """
     for b in bases:
         if b in _TIER_FROM_BASE:
@@ -598,38 +630,43 @@ def _strip_inline_comment(line: str) -> str:
     return line.rstrip()
 
 
-def _flatten_multiline_projections(definition: str) -> str:
+def _flatten_multiline_projections(definition: str) -> list[tuple[int, str]]:
     """Collapse ``-> Foo.proj(\\n  ...\\n)`` into one logical line.
+
+    Returns ``(offset, line)`` pairs, where ``offset`` counts from 0 in the
+    original text and is the first line's for a collapsed projection.
 
     Only counts parens on FK lines so that non-FK fields with unbalanced
     parens (e.g. an `enum` field whose closing paren is on a separate line
     after a comment) can't accidentally trigger continuation buffering.
     Non-FK lines pass through verbatim.
     """
-    out: list[str] = []
+    out: list[tuple[int, str]] = []
     buf: list[str] = []
+    start = 0
     depth = 0
-    for raw in definition.splitlines():
+    for offset, raw in enumerate(definition.splitlines()):
         if depth == 0:
             if not is_foreign_key(raw):
-                out.append(raw)
+                out.append((offset, raw))
                 continue
             depth = raw.count("(") - raw.count(")")
             if depth > 0:
+                start = offset
                 buf.append(raw)
             else:
-                out.append(raw)
+                out.append((offset, raw))
                 depth = 0
         else:
             buf.append(raw.strip())
             depth += raw.count("(") - raw.count(")")
             if depth <= 0:
-                out.append(" ".join(buf))
+                out.append((start, " ".join(buf)))
                 buf = []
                 depth = 0
     if buf:
-        out.append(" ".join(buf))
-    return "\n".join(out)
+        out.append((start, " ".join(buf)))
+    return out
 
 
 def _parse_proj_renames(proj_body: str) -> dict[str, str]:
@@ -655,7 +692,7 @@ def _parse_proj_renames(proj_body: str) -> dict[str, str]:
     return out
 
 
-def _parse_fk_line(line: str, in_pk: bool, base_lineno: int, line_offset: int) -> FKEdge | None:
+def _parse_fk_line(line: str, in_pk: bool, lineno: int) -> FKEdge | None:
     """Parse a single ``-> ...`` line into an FKEdge.
 
     Returns None if the line doesn't shape-match an FK reference. Strips
@@ -708,7 +745,7 @@ def _parse_fk_line(line: str, in_pk: bool, base_lineno: int, line_offset: int) -
         in_pk=in_pk,
         renames=renames_tuple,
         evidence=stripped,
-        evidence_line=base_lineno + line_offset,
+        evidence_line=lineno,
     )
 
 
@@ -758,15 +795,15 @@ def parse_definition(
     ``"nested_part"`` / ``"merge_part"`` by the scanner after
     cross-referencing with the AST's nested-ClassDef structure.
 
+    ``base_lineno`` is the file line on which the string starts.
+
     Returns (pk_fields, non_pk_fields, fk_edges).
     """
-    flat = _flatten_multiline_projections(definition)
-    lines = flat.splitlines()
     in_pk = True
     pk_fields: list[FieldSpec] = []
     non_pk_fields: list[FieldSpec] = []
     fk_edges: list[FKEdge] = []
-    for offset, line in enumerate(lines):
+    for offset, line in _flatten_multiline_projections(definition):
         # DataJoint accepts any run of 3+ dashes as the PK / non-PK divider.
         # Real Spyglass source uses both `---` and `----` styles (e.g. four
         # dashes in `ripple/v1/ripple.py:140` for `RippleParameters`).
@@ -779,7 +816,7 @@ def parse_definition(
             in_pk = False
             continue
         if is_foreign_key(line):
-            edge = _parse_fk_line(line, in_pk, base_lineno, offset)
+            edge = _parse_fk_line(line, in_pk, base_lineno + offset)
             if edge is not None:
                 fk_edges.append(edge)
             continue
@@ -790,8 +827,8 @@ def parse_definition(
     return tuple(pk_fields), tuple(non_pk_fields), tuple(fk_edges)
 
 
-def _extract_definition(class_node: ast.ClassDef) -> str | None:
-    """Return the literal `definition` string assigned in a class body.
+def _extract_definition(class_node: ast.ClassDef) -> tuple[str, int] | None:
+    """The literal `definition` string in a class body, and the line it starts on.
 
     Handles plain single-quoted and triple-quoted ``definition = "..."``
     assignments. Returns None if no such assignment exists or the value
@@ -808,7 +845,7 @@ def _extract_definition(class_node: ast.ClassDef) -> str | None:
             continue
         value = stmt.value
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            return value.value
+            return value.value, value.lineno
     return None
 
 
@@ -881,9 +918,9 @@ def _walk_class_defs(
         master = parent_chain[-1] if parent_chain else None
         bases = tuple(_base_to_str(b) for b in stmt.bases)
         tier = _tier_from_bases(bases)
-        definition = _extract_definition(stmt)
+        definition, definition_line = _extract_definition(stmt) or (None, 0)
         if definition is not None:
-            pk, non_pk, fks = parse_definition(definition, stmt.lineno)
+            pk, non_pk, fks = parse_definition(definition, definition_line)
         else:
             pk, non_pk, fks = (), (), ()
         # Promote FK kind for nested-part references when the parent is one
@@ -922,23 +959,18 @@ def scan(src_root: Path) -> ClassIndex:
     """AST-walk ``src_root/spyglass/`` and return a ``ClassIndex``.
 
     Multi-file class names map to a tuple of records (no silent
-    first-wins). Files that fail to parse (rare) are skipped rather
-    than aborting the whole walk. Cached per-process via ``lru_cache`` so
-    consumers calling repeatedly pay the ~0.4s walk once. ``src_root``
-    is normalized via ``.resolve()`` so callers passing equivalent
-    paths (``Path("/x")`` vs ``Path("/x/")``) hit the same cache entry.
+    first-wins). Files that fail to parse (rare) don't abort the walk;
+    they are listed in ``ClassIndex.skipped``. Cached per-process via
+    ``lru_cache``, keyed on ``src_root`` as given, so consumers calling
+    repeatedly pay the walk once.
 
     The returned ``ClassIndex`` is frozen and tuple-backed — consumers
-    cannot mutate the cached value. Use the index's methods
-    (`parent_map`, `child_map`, `reverse_methods`, `resolve_base`,
-    `by_qualname`) rather than reaching for module-level free
-    functions; the free functions are kept as thin shims for backward
-    compatibility.
+    cannot mutate the cached value.
     """
     src_root = src_root.resolve()
     pkg = src_root / "spyglass"
     if not pkg.is_dir():
-        # Exit 2 = usage error per code_graph.py's documented exit codes.
+        # Exit 2 = usage error, as in EXIT_CODES of the CLIs.
         print(
             f"ERROR: {src_root} does not contain a `spyglass/` package. "
             f"Pass --src pointing at the directory containing it.",
@@ -946,25 +978,75 @@ def scan(src_root: Path) -> ClassIndex:
         )
         sys.exit(2)
     building: dict[str, list[ClassRecord]] = {}
+    imports: dict[str, dict[str, dict[str, _ImportedAs]]] = {}
+    skipped: list[SkippedFile] = []
     for py_file in sorted(pkg.rglob("*.py")):
-        # Skip __pycache__ and hidden dirs (rglob already skips dotfiles
-        # at top level but not nested .pyc directories).
-        if any(part.startswith(".") or part == "__pycache__" for part in py_file.parts):
-            continue
-        try:
-            tree = ast.parse(py_file.read_text(), filename=str(py_file))
-        except (SyntaxError, UnicodeDecodeError, OSError):
+        # Only folders inside the package count: the package itself may be
+        # installed under a hidden one, such as `.venv/`.
+        inside = py_file.relative_to(pkg).parts
+        if any(part.startswith(".") or part == "__pycache__" for part in inside):
             continue
         rel_path = str(py_file.relative_to(src_root))
+        try:
+            # Bytes, so Python applies the file's own encoding, not the locale's.
+            tree = ast.parse(py_file.read_bytes(), filename=str(py_file))
+        except (SyntaxError, ValueError, OSError) as exc:
+            skipped.append(SkippedFile(rel_path, f"{type(exc).__name__}: {exc}"))
+            continue
+        imports[rel_path] = _imported_names(tree, rel_path)
         for record in _walk_class_defs(tree, rel_path):
             building.setdefault(record.name, []).append(record)
-    _finalize_fk_kinds(building)
-    return ClassIndex(_by_name=MappingProxyType({
-        name: tuple(records) for name, records in building.items()
-    }))
+    _finalize_fk_kinds(building, imports)
+    return ClassIndex(
+        _by_name=MappingProxyType({
+            name: tuple(records) for name, records in building.items()
+        }),
+        skipped=tuple(skipped),
+    )
 
 
-def _finalize_fk_kinds(index: dict[str, list[ClassRecord]]) -> None:
+class _ImportedAs(NamedTuple):
+    """What a name stands for after ``from module import A [as B]``."""
+    name: str
+    module: str | None  # path without ``.py``; None outside the package
+
+
+def _imported_names(
+    tree: ast.Module, rel_path: str,
+) -> dict[str, dict[str, _ImportedAs]]:
+    """Imported names in effect at each top-level class of one file.
+
+    ``{class name: {name: what it stands for}}``. A ``definition`` is resolved
+    when its class is declared, so a later class or import that takes over the
+    name counts only for the classes below it.
+    """
+    current: dict[str, _ImportedAs] = {}
+    at_class: dict[str, dict[str, _ImportedAs]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                current[alias.asname or alias.name] = _ImportedAs(
+                    alias.name, _imported_module_path(stmt, rel_path),
+                )
+        elif isinstance(stmt, ast.ClassDef):
+            at_class[stmt.name] = dict(current)
+            current.pop(stmt.name, None)
+    return at_class
+
+
+def _imported_module_path(stmt: ast.ImportFrom, rel_path: str) -> str | None:
+    """``from ..v0.sel import X`` in ``rel_path`` as a path without ``.py``."""
+    module = stmt.module.split(".") if stmt.module else []
+    if stmt.level:
+        package = rel_path.split("/")[:-1]
+        module = package[:len(package) - stmt.level + 1] + module
+    return "/".join(module) or None
+
+
+def _finalize_fk_kinds(
+    index: dict[str, list[ClassRecord]],
+    imports: Mapping[str, Mapping[str, Mapping[str, _ImportedAs]]],
+) -> None:
     """Upgrade FK ``kind`` from ``"fk"`` to ``"nested_part"`` / ``"merge_part"``.
 
     A second pass once the index is built. For each FK edge whose target is
@@ -972,7 +1054,9 @@ def _finalize_fk_kinds(index: dict[str, list[ClassRecord]]) -> None:
     ``"nested_part"``. If the master class inherits from ``_Merge``, upgrade
     further to ``"merge_part"``. Plain ``-> Foo`` references where Foo is a
     top-level class stay ``"fk"``; ``-> Foo.proj(...)`` references stay
-    ``"proj"``.
+    ``"proj"``. An imported target (``imports``, per file and top-level class)
+    gets its module as ``target_module`` and, if it was renamed, the real class
+    name as its ``qualname_target``.
     """
     # Build lookup: which qualnames are nested parts, and which masters are
     # merge masters. A merge master is a class whose bases include `_Merge`
@@ -996,7 +1080,18 @@ def _finalize_fk_kinds(index: dict[str, list[ClassRecord]]) -> None:
             if not rec.fk_edges:
                 continue
             new_edges = []
+            top_class = rec.qualname.partition(".")[0]
+            in_effect = imports.get(rec.file, {}).get(top_class, {})
             for edge in rec.fk_edges:
+                head, dot, rest = edge.parent.partition(".")
+                real = in_effect.get(head)
+                if real is not None:
+                    edge = replace(
+                        edge,
+                        qualname_target=f"{real.name}{dot}{rest}",
+                        target_module=real.module,
+                    )
+                target = edge.qualname_target
                 if edge.kind == "fk" and edge.parent == "master" and rec.master is not None:
                     new_edges.append(replace(
                         edge,
@@ -1004,11 +1099,10 @@ def _finalize_fk_kinds(index: dict[str, list[ClassRecord]]) -> None:
                         qualname_target=rec.master,
                         kind="merge_part" if rec.master in merge_masters else "nested_part",
                     ))
-                elif edge.kind == "fk" and "." in edge.parent and edge.parent in parts_set:
-                    master = edge.parent.rsplit(".", 1)[0]
+                elif edge.kind == "fk" and "." in target and target in parts_set:
+                    master = target.rsplit(".", 1)[0]
                     new_edges.append(replace(
                         edge,
-                        qualname_target=edge.parent,
                         kind="merge_part" if master in merge_masters else "nested_part",
                     ))
                 else:
@@ -1017,141 +1111,8 @@ def _finalize_fk_kinds(index: dict[str, list[ClassRecord]]) -> None:
             records[i] = replace(rec, fk_edges=tuple(new_edges))
 
 
-# ---------------------------------------------------------------------------
-# Index queries — implemented as private functions so ClassIndex can call
-# them, then re-exported as module-level shims for backward compatibility.
-# ---------------------------------------------------------------------------
-
-
-def _child_map(
-    index: Mapping[str, tuple[ClassRecord, ...]],
-) -> dict[str, list[str]]:
-    out: dict[str, list[str]] = {}
-    for records in index.values():
-        for rec in records:
-            for edge in rec.fk_edges:
-                out.setdefault(edge.qualname_target, []).append(rec.qualname)
-    return out
-
-
-def _parent_map(
-    index: Mapping[str, tuple[ClassRecord, ...]],
-) -> dict[str, list[str]]:
-    out: dict[str, list[str]] = {}
-    for records in index.values():
-        for rec in records:
-            out.setdefault(rec.qualname, [])
-            for edge in rec.fk_edges:
-                out[rec.qualname].append(edge.qualname_target)
-    return out
-
-
-def _reverse_method_index(
-    index: Mapping[str, tuple[ClassRecord, ...]],
-) -> dict[str, list[ClassRecord]]:
-    out: dict[str, list[ClassRecord]] = {}
-    for records in index.values():
-        for rec in records:
-            for method in rec.methods:
-                out.setdefault(method.name, []).append(rec)
-    for method_name, owners in out.items():
-        out[method_name] = sorted(owners, key=lambda r: (r.file, r.line))
-    return out
-
-
-def _resolve_base(
-    name: str,
-    index: Mapping[str, tuple[ClassRecord, ...]],
-    mixin_registry: MappingProxyType[str, str] = MIXIN_REGISTRY,
-    mixin_aliases: MappingProxyType[str, str] = MIXIN_ALIASES,
-) -> ClassRecord | None:
-    canonical = mixin_aliases.get(name, name)
-    if canonical in mixin_registry:
-        target_path = mixin_registry[canonical]
-        for rec in index.get(canonical, ()):
-            if rec.file == target_path:
-                return rec
-        return None  # Registry path missed — caller annotates rather than guesses.
-    records = index.get(canonical, ())
-    if len(records) == 1:
-        return records[0]
-    return None
-
-
-# Backward-compat shims (callers still use these as `_index.parent_map(idx)`
-# etc; new code should prefer `idx.parent_map()` / `idx.resolve_base(...)`).
-def child_map(index):
-    """Inverse of the parent map: parent qualname → list of child qualnames.
-
-    Keys are ``edge.qualname_target`` (consistent qualname space) — for plain
-    ``-> Foo`` references where Foo is a top-level class, qualname_target ==
-    parent == "Foo"; for ``-> master`` resolved edges, qualname_target is
-    the master's qualname; for ``-> Foo.Bar`` part references,
-    qualname_target is ``"Foo.Bar"``. Used by ``code_graph.py path --down``.
-    Multi-file parent names map to multiple child entries; consumers should
-    disambiguate before calling.
-
-    Prefer ``ClassIndex.child_map()`` in new code.
-    """
-    return _child_map(index)
-
-
-def parent_map(index):
-    """Forward map: child qualname → list of parent qualnames.
-
-    Used by ``code_graph.py path --to`` (BFS from TO walking parents) and
-    ``--up`` (collect all ancestors). Symmetric with ``child_map``.
-
-    Prefer ``ClassIndex.parent_map()`` in new code.
-    """
-    return _parent_map(index)
-
-
-def reverse_method_index(index):
-    """Build ``{method_name: [classes that define it at body level]}``.
-
-    Used by ``code_graph.py find-method``. Owners sorted by ``(file,
-    line)`` for cross-platform determinism. Prefer
-    ``ClassIndex.reverse_methods()`` in new code.
-    """
-    return _reverse_method_index(index)
-
-
-def resolve_base(
-    name: str,
-    index,
-    mixin_registry: MappingProxyType[str, str] = MIXIN_REGISTRY,
-    mixin_aliases: MappingProxyType[str, str] = MIXIN_ALIASES,
-) -> ClassRecord | None:
-    """Resolve a base-class name to its ClassRecord, when possible.
-
-    Used by ``code_graph.py describe`` to walk inheritance through
-    ``SpyglassMixin`` / ``Merge``. Resolution order:
-
-    1. If ``name`` is a known alias (e.g. ``_Merge`` → ``Merge``), look
-       up the canonical name in the registry.
-    2. If the (resolved) name is in ``mixin_registry``, the registry path
-       is authoritative — if no record matches the registered path,
-       return None rather than silently picking a same-named class
-       elsewhere.
-    3. For names not in the registry, return the unique top-level record
-       if there's exactly one match. Otherwise return None and let the
-       caller annotate or warn.
-
-    Prefer ``ClassIndex.resolve_base(name)`` in new code; the registries
-    are consulted via the module-level constants either way.
-    """
-    return _resolve_base(name, index, mixin_registry, mixin_aliases)
-
-
 def _smoke() -> int:
-    """Two-line sanity check for the AST walk.
-
-    Run with ``python skills/spyglass/scripts/_index.py`` (after exporting
-    ``$SPYGLASS_SRC``). Prints class count + scan time. Anything richer
-    is intentionally out of scope per the impl plan — deeper validation
-    lands with the consumer subcommands.
-    """
+    """Print the class count and scan time for ``$SPYGLASS_SRC``."""
     import time
 
     src_root = resolve_src_root(None)

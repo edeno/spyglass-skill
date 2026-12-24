@@ -1,18 +1,26 @@
 # Spyglass Installation
 
-Installing Spyglass via the installer, pip, conda, or from source. For configuration of an existing install, see [setup_config.md](setup_config.md). For common errors, see [setup_troubleshooting.md](setup_troubleshooting.md).
+Installing Spyglass with the installer, or by hand from an environment file, source, or pip. To configure an existing install, see [setup_config.md](setup_config.md). For errors, see [setup_troubleshooting.md](setup_troubleshooting.md).
 
 ## Contents
 
+- [Prerequisites](#prerequisites)
 - [Installation Methods](#installation-methods)
+- [Env drift and upstream breakages](#env-drift-and-upstream-breakages)
 - [Environment Setup Scenarios](#environment-setup-scenarios)
 - [Installer and Validator Scripts](#installer-and-validator-scripts)
+
+## Prerequisites
+
+- Python 3.10 to 3.12 (`requires-python` in `pyproject.toml`). An older Python fails with `ImportError: cannot import name 'TypeAlias' from 'typing'`.
+- conda or mamba (miniforge works well).
+- About 10 GB of disk for a minimal install, 25 GB for a full one.
+- macOS or Linux. Windows support is experimental.
+- A MySQL server: the lab's, or a local one in Docker.
 
 ## Installation Methods
 
 ### Automated Installer (Recommended)
-
-The fastest path from zero to working environment:
 
 ```bash
 git clone https://github.com/LorenFrankLab/spyglass.git
@@ -21,7 +29,41 @@ python scripts/install.py
 conda activate spyglass
 ```
 
-The installer handles conda environment creation, database setup, directory creation, and validation. See [Installer and Validator Scripts](#installer-and-validator-scripts) for all CLI options.
+It builds the conda environment, installs Spyglass from the checkout, sets up the database connection and data directories, and validates the result.
+
+**The user should run it in their own terminal.** It asks questions, including for passwords, and will hang or fail in a non-interactive shell. Preview it with `--dry-run`. Flags that remove questions are listed under [`scripts/install.py`](#scriptsinstallpy).
+
+Use the methods below only if the installer can't be used.
+
+### conda (from environment file)
+
+```bash
+conda env create -f environments/environment_min.yml
+conda activate spyglass
+pip install -e .
+```
+
+Run `pip install -e .` even though the environment file already installs Spyglass: that copy is not linked to the checkout, so later `git pull`s would have no effect.
+
+`environment_min.yml` is the default choice. The others in `environments/`:
+
+| File | Environment name | Use for |
+|---|---|---|
+| `environment_min.yml` | `spyglass` | Default |
+| `environment.yml` | `spyglass` | All optional dependencies, including `mountainsort4` |
+| `environment_dlc.yml` | `spyglass-dlc` | DeepLabCut |
+| `environment_moseq_cpu.yml`, `environment_moseq_gpu.yml` | `spyglass-moseq-cpu`, `spyglass-moseq-gpu` | Keypoint MoSeq |
+
+To use another name, edit `name:` in the file first. `mamba` works in place of `conda`.
+
+### From Source, inside an existing Spyglass environment (development)
+
+```bash
+conda activate spyglass
+git clone https://github.com/LorenFrankLab/spyglass.git
+cd spyglass
+pip install -e .   # source edits take effect on the next Python start
+```
 
 ### pip (into an existing environment)
 
@@ -29,245 +71,108 @@ The installer handles conda environment creation, database setup, directory crea
 pip install spyglass-neuro
 ```
 
-This installs Spyglass and its core Python dependencies but does not create a conda environment or configure the database. Set up DataJoint manually — most users put credentials in `~/.datajoint_config.json` (the path Spyglass's installer writes; see "What the installer actually does" below) or a per-project `dj_local_conf.json` next to your code; both are honored by DataJoint. Environment variables work too.
+This sets up neither an environment nor a database connection; do those as described in [setup_config.md](setup_config.md). Sorters and DeepLabCut are not included. `mountainsort4` also needs `pybind11`; if its build fails, run `conda install -c conda-forge pybind11` first.
 
-Pure pip skips two things the conda path provides automatically: the environment itself and the DataJoint config. It is also less reliable for **optional / heavier pipeline extras** — spike-sorting binaries (`mountainsort4`) and filtering / FFT libraries (`ghostipy` — used by `common/common_filter.py`, not a sorter; `pyfftw`) often need conda-forge binaries, and DLC has its own environment file (`environments/environment_dlc.yml`). Verify against the install you need: `pyproject.toml` lists what pure pip will install; the `environments/*.yml` files list the extras conda-forge provides. Use the automated installer or `conda env create -f environments/environment.yml` + `pip install -e .` unless you have a specific reason to avoid conda.
+## Env drift and upstream breakages
 
-### conda (from environment file)
+Installing one package into a working environment can move shared dependencies (`numpy`, `setuptools`, `pydot`, `networkx`) and break Spyglass. Typical symptoms:
 
-Spyglass provides environment files in the `environments/` directory. The Setup notebook (`notebooks/00_Setup.ipynb`) recommends the minimal file as the starting point — `environment.yml` is the full, heavier install. Examples in this section use `conda` for consistency; `mamba` is a faster drop-in alternative for `env create` / `update` / `remove` if installed (`scripts/validate.py` accepts either, and the automated installer prefers `mamba` when available).
+- `AttributeError` for `np.issctype`: numpy 2 was installed. Spyglass needs `numpy<2`.
+- `module 'cv2' has no attribute 'gapi'`: `opencv-python` and `opencv-python-headless` share one `cv2` folder and overwrite each other. Uninstall both, then reinstall `opencv-python`.
+- `"ndx-franklab-novela is not a namespace"`
+- `pkg_resources` errors after a `setuptools` upgrade
+- `ImportError: cannot import name 'OpticalFiberLocationsTable' from 'ndx_optogenetics'`: that package doesn't match the version Spyglass pins
 
-```bash
-# Minimal environment (recommended default — faster install)
-conda env create -f environments/environment_min.yml
+Before adding a package, run `pip install --dry-run <pkg>` and check that no shared dependency moves.
 
-# Full environment (includes optional deps — larger install)
-conda env create -f environments/environment.yml
+**First fix.** From the checkout, `pip install -e .` restores the versions Spyglass pins.
 
-# With DeepLabCut support — creates a different env name (spyglass-dlc),
-# and the MoSeq files use spyglass-moseq-cpu / spyglass-moseq-gpu.
-# Check `name:` at the top of the file before activating.
-conda env create -f environments/environment_dlc.yml
-```
-
-After creating the environment, install Spyglass itself. The env name is `spyglass` for `environment.yml` / `environment_min.yml`, but `spyglass-dlc` / `spyglass-moseq-cpu` / `spyglass-moseq-gpu` for the specialty variants:
+**Rebuild, if that isn't enough.** This deletes the environment, including every package the user added, so save a list and confirm first. Data and the DataJoint config are not touched.
 
 ```bash
-conda activate spyglass          # or: spyglass-dlc, spyglass-moseq-cpu, etc.
+conda activate spyglass && pip freeze > ~/spyglass_env_before.txt
+conda deactivate
+conda env remove -n spyglass
+conda env create -f environments/environment_min.yml   # or the file it was built from
+conda activate spyglass
 pip install -e .
 ```
 
-### From Source — inside an existing Spyglass environment (development)
-
-This snippet assumes a Spyglass conda env is already active (created via the automated installer or one of the `environments/*.yml` files). For a *fresh* setup, run `python scripts/install.py` or `conda env create -f environments/environment_min.yml` first; install order matters — env creation first, then `pip install -e .` against that env.
-
-```bash
-git clone https://github.com/LorenFrankLab/spyglass.git
-cd spyglass
-pip install -e .   # against the already-active Spyglass env
-```
-
-The `-e` flag installs in editable mode so changes to the source are reflected immediately.
-
-### Env drift and upstream breakages
-
-`pip install <onepkg>` into an existing Spyglass env silently upgrades
-transitive deps (especially `numpy`, `setuptools`, `pydot`, `networkx`)
-and breaks otherwise-working installs. Symptoms include:
-
-- `AttributeError` deep in `cv2.gapi` on import
-- `"ndx-franklab-novela is not a namespace"`
-- `dj.Diagram(...)._repr_svg_` → "Node names and attributes should not contain ':'"
-- `pkg_resources` errors after `setuptools>=82`
-- `RuntimeError: Undefined plan with nthreads` from `pyfftw 0.13.0`
-
-**Fix.** Recreate the env from the current env file under `environments/` — `environments/environment_min.yml` is the recommended default per [§ conda (from environment file)](#conda-from-environment-file); `environments/environment.yml` is the heavier full install:
-
-```bash
-conda env update --file environments/environment_min.yml --prune
-# OR for a clean rebuild:
-conda env remove -n spyglass && conda env create -f environments/environment_min.yml
-```
-
-Do NOT `pip install <pkg>` piecemeal into a working env — the next `pip
-install` will almost certainly overwrite a pinned version Spyglass
-relies on. When you must, run `pip install --dry-run <pkg>` first and
-check which transitive deps pip wants to move.
-
-### Prerequisites
-
-- Python 3.10 – 3.12 (check `pyproject.toml` `requires-python` for the
-  current range). Common version-pin symptoms:
-
-  | Python version | Error you'll see |
-  |---|---|
-  | 3.9 | `ImportError: cannot import name 'TypeAlias' from 'typing'` |
-  | 3.10+ against an old MySQL server | `OperationalError (2003) [SSL: SSLV3_ALERT_HANDSHAKE_FAILURE]` — either upgrade the server's TLS or set `database.use_tls: false` for local dev |
-
-- On macOS, `pyfftw` has no PyPI wheels; use conda-forge:
-  `conda install -c conda-forge pyfftw pybind11` before `pip install -e .`.
-- If you see `Cargo, the Rust package manager, is not installed` during
-  a jupyter-lab dependency build, install Rust via rustup — or
-  preferably install via `environment.yml` which pulls prebuilt wheels.
-- conda or mamba package manager (miniforge recommended)
-- ~10 GB disk space for minimal install, ~25 GB for full
-- macOS or Linux (Windows is experimental)
-- **Self-hosted MySQL 8 only** — vanilla MySQL 8 caps InnoDB composite-PK
-  index size at 3072 bytes, and some Spyglass tables exceed this with
-  default `utf8mb4` widths. Use the `datajoint/mysql:8.0` Docker image
-  (or ensure your MySQL 8 server uses `ROW_FORMAT=DYNAMIC`, which is
-  the MySQL 8 default). Note: `innodb_large_prefix` was deprecated in
-  MySQL 5.7 and removed in 8.0 (it's effectively always-on), so don't
-  set it in `my.cnf` — depending on minor version it'll error or be
-  silently ignored. A production lab DB that has been running Spyglass
-  for a while is usually pre-tuned by its admin; you will generally
-  only hit this on a fresh self-host.
-- **`ndx-optogenetics` pin** — Spyglass's `pyproject.toml` currently
-  pins `ndx-optogenetics==0.3.0`. Earlier Spyglass releases pinned
-  0.2.0, so mixed-version installs (old Spyglass + new extension, or
-  the reverse) can raise `ImportError: cannot import name
-  'OpticalFiberLocationsTable' from 'ndx_optogenetics'` on
-  `from spyglass.common import ...`. Check both versions with
-  `pip show ndx-optogenetics spyglass-neuro`; `pip install -e .` on a
-  current Spyglass checkout pulls the matching pin.
+If the create step fails on a corrupt or stale download, run `conda clean --all` and retry.
 
 ## Environment Setup Scenarios
 
 ### Local Development with Docker Database
 
-Best for trying out Spyglass or solo development:
-
 ```bash
 python scripts/install.py --docker
 ```
 
-This starts a MySQL container on localhost:3306. The default credentials are `root` with a tutorial password. Config is saved to `~/.datajoint_config.json`.
-
-**Pin the Docker image tag.** `datajoint/mysql:latest` currently points
-at a MySQL 5 image whose SSL ciphers don't handshake with modern
-`pymysql` / OpenSSL defaults; `dj.conn()` raises
-`SSLError: SSLV3_ALERT_HANDSHAKE_FAILURE`. Use
-`datajoint/mysql:8.0` explicitly, or for local dev disable TLS:
-`dj.config['database.use_tls'] = False`.
+Starts MySQL at localhost:3306 from the `datajoint/mysql:8.0` image, with user `root` and a tutorial password. If you run the container yourself, use that same tag. An older server can fail with `SSLV3_ALERT_HANDSHAKE_FAILURE`. For a localhost server, set `database.use_tls` to `false`.
 
 ### Joining an Existing Lab (Remote Database)
-
-For connecting to a lab's shared database:
 
 ```bash
 python scripts/install.py --remote --db-host db.example.test --db-user testuser
 ```
 
-You will be prompted for your password. The installer enables TLS automatically for remote hosts.
+The user runs this themselves: it asks for the password and then offers to change it on the server. TLS is turned on for remote hosts.
 
 ### Non-Interactive / CI Setup
 
-For automated environments, set variables and use CLI flags:
-
 ```bash
 export SPYGLASS_BASE_DIR=/data/spyglass
-export SPYGLASS_DB_PASSWORD=secret
-python scripts/install.py --minimal --remote --db-host db.example.test --db-user testuser
+python scripts/install.py --minimal --docker
 ```
 
-### Config-Only Mode (No Environment Creation)
+Choosing the install type, database, and base directory up front removes those questions. It still asks if a `spyglass` environment (unless `--force`, which overwrites it) or a `~/.datajoint_config.json` already exists. A remote database can't be set up unattended because of the password-change question; use config-only mode for that.
 
-To generate just the DataJoint config file without creating a conda environment:
+### Config-Only Mode (No Environment Creation)
 
 ```bash
 python scripts/install.py --config-only --remote --db-host db.example.test --db-user testuser --base-dir ~/data
 ```
 
-This writes `~/.datajoint_config.json` (the global DataJoint config). The installer's `run_config_only()` / `create_database_config()` helpers in `scripts/install.py` always target the home-directory file (`scripts/install.py:1407, 3070`), not a per-project `dj_local_conf.json`. The file contains a plaintext `database.password` — never `Read` / `cat` it; use `python skills/spyglass/scripts/scrub_dj_config.py` to inspect safely. See [setup_config.md](setup_config.md) § "Reading the config file safely".
+Writes `~/.datajoint_config.json` and nothing else. It asks for the password unless `SPYGLASS_DB_PASSWORD` is set, and asks before replacing an existing file (back up, overwrite, or keep).
+
+The installer always stores the password in that file as plaintext. Never `Read` or `cat` it; see [Reading the config file safely](setup_config.md#reading-the-config-file-safely).
 
 ### Lab Administrator Setup
 
-Lab admins can pre-configure shared settings so new members only need to provide credentials. Two approaches:
-
-1. **Environment variables** in a shared profile (e.g., `/etc/profile.d/spyglass.sh`):
-   ```bash
-   export SPYGLASS_BASE_DIR="/lab/shared/data"
-   ```
-
-2. **Lab-specific setup script** -- see `scripts/setup_franklab.sh` for an example wrapper.
+To leave new members only their credentials to enter, export `SPYGLASS_BASE_DIR` from a shared profile such as `/etc/profile.d/spyglass.sh`, or write a wrapper around the installer. `scripts/setup_franklab.sh` is an example.
 
 ### Obtaining tutorial NWB files
 
-The example files referenced in `02_Insert_Data.ipynb` /
-`00_Setup.ipynb` are periodically re-homed. The current canonical
-locations are linked from the tutorial notebooks themselves — if a
-Dropbox link 404s, open the notebook on master to get the current
-UCSF Box URL, or use the `minirec` / `mediumnwb` files hosted by the
-Frank Lab.
-
-### Common first-install pitfalls
-
-- After editing env vars in `~/.bashrc`, run `source ~/.bashrc` OR
-  open a new shell — the existing kernel sees the old environment.
-- Renaming the conda env: edit the `name:` field at the top of
-  `environments/environment.yml` before running `conda env create`;
-  the default name is `spyglass`.
-- `numpy` is unpinned in current Spyglass (`pyproject.toml:58`,
-  `environments/environment.yml:26`). The historical `numpy<1.24`
-  numba-compat workaround is no longer applied at the env-file level;
-  if a numba-dependent module (ripple detection, some decoding paths)
-  raises a numba-vs-numpy ABI error, check that module's own pin or
-  upgrade it rather than reaching for `numpy<1.24` blindly.
-- Validate after install: `python scripts/validate.py`.
+Links to the example files are in the tutorial notebooks (`00_Setup.ipynb`, `02_Insert_Data.ipynb`). If a link is dead, check the same notebook on the `master` branch.
 
 ## Installer and Validator Scripts
 
 ### `scripts/install.py`
 
-Automated installer that handles environment creation, database setup, and validation.
-
-**Key CLI flags:**
-
 | Flag | Description |
 | ------ | ------------- |
-| `--minimal` | Core dependencies only (~5 min) |
-| `--full` | All optional dependencies (~15 min) |
-| `--docker` | Set up local MySQL via Docker |
-| `--remote` | Connect to remote database |
-| `--db-host HOST` | Database hostname (with `--remote`) |
-| `--db-port PORT` | Database port (default: 3306) |
-| `--db-user USER` | Database username (default: root) |
-| `--db-password PASS` | Database password (or use `SPYGLASS_DB_PASSWORD` env var) |
-| `--env-name NAME` | Conda environment name (default: spyglass) |
+| `--minimal` / `--full` | Core dependencies only, or all optional ones |
+| `--docker` | Set up a local MySQL in Docker |
+| `--remote` | Connect to a remote database |
+| `--db-host HOST`, `--db-port PORT`, `--db-user USER` | Connection details (port 3306, user `root` by default) |
+| `--db-password PASS` | Password. Prefer the `SPYGLASS_DB_PASSWORD` variable, which stays out of shell history when set from a prompt |
+| `--env-name NAME` | Conda environment name (default: `spyglass`) |
 | `--base-dir PATH` | Data directory (overrides `SPYGLASS_BASE_DIR`) |
-| `--config-only` | Generate config file only, skip environment setup |
-| `--skip-validation` | Skip post-install validation |
-| `--dry-run` | Show plan without making changes |
-| `--force` | Overwrite existing environment without prompting |
-
-**What it does:**
-
-1. Checks prerequisites (Python version, conda/mamba, disk space)
-2. Creates conda environment from the appropriate environment file
-3. Installs Spyglass in editable mode (`pip install -e .`)
-4. Prompts for or configures database connection
-5. Sets up data directories
-6. Saves DataJoint config
-7. Runs validation
+| `--config-only` | Write the config file, skip the environment |
+| `--kachery` | Also install the optional Kachery packages |
+| `--skip-validation` | Skip the final check |
+| `--dry-run` | Show the plan without changing anything |
+| `--force` | Overwrite an existing environment without asking |
 
 ### `scripts/validate.py`
 
-Post-install validation script. Run it to check your Spyglass installation:
+Run `python scripts/validate.py` from the checkout to answer "did the install finish?". It checks the Python version, conda or mamba, and `import spyglass`, which must pass, and the Spyglass config and database connection, which only warn. Exit code 1 means a required check failed.
+
+When one part looks broken, use the skill's own script. It has a time limit on the database check and can run one check at a time:
 
 ```bash
-python scripts/validate.py
+python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py"
+python "$SPYGLASS_SKILL_DIR/scripts/verify_spyglass_env.py" --check dj_connection --timeout 10
 ```
 
-**Two validators, different scopes.** `python scripts/validate.py` is the upstream post-install validator that ships in the Spyglass repo and runs the full prerequisites / env / install / config / DB / dirs / validation sweep listed below. If install completed but imports / config / base-dir / DB connection still look broken, run the skill-side script instead: `python skills/spyglass/scripts/verify_spyglass_env.py` is focused triage with timeout-bounded DB checks and per-surface `--check` options (e.g. `--check imports`, `--check dj_config`, `--check base_dir_resolved`, `--check dj_connection --timeout 10`). Use the upstream validator for "did the install finish?"; use the skill-side script for "this surface specifically is failing."
-
-**Checks performed:**
-
-| Check | Critical? | What it verifies |
-| ------- | ----------- | ------------------ |
-| Python version | Yes | Meets minimum from `pyproject.toml` |
-| Conda/Mamba | Yes | Package manager available |
-| Spyglass import | Yes | `import spyglass` works, version available |
-| SpyglassConfig | No | Config loads, base directory set |
-| Database connection | No | Can connect to MySQL via DataJoint |
-
-Exit code 0 means all critical checks passed (warnings are non-fatal). Exit code 1 means a critical check failed.
+`--check` accepts `dj_config_loaded`, `spyglass_importable`, `base_dir_resolved`, `base_dir_exists_writable`, `subdirs_exist_writable`, `dj_connection`, and `version_pins`.

@@ -16,13 +16,12 @@ DLC / DANDI / Kachery within a Spyglass context. The skill provides:
 - **Core directives** that prevent the most common failure modes
   (accidental deletes, hallucinated method/kwarg names, unsafe
   `fetch1()` calls, cautious_delete bypasses).
-- **A routing table** across 26 topic references — setup, ingestion,
+- **A routing table** to focused topic references — setup, ingestion,
   pipelines, debugging — so the agent pulls the relevant deep-dive
   on demand rather than pre-loading everything.
-- **Validator-gated quality** (see `skills/spyglass/scripts/`): 20
-  automated checks against a live Spyglass checkout, 46 regression
-  fixtures, and an import-time harness. Runs on every edit; prose
-  that drifts from the codebase fails CI before it reaches users.
+- **Validator-gated quality** (see [`scripts/`](scripts/)): automated
+  checks of names, fields, signatures and links against a Spyglass
+  checkout, run on every edit and weekly against Spyglass master.
 
 ## Usage
 
@@ -44,27 +43,49 @@ table in [`SKILL.md`](skills/spyglass/SKILL.md).
 ## Install
 
 The skill uses the `SKILL.md` format, which Claude Code, OpenAI
-Codex CLI, and Gemini CLI all read natively (as of early 2026). Only
+Codex CLI, and Gemini CLI all read natively. Only
 the install location differs per tool.
 
 ### Claude Code
 
 ```text
-/plugin install https://github.com/edeno/spyglass-skill
+/plugin install spyglass-skill --marketplace edeno/spyglass-skill
 ```
 
-Or manually:
+On Claude Code older than 2.1.275, use two steps:
+
+```text
+/plugin marketplace add edeno/spyglass-skill
+/plugin install spyglass-skill@spyglass-skill
+```
+
+Updates aren't automatic. Turn on auto-update for this marketplace in
+the `/plugin` menu, or run `claude plugin update spyglass-skill@spyglass-skill`.
+
+To check that it is installed, run `claude plugin list`. To remove it, run
+`claude plugin uninstall spyglass-skill@spyglass-skill`.
+
+Or manually. The same commands update an existing copy:
 
 ```bash
+rm -rf /tmp/spyglass-skill
 git clone https://github.com/edeno/spyglass-skill.git /tmp/spyglass-skill
+mkdir -p ~/.claude/skills
+rm -rf ~/.claude/skills/spyglass
 cp -r /tmp/spyglass-skill/skills/spyglass ~/.claude/skills/spyglass
 ```
+
+Use one method, not both. If you switch to the plugin, remove the manual copy
+(`~/.claude/skills/spyglass`), or the old version stays active beside the new one.
 
 ### OpenAI Codex CLI
 
 ```bash
+rm -rf /tmp/spyglass-skill
 git clone https://github.com/edeno/spyglass-skill.git /tmp/spyglass-skill
-cp -r /tmp/spyglass-skill/skills/spyglass ~/.codex/skills/spyglass
+mkdir -p ~/.agents/skills
+rm -rf ~/.agents/skills/spyglass
+cp -r /tmp/spyglass-skill/skills/spyglass ~/.agents/skills/spyglass
 ```
 
 Or scope the skill to a single project by copying into
@@ -73,10 +94,13 @@ from the working directory.
 
 ### Gemini CLI
 
-Consult the
-[Gemini CLI skills docs](https://geminicli.com/docs/cli/skills/)
-for the current install path; the `skills/spyglass/` directory is
-format-compatible.
+```bash
+gemini skills install https://github.com/edeno/spyglass-skill.git --path skills/spyglass
+```
+
+The Codex and Gemini steps follow each tool's documentation
+([Gemini](https://geminicli.com/docs/cli/skills/)); only the Claude Code
+install has been tested.
 
 ### After install
 
@@ -89,14 +113,15 @@ activation rules.
 ## What's in here
 
 ```text
-.claude-plugin/plugin.json        # Claude Code plugin manifest
+.claude-plugin/                   # plugin manifest + marketplace file
 skills/spyglass/                  # the skill itself (SKILL.md + references)
   SKILL.md                        # entry point, loaded into context on match
   references/                     # progressive-disclosure topic files
-  scripts/                        # validator + convenience runner
-  tests/                          # regression fixtures + import harness
-  evals/                          # behavioral eval cases
-  README.md                       # maintainer notes
+  scripts/                        # helper scripts Claude runs for users
+scripts/                          # validator + convenience runner
+tests/                            # validator fixtures + script tests
+evals/                            # behavioral and trigger eval cases
+docs/                             # maintainer notes, upstream bug list
 ```
 
 ## Reviewing the skill
@@ -105,9 +130,9 @@ If you're reviewing this for correctness rather than using it, start at
 [`skills/spyglass/SKILL.md`](skills/spyglass/SKILL.md) for the
 user-facing guidance and [`skills/spyglass/references/`](skills/spyglass/references/)
 for the detailed topic references. The validator in
-[`skills/spyglass/scripts/validate_skill.py`](skills/spyglass/scripts/validate_skill.py)
-gates skill quality against a live Spyglass checkout — see the skill's
-own README for how to run it.
+[`scripts/validate_skill.py`](scripts/validate_skill.py)
+gates skill quality against a live Spyglass checkout — see
+[docs/MAINTAINING.md](docs/MAINTAINING.md) for how to run it.
 
 ### Pointing the validator at a Spyglass checkout
 
@@ -135,7 +160,7 @@ Path resolution, in order:
    export SPYGLASS_SRC="/some/other/path/to/spyglass/src"
    ```
 
-   Then: `source skills/spyglass/scripts/config.local.sh && ./skills/spyglass/scripts/validate_all.sh`
+   Then: `source scripts/config.local.sh && ./scripts/validate_all.sh`
 
 Never commit a personal path. `.gitignore` already excludes
 `.env.local` and `scripts/config.local.sh` for this reason.
@@ -159,7 +184,7 @@ git clone https://github.com/LorenFrankLab/spyglass.git ../spyglass
 uvx pre-commit install   # or: pip install pre-commit && pre-commit install
 
 # Run the full local check
-./skills/spyglass/scripts/validate_all.sh --baseline-warnings 3
+./scripts/validate_all.sh
 ruff check .
 ```
 
@@ -169,8 +194,8 @@ ruff check .
   Config: [ruff.toml](ruff.toml). Runs on commit (via pre-commit) and in CI.
 - **pre-commit** — runs `ruff check --fix` plus the skill validator (scoped
   to content files, skipped gracefully when no Spyglass checkout is available).
-  Config: [.pre-commit-config.yaml](.pre-commit-config.yaml). Bypass with
-  `git commit --no-verify` in emergencies; CI still gates.
+  Config: [.pre-commit-config.yaml](.pre-commit-config.yaml). Don't bypass
+  it with `--no-verify`; fix what it reports.
 - **GitHub Actions** — validates the skill against live LorenFrankLab/spyglass
   master on push, PR, and weekly on Mondays. Workflow:
   [.github/workflows/validate.yml](.github/workflows/validate.yml).

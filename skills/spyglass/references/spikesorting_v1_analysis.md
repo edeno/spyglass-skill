@@ -1,165 +1,184 @@
 <!-- pipeline-version: v1 -->
 # Spike Sorting Analysis (v1)
 
-Post-pipeline analysis surface that sits *downstream* of `SpikeSortingOutput` and `CurationV1`. The pipeline itself (recording preprocessing → sorting → curation → metrics → burst-pair) is in [spikesorting_v1_pipeline.md](spikesorting_v1_pipeline.md); this file covers the tables and helpers used after a curated sort exists: aggregating units into groups for downstream pipelines (decoding, ripple-detection, MUA), annotating units, and the SpikeInterface accessors.
-
-For tutorial flow, see `notebooks/11_Spike_Sorting_Analysis.ipynb`; for schema/API authority, trust `src/spyglass/...` over the notebook prose.
+Tables used after a curated sort is in `SpikeSortingOutput`: grouping units for
+decoding and MUA detection, firing rates, and unit annotations. To produce the
+sort, see [spikesorting_v1_pipeline.md](spikesorting_v1_pipeline.md). Tutorial:
+`notebooks/11_Spike_Sorting_Analysis.ipynb`.
 
 ## Contents
 
 - [SortedSpikesGroup](#sortedspikesgroup)
-- [Unit Annotations](#unit-annotations)
 - [Common Patterns](#common-patterns)
+- [Unit Annotations](#unit-annotations)
 - [Cross-references](#cross-references)
 
 ## SortedSpikesGroup
 
-Groups units across sort groups for downstream analysis (decoding, population analysis).
+A named set of sorts, plus a label filter. Decoding and MUA tables take the group
+as their spike input.
+
+- Key: `nwb_file_name`, `unit_filter_params_name`, `sorted_spikes_group_name`.
+- Part `SortedSpikesGroup.Units` holds one `spikesorting_merge_id` per sort (the
+  renamed `merge_id` of `SpikeSortingOutput`).
+- The group name does not select anything. A group called `"CA1"` contains
+  whatever you put in it, so work out the members first. The general method is in
+  [group_tables.md § Semantic subsets before create_group](group_tables.md#semantic-subsets-before-create_group).
+
+Example: group the CA1 units of one session and load their spikes.
 
 ```python
-from spyglass.spikesorting.analysis.v1.group import SortedSpikesGroup, UnitSelectionParams
-```
-
-**UnitSelectionParams** (Manual)
-
-- Key: `unit_filter_params_name`
-- Defaults: `"all_units"`, `"exclude_noise"`, `"default_exclusion"` — declared in `contents` plus `insert_default()` (`spikesorting/analysis/v1/group.py:17-59`). Despite being a `dj.Manual`, the rows are *not* auto-inserted on import. **On a fresh DB, run `UnitSelectionParams().insert_default()` once** before any `SortedSpikesGroup.create_group(..., unit_filter_params_name=...)` call that references one of these names — otherwise the FK insert fails with no matching row.
-
-**SortedSpikesGroup** (Manual)
-
-- Key: `nwb_file_name`, `unit_filter_params_name`, `sorted_spikes_group_name`
-- Part table: `SortedSpikesGroup.Units` — links to SpikeSortingOutput entries
-
-### Key Methods
-
-```python
-# Create a group. `keys` are inserted directly into the part table
-# `SortedSpikesGroup.Units`, which FKs
-# `SpikeSortingOutput.proj(spikesorting_merge_id='merge_id')`
-# (`spikesorting/analysis/v1/group.py:73, 97-103`). Each entry must
-# therefore use the renamed key, NOT raw `merge_id`.
-SortedSpikesGroup().create_group(
-    group_name='HPC_02_r1',
-    nwb_file_name=nwb_file,
-    unit_filter_params_name='all_units',
-    keys=[{"spikesorting_merge_id": merge_id} for merge_id in merge_ids],
+from spyglass.common import BrainRegion, Electrode
+from spyglass.spikesorting.v1 import SortGroup
+from spyglass.spikesorting.spikesorting_merge import SpikeSortingOutput
+from spyglass.spikesorting.analysis.v1.group import (
+    SortedSpikesGroup, UnitSelectionParams,
 )
 
-# Fetch spike times with unit filtering
+# 1. Which sort groups have electrodes in the region?
+sort_group_ids = set((
+    (SortGroup.SortGroupElectrode & {"nwb_file_name": nwb_file})
+    * Electrode
+    * (BrainRegion & "region_name LIKE '%CA1%'")
+).fetch("sort_group_id"))
+
+# 2. One curated sort for each. interval_name is the recording interval.
+merge_ids = []
+for sort_group_id in sort_group_ids:
+    found = SpikeSortingOutput().get_restricted_merge_ids(
+        {"nwb_file_name": nwb_file, "interval_list_name": interval_name,
+         "sort_group_id": sort_group_id, "curation_id": curation_id},
+        sources=["v1"],
+    )
+    if len(found) != 1:
+        raise ValueError(f"sort group {sort_group_id}: {len(found)} sorts found")
+    merge_ids.extend(found)
+if not merge_ids:
+    raise ValueError("no sorts to group")
+
+# 3. Create the group once
+UnitSelectionParams().insert_default()
+group_key = {"nwb_file_name": nwb_file,
+             "sorted_spikes_group_name": "CA1_run1",
+             "unit_filter_params_name": "exclude_noise"}
+if not (SortedSpikesGroup & group_key):
+    SortedSpikesGroup().create_group(
+        group_name=group_key["sorted_spikes_group_name"],
+        nwb_file_name=nwb_file,
+        unit_filter_params_name=group_key["unit_filter_params_name"],
+        keys=[{"spikesorting_merge_id": mid} for mid in merge_ids],
+    )
+assert len(SortedSpikesGroup.Units & group_key) == len(merge_ids)
+
+# 4. Load
 spike_times, unit_ids = SortedSpikesGroup().fetch_spike_data(
-    key, return_unit_ids=True
-)
-# spike_times: list of arrays, one per unit
-# unit_ids: list of unit identifiers
-
-# Get spike indicator matrix
-spike_indicator = SortedSpikesGroup().get_spike_indicator(key, time)
-# Returns: np.array of shape (n_time, n_units)
-
-# Get firing rates
-firing_rate = SortedSpikesGroup().get_firing_rate(
-    key, time, multiunit=False, smoothing_sigma=0.015
-)
+    group_key, return_unit_ids=True
+)   # one array and one {"spikesorting_merge_id", "unit_id"} dict per unit
 ```
 
-**`time_slice` accepts a `slice`, list, or tuple.** The docstring says
-`time_slice: list of float, optional`; the implementation at
-`src/spyglass/spikesorting/analysis/v1/group.py:231-232` converts a
-list/tuple to a slice via `time_slice = slice(*time_slice)`. Both of
-these work:
+- **Zero sorts found** does not mean the sort is missing. The lookup defaults to
+  `restrict_by_artifact=True`; see
+  [spikesorting_v1_pipeline.md § Finding merge IDs](spikesorting_v1_pipeline.md#finding-merge-ids).
+- **More than one found** means several parameter sets or teams match. Add
+  `sorter_param_name`, `artifact_param_name` or `team_name`.
+- `create_group` raises `ValueError` when the group exists. It does not add
+  members, so use a new name for a different set.
+- Keep group names unique within a session. `fetch_spike_data` selects members by
+  session and group name only, so two groups that differ only in
+  `unit_filter_params_name` return each other's units.
 
-```python
-# list or tuple — converted internally
-SortedSpikesGroup().fetch_spike_data(key, time_slice=[t0, t1])
+**UnitSelectionParams** (Manual; key `unit_filter_params_name`). Rows exist only
+after `insert_default()`; without it `create_group` fails on the foreign key.
 
-# slice — used directly
-SortedSpikesGroup().fetch_spike_data(key, time_slice=slice(t0, t1))
-```
+| Name | Drops units labeled |
+| --- | --- |
+| `all_units` | nothing |
+| `exclude_noise`, `default_exclusion` | `noise` or `mua` |
 
-Prefer `slice(t0, t1)` for clarity; the internal conversion is an
-implementation detail that could change.
-
-## Unit Annotations
-
-```python
-from spyglass.spikesorting.analysis.v1.unit_annotation import UnitAnnotation
-```
-
-**UnitAnnotation** (Manual)
-
-- Key: `spikesorting_merge_id`, `unit_id`
-- Part table: `UnitAnnotation.Annotation` — stores label + quantification
-- Methods: `add_annotation(key, **kwargs)`, `fetch_unit_spikes(return_unit_ids)`
+Filters act on the labels stored in the grouped curation. `reject` alone is not
+dropped by any default. A curation without labels keeps every unit, so group the
+labeled curation. To change a filter, insert a new row with your own
+`include_labels` / `exclude_labels`, or `unit_criteria` to filter on a metric (format:
+docstring of `SortedSpikesGroup.filter_units_by_criteria`).
 
 ## Common Patterns
 
-### Get spike times for a session
+### Spikes in a time window, spike counts and rates
 
 ```python
-# Method 1: Using friendly keys
-merge_ids = SpikeSortingOutput().get_restricted_merge_ids({
-    'nwb_file_name': nwb_file,
-    'interval_list_name': '02_r1',
-})
-for mid in merge_ids:
-    spikes = SpikeSortingOutput().get_spike_times({"merge_id": mid})
-
-# Method 2: Using merge_id directly
-spikes = SpikeSortingOutput().get_spike_times({"merge_id": known_merge_id})
+SortedSpikesGroup().fetch_spike_data(group_key, time_slice=slice(t0, t1))
+SortedSpikesGroup().get_spike_indicator(group_key, time)     # (n_time, n_units)
+SortedSpikesGroup().get_firing_rate(
+    group_key, time, multiunit=False, smoothing_sigma=0.015  # sigma in seconds
+)
 ```
 
-### Compute firing rates
+`time_slice` is `[start, stop]` in seconds, not a time vector.
+
+### Mean firing rate over valid intervals
+
+Use the same merged intervals for the count and for the duration. Overlapping
+intervals would otherwise count time or spikes twice.
 
 ```python
 import numpy as np
-from spyglass.common import IntervalList
+from spyglass.common import Interval, IntervalList
 
-# Get interval boundaries
-interval_times = (IntervalList & {
-    'nwb_file_name': nwb_file,
-    'interval_list_name': '02_r1'
-}).fetch1('valid_times')
+valid_times = (IntervalList & {
+    "nwb_file_name": nwb_file, "interval_list_name": interval_name,
+}).fetch1("valid_times")
+if len(valid_times) == 0:
+    raise ValueError("no valid intervals")
+valid = Interval(valid_times, no_overlap=True)
+duration = np.sum(valid.times[:, 1] - valid.times[:, 0])
 
-# Fetch spike data with unit IDs (from SortedSpikesGroup, see above)
-spike_times, unit_ids = SortedSpikesGroup().fetch_spike_data(
-    spike_group_key, return_unit_ids=True
-)
-
-# Compute per-unit firing rate
 for unit_id, spikes in zip(unit_ids, spike_times):
-    n_spikes = np.sum(
-        (spikes >= interval_times[0, 0]) &
-        (spikes <= interval_times[-1, 1])
-    )
-    duration = np.sum(interval_times[:, 1] - interval_times[:, 0])
-    print(f"Unit {unit_id}: {n_spikes / duration:.2f} Hz")
+    n_spikes = len(np.unique(valid.contains(spikes, as_indices=True)))
+    print(unit_id, f"{n_spikes / duration:.2f} Hz")
 ```
 
-### Access SpikeInterface objects
-
-These accessors route through the merge's part class. They work for
-v0 `CuratedSpikeSorting` (the v0 merge part at
-`SpikeSortingOutput.CuratedSpikeSorting`, `spikesorting_merge.py:9-10`)
-and v1 `CurationV1` sortings, but `ImportedSpikeSorting` deliberately
-raises `NotImplementedError`
-(`spikesorting/imported.py:95-104`) — Spyglass cannot reconstruct a
-SpikeInterface recording / sorting from arbitrary external NWB units.
-For an imported sorting, read the units table directly from the
-analysis NWB.
+### SpikeInterface objects
 
 ```python
-# Get recording (preprocessed) — fails on ImportedSpikeSorting
 recording = SpikeSortingOutput().get_recording({"merge_id": merge_id})
-
-# Get sorting — same caveat. Note: NumpySorting from get_sorting()
-# does NOT carry curation-label properties; for labels, route through
-# CurationV1.get_sorting(key, as_dataframe=True).
 sorting = SpikeSortingOutput().get_sorting({"merge_id": merge_id})
+```
+
+These work for v1 `CurationV1` and v0 `CuratedSpikeSorting`. For a v0 entry,
+`get_sorting` includes units labeled `reject`, which `get_spike_times` leaves out. They raise
+`NotImplementedError` for `ImportedSpikeSorting`; read that NWB units table with
+`(SpikeSortingOutput & {"merge_id": merge_id}).fetch_nwb()` instead. The sorting
+does not carry labels. For labels use
+`CurationV1.get_sorting(curation_key, as_dataframe=True)`.
+
+## Unit Annotations
+
+`UnitAnnotation` (`spyglass.spikesorting.analysis.v1.unit_annotation`) stores
+labels or numbers per unit, such as a cell type.
+
+- Key: `spikesorting_merge_id`, `unit_id`. Part `UnitAnnotation.Annotation` adds
+  `annotation` (the kind), with `label` and `quantification`.
+- `unit_id` is the unit's position in that sort's units table, the same number
+  `fetch_spike_data(..., return_unit_ids=True)` returns. **It is not the unit ID**
+  that `labels`, `get_metrics` and `get_sorting` use: those can start at 1 and have
+  gaps. Look the ID up in the index of `CurationV1.get_sorting(curation_key,
+  as_dataframe=True)`.
+
+```python
+from spyglass.spikesorting.analysis.v1.unit_annotation import UnitAnnotation
+
+UnitAnnotation().add_annotation(
+    {**unit_ids[0], "annotation": "cell_type", "label": "pyramidal"},
+    skip_duplicates=True,
+)
+pyramidal = UnitAnnotation.Annotation & {
+    "annotation": "cell_type", "label": "pyramidal",
+}
+spike_times, unit_ids = pyramidal.fetch_unit_spikes(return_unit_ids=True)
 ```
 
 ## Cross-references
 
-- [spikesorting_v1_pipeline.md](spikesorting_v1_pipeline.md) — pipeline that produces the curated sortings these helpers consume.
-- [group_tables.md](group_tables.md) — `*Group.create_group()` shape used by `SortedSpikesGroup`, `PositionGroup`, etc.
-- [decoding_pipeline.md](decoding_pipeline.md) — primary downstream consumer (`SortedSpikesDecodingV1` FKs `SortedSpikesGroup`).
-- [mua_pipeline.md](mua_pipeline.md) — `MuaEventsV1` also FKs `SortedSpikesGroup`.
+- [group_tables.md](group_tables.md): how `*Group` tables work.
+- [decoding_pipeline.md](decoding_pipeline.md) and
+  [mua_pipeline.md](mua_pipeline.md): consumers of `SortedSpikesGroup`.

@@ -18,4 +18,4 @@ if [[ -z "${SPYGLASS_SRC:-}" && ! -d "$REPO_ROOT/../spyglass/src" ]]; then
     exit 0
 fi
 
-exec "$REPO_ROOT/skills/spyglass/scripts/validate_all.sh" --baseline-warnings 3
+exec "$REPO_ROOT/scripts/validate_all.sh"

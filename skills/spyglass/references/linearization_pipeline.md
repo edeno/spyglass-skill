@@ -1,136 +1,144 @@
 <!-- pipeline-version: v1 -->
 # Linearization Pipeline
 
-Converts 2D position to 1D linearized position using `TrackGraph` rows and `LinearizedPositionV1` / `LinearizedPositionOutput`. Use this file for track-graph setup, linearized-position fetches, and linear/W-track geometry concepts. For raw position extraction, see [position_pipeline.md](position_pipeline.md); for decoders that use related track-graph / environment geometry through `non_local_detector`, see [decoding_pipeline.md](decoding_pipeline.md).
+Projects 2D position onto a track graph to give a 1D position along the track:
+`PositionOutput` + `TrackGraph` + `LinearizationParameters` →
+`LinearizedPositionV1` → `LinearizedPositionOutput`. For 2D position, see
+[position_pipeline.md](position_pipeline.md). Decoding on a track uses its own
+copy of the geometry, see [decoding_pipeline.md](decoding_pipeline.md).
 
 ## Contents
 
-- [Overview](#overview)
 - [Canonical Example](#canonical-example)
-- [LinearizedPositionOutput Merge Table](#linearizedpositionoutput-merge-table)
+- [TrackGraph geometry](#trackgraph-geometry)
 - [Key Tables](#key-tables)
-- [Fetch Example](#fetch-example)
+- [LinearizedPositionOutput Merge Table](#linearizedpositionoutput-merge-table)
 - [Dependency: track_linearization](#dependency-track_linearization)
-
-## Overview
-
-```python
-from spyglass.linearization.merge import LinearizedPositionOutput
-```
 
 ## Canonical Example
 
-Linearization takes a 2D position (from a `PositionOutput` entry whose source exposes a `position` NWB object with `get_spatial_series()` — typically `TrodesPosV1` or `DLCPosV1`) and projects it onto a track graph. `LinearizedPositionV1.make()` calls `PositionOutput().fetch_nwb({"merge_id": pos_merge_id})[0]` and reads the `"position"` key (`linearization/v1/main.py:136-143`); other PositionOutput sources don't share that shape. `ImportedPose` reads a `"pose"` key via `fetch_pose_dataframe` (`position/v1/imported_pose.py:129`); legacy `IntervalPositionInfo` exposes per-component `head_position_object_id` (`common/common_position.py:105`); neither resolves through this pipeline as-is.
-
-Minimal end-to-end flow:
-
 ```python
+import numpy as np
 from spyglass.linearization.merge import LinearizedPositionOutput
 from spyglass.linearization.v1 import (
-    TrackGraph,
-    LinearizationParameters,
-    LinearizationSelection,
-    LinearizedPositionV1,
+    LinearizationParameters, LinearizationSelection,
+    LinearizedPositionV1, TrackGraph,
+)
+from spyglass.position import PositionOutput
+
+# 1. Track geometry: a T-shaped track, coordinates in cm, in the same frame as
+#    position_x / position_y. Replace with coordinates read from your own plot.
+track_graph_key = {"track_graph_name": "t_track_room1"}
+if not (TrackGraph & track_graph_key):
+    TrackGraph.insert1({
+        **track_graph_key,
+        "environment": "t_track",
+        "node_positions": np.array([
+            (100.0, 20.0),     # 0: end of the stem
+            (100.0, 100.0),    # 1: junction
+            (40.0, 100.0),     # 2: left arm end
+            (160.0, 100.0),    # 3: right arm end
+        ]),
+        "edges": np.array([(0, 1), (1, 2), (1, 3)]),
+        "linear_edge_order": [(0, 1), (1, 2), (1, 3)],
+        "linear_edge_spacing": 15,          # cm between edges in 1D
+    })
+
+# 2. Params. The table has no rows until you insert one. These are the column
+#    defaults: nearest-edge projection, no HMM.
+LinearizationParameters.insert1(
+    {"linearization_param_name": "default"}, skip_duplicates=True
 )
 
-# 1. Prereqs: a TrackGraph row defining the track geometry, a
-#    LinearizationParameters row, and a PositionOutput entry for the
-#    session/interval you want linearized. Discover the PositionOutput
-#    merge_id the same way as the position pipeline.
-#    Note the FK rename: LinearizationSelection is defined as
-#    `-> PositionOutput.proj(pos_merge_id='merge_id')`, so the selection
-#    key uses `pos_merge_id`, not `merge_id` — projected FK rename pattern,
-#    see merge_methods.md.
+# 3. The position to linearize, as one merge_id. position_key is the full key of
+#    one source, such as a TrodesPosV1 row.
+part = PositionOutput.merge_get_part(position_key)
+if part is None or len(part) != 1:
+    raise ValueError(f"need one entry, got {0 if part is None else len(part)}")
+pos_merge_id = part.fetch1("merge_id")
 
-# 2. Selection — ties PositionOutput + TrackGraph + params. No interval
-#    field: the interval is implicit in the PositionOutput entry selected.
+# 4. Check the graph against the data BEFORE populating
+position_df = (PositionOutput & {"merge_id": pos_merge_id}).fetch1_dataframe()
+ax = position_df.plot(x="position_x", y="position_y", linewidth=0.3)
+(TrackGraph & track_graph_key).plot_track_graph(ax=ax)
+
+# 5. Selection + populate. This also adds the merge table entry. The field is
+#    pos_merge_id, a renamed merge_id.
 selection_key = {
-    "pos_merge_id": position_merge_id,
-    "track_graph_name": "6-arm-radial",
+    "pos_merge_id": pos_merge_id,
+    **track_graph_key,
     "linearization_param_name": "default",
 }
 LinearizationSelection.insert1(selection_key, skip_duplicates=True)
-
-# 3. Populate
 LinearizedPositionV1.populate(selection_key)
+assert len(LinearizedPositionV1 & selection_key) == 1, "populate did not complete"
 
-# 4. Fetch via the merge table. `merge_restrict(selection_key)`
-#    restricts the merge view to entries whose part-table parent
-#    matches the selection key — clearer than `merge_get_part` here
-#    because the selection key already names the part. Notebook
-#    `24_Linearization.py:281` uses this form.
-merge_key = LinearizedPositionOutput.merge_restrict(selection_key).fetch1("KEY")
-linear_pos = (LinearizedPositionOutput & merge_key).fetch1_dataframe()
-# Output columns (from track_linearization.get_linearized_position):
-#   linear_position, track_segment_id, projected_x_position, projected_y_position
+# 6. Load
+merge_key = {"merge_id": (
+    LinearizedPositionOutput.LinearizedPositionV1 & selection_key
+).fetch1("merge_id")}
+linear_df = (LinearizedPositionOutput & merge_key).fetch1_dataframe()
+# linear_position, track_segment_id, projected_x_position, projected_y_position
 ```
 
-## LinearizedPositionOutput Merge Table
+- The position source must be `TrodesPosV1` or `DLCPosV1`. `LinearizedPositionV1`
+  reads an NWB object named `position`, which `CommonPos` and `ImportedPose` do
+  not have.
+- There is no interval field. The time range is that of the position entry.
 
-**Primary Key**: `merge_id` (UUID)
+## TrackGraph geometry
 
-**Part Tables**:
+| Column | Shape | Meaning |
+| --- | --- | --- |
+| `node_positions` | `(n_nodes, 2)` | node coordinates in cm |
+| `edges` | `(n_edges, 2)` | pairs of node indices that are connected |
+| `linear_edge_order` | `(n_edges, 2)` | the edges in the order they are laid out in 1D. Reversing a pair reverses that segment |
+| `linear_edge_spacing` | one number or `(n_edges - 1,)` | gap between consecutive edges in 1D |
+| `edge_map` | optional | merges edges, for example two arms treated as one |
 
-- `LinearizedPositionOutput.LinearizedPositionV0` — Legacy linearization
-- `LinearizedPositionOutput.LinearizedPositionV1` — Current linearization
+Use a gap so that positions on different arms do not touch in 1D. Without it,
+smoothing or binning mixes the end of one arm with the start of the next.
+
+Check the 1D layout with
+`(TrackGraph & track_graph_key).plot_track_graph_as_1D()`. If a graph turns out
+wrong, insert a corrected one under a new name. Editing a graph that results
+already refer to makes those results no longer match their inputs.
+
+`track_segment_id` identifies the edge a sample was assigned to. To see the numbers
+on the track, use `plot_track_graph(draw_edge_labels=True)`. If the animal seems to
+jump between arms near a junction, the arms are too close for nearest-edge projection.
+Insert a `LinearizationParameters` row with `use_hmm=1`, which also uses the
+previous position.
 
 ## Key Tables
 
-```python
-from spyglass.linearization.v1 import (
-    LinearizationParameters,
-    TrackGraph,
-    LinearizationSelection,
-    LinearizedPositionV1,
-)
-```
+- **TrackGraph** (Manual): key `track_graph_name`.
+- **LinearizationParameters** (Lookup, no shipped rows): key
+  `linearization_param_name`; `use_hmm` (0), `route_euclidean_distance_scaling`
+  (1.0), `sensor_std_dev` (5.0 cm), `diagonal_bias` (0.5). The last three apply
+  only with the HMM.
+- **LinearizationSelection**: `pos_merge_id`, `track_graph_name`,
+  `linearization_param_name`.
+- **LinearizedPositionV1** (Computed): same key.
 
-**TrackGraph** (Manual)
+`spyglass.linearization.v0` also defines `TrackGraph` and
+`LinearizationParameters`. Check the import path when reading someone's code.
 
-- Key: `track_graph_name`
-- Defines track geometry as a networkx graph
-- Used directly by linearization (`LinearizationSelection` FKs `TrackGraph` at `linearization/v1/main.py:101`); decoding can use the same track-graph geometry through `non_local_detector.Environment` parameters (Spyglass converts stored environment parameter dicts into Environment objects via `track_linearization.make_track_graph(**env_params["track_graph"])` at `decoding/v1/dj_decoder_conversion.py:47-50`), but **decoding tables do not FK the Spyglass `TrackGraph` table directly**.
+Decoding tables have no foreign key to `TrackGraph`. The decoder takes the
+geometry from the `environments` in its `DecodingParameters` row, so it has to be
+given there as well.
 
-**LinearizationParameters** (Lookup)
+## LinearizedPositionOutput Merge Table
 
-- Key: `linearization_param_name`
-- Parameters for nearest-edge or optional HMM-based linearization. The schema's `use_hmm` field defaults to `0` (`linearization/v1/main.py:30`); `track_linearization.get_linearized_position()` uses nearest-edge projection when `use_HMM=False` and switches to HMM only when explicitly enabled. The "default" row is the nearest-edge path.
-- `dj.Lookup` (not `Manual`) at `linearization/v1/main.py:22`. **No `contents`** are declared, so the table is empty by default — `dj.Lookup` only auto-populates when `contents = [...]` is set on the class. Insert a row before using it; the canonical workflow uses `linearization_param_name="default"` and notebook `24_Linearization.py` inserts that row explicitly with `LinearizationParameters().insert1({"linearization_param_name": "default"}, skip_duplicates=True)`. The bare `code_graph.py describe LinearizationParameters` exits with an ambiguity error because v0 also defines a class of the same qualname; pass a file hint to pick the v1 one. The script also requires the source root: with `$SPYGLASS_SRC` exported, run `python skills/spyglass/scripts/code_graph.py describe --file spyglass/linearization/v1/main.py LinearizationParameters`; otherwise pass it explicitly with `--src /path/to/spyglass/src` (no `contents` in the class body). Then confirm at runtime with `(LinearizationParameters & {"linearization_param_name": "default"}).fetch()`.
+Parts: `LinearizedPositionV1` (current) and `LinearizedPositionV0` (legacy).
 
-**LinearizationSelection** (Lookup)
-
-- Links: `PositionOutput.proj(pos_merge_id='merge_id')`, `TrackGraph`, `LinearizationParameters` (`linearization/v1/main.py:101-105`). It does NOT FK `IntervalList` directly — the temporal scope flows in via the `PositionOutput` merge entry, not as a separate selection-table FK.
-
-**LinearizedPositionV1** (Computed)
-
-- Outputs linearized position projected onto the track graph. The dataframe carries:
-  - `linear_position` — 1D position along the track
-  - `track_segment_id` — which graph segment the sample is on
-  - `projected_x_position`, `projected_y_position` — 2D coordinates of the nearest-edge projection
-- Source: `linearization/v1/main.py:184-186` calls `LinearizedPositionOutput._merge_insert(...)` after writing the dataframe; the column set is what `track_linearization.get_linearized_position()` returns.
-
-## Fetch Example
-
-```python
-# Get linearized position for an already-populated entry. Build
-# `selection_key` the same way the canonical example above did
-# (pos_merge_id + track_graph_name + linearization_param_name); use
-# `merge_restrict` to scope the merge view to that selection's part.
-selection_key = {
-    "pos_merge_id": position_merge_id,
-    "track_graph_name": "6-arm-radial",
-    "linearization_param_name": "default",
-}
-merge_key = LinearizedPositionOutput.merge_restrict(selection_key).fetch1("KEY")
-linear_pos = (LinearizedPositionOutput & merge_key).fetch1_dataframe()
-# Columns: linear_position, track_segment_id, projected_x_position,
-#          projected_y_position.
-```
+The v1 part has no `nwb_file_name`, so filtering the merge table by session finds
+only v0 rows. Resolve the position entry first (step 3), then filter by
+`pos_merge_id` (step 6). See
+[merge_methods.md](merge_methods.md#fields-you-can-restrict-by-per-source).
 
 ## Dependency: track_linearization
 
-Uses the `track_linearization` package:
-
-- `track_linearization.make_track_graph()` — Creates networkx graph from coordinates
-- `track_linearization.get_linearized_position()` — Main linearization function
-- `track_linearization.plot_track_graph()` — Visualization
+`LinearizedPositionV1` calls `track_linearization.get_linearized_position`.
+`make_track_graph` builds the networkx graph, and `plot_track_graph` and
+`plot_graph_as_1D` draw it. The `TrackGraph` methods above wrap these.
