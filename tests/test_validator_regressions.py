@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Regression fixtures for the Spyglass skill validator.
 
-Each fixture is a previously-fixed bug cast as a synthetic markdown input.
-The test asserts that the validator still catches it. If a future refactor
-accidentally stops detecting one of these classes of bug, the test fails.
+Most fixtures give the validator a small page with one mistake and assert that
+it is reported. The others assert that correct pages aren't.
 
 Run:  python tests/test_validator_regressions.py --spyglass-src PATH/TO/src
 
@@ -378,11 +377,10 @@ def fixture_merge_classmethod_discard(src_root):
 
 
 def fixture_merge_classmethod_multiline(src_root):
-    """Multi-line restriction + nested-parens forms that the old regex missed.
+    """Multi-line restrictions and nested parentheses are matched too.
 
-    Regex used `[^)]+` for the restriction expression and wasn't multiline,
-    so `(PositionOutput & get_key()).merge_delete()` (nested parens) and
-    multi-line restrictions could both evade detection. The AST matcher
+    `(PositionOutput & get_key()).merge_delete()` and restrictions spread
+    over several lines are easy to miss with a regex. The AST matcher
     resolves BinOp receivers regardless of formatting.
     """
     md = _write_md(
@@ -420,9 +418,8 @@ def fixture_required_claim_alternatives(src_root):
 
     Routes through the real `_evaluate_required_claim` helper (extracted
     from `check_prose_assertions` so this test doesn't have to mirror the
-    whole SKILL_DIR). A prior version re-implemented the match logic
-    inline, which meant the test couldn't catch a refactor that broke the
-    isinstance(needle, str) branch.
+    whole SKILL_DIR). Repeating the match logic here instead would miss a
+    refactor that broke the isinstance(needle, str) branch.
     """
     positive = _write_md(
         """
@@ -464,7 +461,7 @@ def fixture_harness_restores_collect_md_files(src_root):
     """The `_with_md_files` context manager must restore the original
     binding, even when the body raises. If restore ever breaks, a later
     fixture that forgets to patch will silently inherit this fixture's
-    md_path — a class of flaky-test bug the code review flagged.
+    md_path.
     """
     sentinel = _write_md("# Test\n")
     before = v.collect_md_files
@@ -485,9 +482,8 @@ def fixture_harness_restores_collect_md_files(src_root):
 def fixture_dash_range_citation(src_root):
     """Dash-range `file.py:N-M` must validate both endpoints, not just N.
 
-    Regression: the first-cut regex matched only `N,M` (comma lists); any
-    `N-M` range silently under-checked because the engine stopped at the
-    dash. Stale upper bounds slipped through on citations like `:88-108`.
+    A pattern that stops at the dash would let a stale upper bound through
+    on citations like `:88-108`.
     """
     md = _write_md(
         """
@@ -511,10 +507,8 @@ def fixture_aliased_merge_classmethod_discard(src_root):
     """Aliased merge-table class in `(Alias & key).merge_delete()` must
     still fire the classmethod-discard anti-pattern.
 
-    Regression: the check originally compared `left.id` directly to
-    the merge-table names, missing aliased imports like
-    `from ... import PositionOutput as PO`. Fixed by routing the receiver
-    name through `build_alias_map` before the membership test.
+    Comparing the receiver's name directly to the merge-table names would
+    miss `from ... import PositionOutput as PO`.
     """
     md = _write_md(
         """
@@ -539,11 +533,9 @@ def fixture_aliased_merge_classmethod_discard(src_root):
 def fixture_eval_hallucinated_method(src_root):
     """Synthetic evals.json must catch three distinct failure shapes:
 
-    1. Hallucinated method (AttributeError at runtime) — this was the
-       first class of bug the check was designed to prevent.
+    1. Hallucinated method (AttributeError at runtime).
     2. Instance method called on bare class like `LFPBandV1.compute_signal_power(...)`
-       (TypeError: missing self) — this is the bug that actually shipped
-       in eval 6 and motivated extending the validator to scan evals.
+       (TypeError: missing self).
     3. forbidden_substrings entries must be SKIPPED entirely, since
        they're adversarial wrong-by-design patterns the eval rejects.
     """
@@ -690,9 +682,8 @@ def fixture_eval_citation_content_drift_warns(src_root):
     """Eval prose with a `file.py:N` citation whose line doesn't contain
     the named backticked identifier within ±8 lines should warn.
 
-    This generalizes check_citation_content (markdown-only) to evals.json,
-    closing the gap that let the round-3 'position_merge.py:16 (registers
-    IntervalPositionInfo)' off-by-one ship — actual entry was line 15.
+    This is check_citation_content's rule for markdown, applied to
+    evals.json.
     """
     # Cite common_session.py:1 (top of file: imports / module docstring),
     # then back-tick a class name from far below it. The real Session class
@@ -785,9 +776,8 @@ def fixture_multi_line_citation(src_root):
 def fixture_wrong_field_name_warns(src_root):
     """Typo in a dict restriction key should warn via field-name check.
 
-    Paradigm case from the code-review audit: `moseq_model_params_name` is
-    not the real column — it's `model_params_name`. This check would have
-    flagged that typo at skill-write time.
+    For example, `moseq_model_params_name` is not a real column; it's
+    `model_params_name`.
     """
     md = _write_md(
         """
@@ -838,8 +828,8 @@ def fixture_alias_import_resolves(src_root):
     """Aliased `from spyglass.X import Class as Alias` must resolve through
     the alias to validate `Alias.method()` against the real class.
 
-    Regression: pre-AST validator only matched bare class names via regex and
-    silently skipped `Sess.insert_selection(...)` as an unresolved name.
+    Matching bare class names only would silently skip
+    `Sess.insert_selection(...)` as an unresolved name.
     """
     md = _write_md(
         """
@@ -958,13 +948,13 @@ def fixture_merge_classmethod_correct_form_ok(src_root):
 def fixture_insert1_wrong_pk_field(src_root):
     """LinearizationSelection.insert1({"merge_id": ...}) must warn.
 
-    Apr 21 bug: the example used the un-projected parent field `merge_id`.
+    `merge_id` is the parent's field name, before projection.
     LinearizationSelection is defined with `-> PositionOutput.proj(
     pos_merge_id='merge_id')`, so the valid FK name is `pos_merge_id`.
 
     Includes a `<!-- pipeline-version: v1 -->` marker so the multi-
-    version class resolves to v1's schema (the post-graph-resolution
-    fail-loud policy returns None for unmarked multi-version refs).
+    version class resolves to v1's schema (an unmarked reference to a
+    class with several versions resolves to None).
     """
     md = _write_md(
         """
@@ -1136,13 +1126,12 @@ def fixture_insert1_diamond_projection(src_root):
         A  `-> B`, `-> C`              own PK {x_from_b, x_from_c}
 
     Valid insert keys for A = {x_from_b, x_from_c}. `x` (D's raw name)
-    must NOT appear. The old shared-_seen implementation would union
-    D's un-renamed fields in through B's walk, then cycle-guard out
-    of C's walk of D, leaving `x` spuriously in the accepted set.
+    must NOT appear. A cycle guard shared between the two walks would
+    union D's un-renamed fields in through B's walk, then skip C's walk
+    of D, leaving `x` spuriously in the accepted set.
 
-    Uses a synthetic `schemas` dict so the test doesn't depend on real
-    Spyglass having this exact shape — today it doesn't, which is why
-    the bug stayed latent.
+    Uses a synthetic source tree, because real Spyglass doesn't have
+    this exact shape.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
@@ -1197,10 +1186,9 @@ def fixture_insert1_diamond_projection(src_root):
 def fixture_singular_plural_hint_added(src_root):
     """Singular/plural near-miss adds a 'did you mean ...?' suggestion.
 
-    Real bug class from audit rounds: ``trodes_pos_param_name`` (singular)
-    instead of the actual schema field ``trodes_pos_params_name``. The
-    existing field-missing warning would catch the typo, but the new hint
-    makes it actionable.
+    For example, ``trodes_pos_param_name`` (singular) instead of the
+    actual schema field ``trodes_pos_params_name``. The hint says what to
+    write instead.
     """
     md = _write_md(
         """
@@ -1223,10 +1211,10 @@ def fixture_singular_plural_hint_added(src_root):
 def fixture_partial_populate_pk_warns(src_root):
     """`Class.populate({...})` covering a strict subset of PK must warn.
 
-    Real bug from PR #22 round-3 in `spikesorting_v1_pipeline.md`:
-    ``BurstPair.populate({"metric_curation_id": ...})`` left
-    ``burst_params_name`` open and re-ran across every BurstPairParams
-    row paired with that curation. Synthetic schema mirrors the shape:
+    For example, ``BurstPair.populate({"metric_curation_id": ...})``
+    leaves ``burst_params_name`` open and runs across every
+    BurstPairParams row paired with that curation. The synthetic schema
+    has the same shape:
     PK is {a, b}, populate restricts only by {a}.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
@@ -1269,11 +1257,10 @@ def fixture_definition_divider_dashes_variants(src_root):
     """Definition-divider parser must accept any `-{3,}` run.
 
     Real Spyglass source uses both `---` and `----` styles (e.g.
-    `RippleParameters` at `ripple/v1/ripple.py:140` uses four dashes).
-    The previous parser only matched exactly `---`, which silently
-    classified trailing non-PK fields as PK on classes using the
-    longer divider — producing false-positive partial-PK populate
-    warnings when downstream tables FK'd those classes in_pk.
+    `RippleParameters` in `ripple/v1/ripple.py` uses four dashes).
+    Matching only `---` would classify trailing non-PK fields as PK on
+    classes using the longer divider, and so give false partial-PK
+    populate warnings on downstream tables with an FK to them.
 
     Synthetic two-class schema mirrors RippleParameters → RippleTimesV1:
     P uses a four-dash divider with a non-PK blob field; T inherits
@@ -1402,7 +1389,7 @@ def fixture_duplicated_block_across_files(src_root):
     """A ≥5-line normalized block in 2+ files must warn.
 
     Guards the "bloat via accumulation" failure mode where similar examples
-    leak into multiple references during per-PR review.
+    are copied into multiple references.
     """
     block = """
         # Test
@@ -1550,8 +1537,8 @@ def fixture_merge_registry_source_addition_caught(src_root):
 def fixture_merge_registry_md_misclassification_caught(src_root):
     """Markdown claiming a non-merge as a merge master must fail.
 
-    Mirrors the `MuaEventsV1` slip we shipped pre-Phase-0: the registry
-    listed a `dj.Computed` as a merge master. Simulated by patching the
+    For example, listing `MuaEventsV1`, a `dj.Computed`, as a merge
+    master. Simulated by patching the
     markdown parser to add a non-`_Merge` class to the claimed-merges
     set while the tuple stays correct.
     """
@@ -1644,7 +1631,7 @@ def fixture_merge_registry_marker_missing_caught(src_root):
 
 
 def fixture_known_classes_eval_targets_registered(src_root):
-    """Eval-target classes added in round-3 must remain resolvable via
+    """Classes the evals ask about must be resolvable via
     `_index.scan`. If they're not, the method-existence check silently
     skips them and bugs slip through. All four are singletons today;
     pin the resolution path so a future Spyglass refactor that splits
@@ -1665,7 +1652,7 @@ def fixture_known_classes_eval_targets_registered(src_root):
         if got != want_path:
             missing_or_wrong.append((cls, want_path, got))
     if missing_or_wrong:
-        print("  [FAIL] auto-registry drift on round-3 eval targets:")
+        print("  [FAIL] classes the evals ask about don't resolve:")
         for cls, want, got in missing_or_wrong:
             print(f"         {cls}: want {want!r}, got {got!r}")
         return False
@@ -1684,7 +1671,7 @@ def fixture_known_classes_eval_targets_registered(src_root):
         for cls, path, reason in not_in_source:
             print(f"         {cls} @ {path}: {reason}")
         return False
-    print("  [ok] auto-registry: round-3 eval-target classes still resolve")
+    print("  [ok] classes the evals ask about resolve")
     return True
 
 
@@ -1692,7 +1679,7 @@ def fixture_link_landing_negative(src_root):
     """Link whose text content words don't appear in the target must warn.
 
     The heuristic is: if NONE of the link text's content words (stopwords
-    stripped, ≥4 chars) appear anywhere in the target .md, emit a warning
+    stripped, ≥3 chars) appear anywhere in the target .md, emit a warning
     that the link may not cover what the text promises.
     """
     tmp = Path(tempfile.mkdtemp())
@@ -2217,11 +2204,9 @@ def fixture_resolve_table_fields_propagates_ambiguity_to_parents(src_root):
     emit false positives for inherited fields silently dropped from
     the partial walk.
 
-    Pins the parent-chain ambiguity contract added in the post-review
-    fix-up. A regression that reverts to "skip None parents and union
-    siblings" would warn on legitimate inherited keys when the
-    child happens to be single-version but its parent is multi-version
-    in unmarked prose.
+    Skipping the None parents and taking the union of the siblings would
+    warn on legitimate inherited keys when the child happens to be
+    single-version but its parent is multi-version in unmarked prose.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
@@ -2598,8 +2583,8 @@ def fixture_find_ambiguous_chain_version_mismatch(src_root):
     * ``"version_mismatch"``: file declares vN but the named class
       doesn't have a vN record → fix the marker or the prose.
 
-    Pre-fix, only the ambiguous case fired; a wrongly-marked file
-    would silently fail-open.
+    Reporting only the ambiguous case would let a wrongly-marked file
+    pass.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
@@ -2711,7 +2696,7 @@ def fixture_placeholder_shadow_filtered(src_root):
 def fixture_clear_caches_invalidates_index(src_root):
     """`clear_caches()` drops `_index.scan`'s lru_cache. Pins the
     contract — without the clear, a fresh scan against an updated
-    source tree would return the stale prior result.
+    source tree would return the stale result.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)

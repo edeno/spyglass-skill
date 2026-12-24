@@ -129,7 +129,7 @@ def fixture_path_finds_direct_fk_path(src_root: Path) -> bool:
 
 
 def fixture_path_names_merge_master_hop(src_root: Path) -> bool:
-    """Merge-master containment surfaces explicitly (eval 81 closure shape)."""
+    """A path through a merge table names the part and the master as hops."""
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
         _write_fakepipe(tmp, {
@@ -174,7 +174,7 @@ def fixture_path_names_merge_master_hop(src_root: Path) -> bool:
             return False
         qualnames = [h["qualname"] for h in payload.get("hops", [])]
         # The chain must include MergeMaster.Upstream as an explicit hop;
-        # Upstream → Downstream directly would be elision (eval 81).
+        # Upstream → Downstream directly would hide the merge part.
         if "MergeMaster.Upstream" not in qualnames:
             print(f"  [FAIL] merge-part hop elided: {qualnames!r}")
             return False
@@ -461,16 +461,12 @@ def fixture_dotted_qualname_respects_file_hint(src_root: Path) -> bool:
     records (e.g. ``LFPBandSelection.LFPBandElectrode`` exists in both
     ``common/common_ephys.py`` and ``lfp/analysis/v1/lfp_band.py``) must
     honor ``--file`` / ``--from-file`` / ``--to-file`` to pick the right
-    record. Pre-fix, the dotted branch in ``_resolve_class`` returned
-    ``ambiguous`` immediately without consulting the file hint, so the
-    CLI told the user to pass ``--file`` while ignoring it when they did.
+    record. Otherwise the CLI would tell the user to pass ``--file`` and
+    then ignore it.
 
-    Repro on real Spyglass:
+    On real Spyglass, this must exit 0 with the v1 record as the root:
         path --up LFPBandSelection.LFPBandElectrode \
              --file spyglass/lfp/analysis/v1/lfp_band.py
-    Pre-fix: exit 3, candidates list both v0 (common_ephys.py:624) and
-    v1 (lfp_band.py:34) records.
-    Post-fix: exit 0, root resolves to the v1 record.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = _write_fakepipe(Path(tmp_str), {
@@ -917,8 +913,8 @@ def fixture_findmethod_lists_mixin_owner_and_inherited(src_root: Path) -> bool:
     """`find-method fetch_nwb` returns SpyglassMixin as the body-level owner
     AND surfaces inherited-via-summary text mentioning subclass inheritance.
 
-    Pins the canonical eval-51 closure shape (agent asks 'where does method
-    Y come from?'). The body-level scan finds SpyglassMixin's own definition;
+    Answers "where does method Y come from?". The body-level scan finds
+    SpyglassMixin's own definition;
     the inherited_via summary tells the agent that subclasses transitively
     have it without enumerating every subclass.
     """
@@ -1114,13 +1110,10 @@ def fixture_path_walk_polarity_for_merge_masters(src_root: Path) -> bool:
       FK (the FK graph naturally puts master as a parent), but the
       walk must not loop back master → part → master indefinitely.
 
-    Pre-fix repros: an initial bidirectional bridge made `Master.Upstream`
-    show as `Master`'s ancestor (containment-polarity inversion). A
-    subsequent over-correction made `--up MergeMaster` return empty. A
-    third over-correction (the bug this fixture pins) blocked the
-    part→master bridge entirely, so ``--down LFPV1``
-    never reached downstream consumers like ``RippleTimesV1`` —
-    contradicting the documented "what breaks if I modify X?" semantic.
+    Without the part→master bridge, ``--down LFPV1`` never reaches
+    downstream consumers like ``RippleTimesV1``, so it can't answer
+    "what breaks if I modify X?". Without the master→part one,
+    ``--up MergeMaster`` returns nothing.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = _write_fakepipe(Path(tmp_str), {
@@ -1154,9 +1147,7 @@ def fixture_path_walk_polarity_for_merge_masters(src_root: Path) -> bool:
             "utils/dj_mixin.py": "class SpyglassMixin: pass\n",
         })
         # --up MergeMaster: parts MUST appear as ancestors (upstream
-        # contributors). Pre-fix this was the original bug surface;
-        # post-fix-1 (over-correction) returned empty; current design
-        # surfaces them.
+        # contributors).
         rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--up", "Master", "--json",
         ])
@@ -1185,8 +1176,8 @@ def fixture_path_walk_polarity_for_merge_masters(src_root: Path) -> bool:
         # In FK-impact terms ("what breaks if I modify Master.Upstream?"),
         # the master IS downstream — its rows include this part's data,
         # so anything FK'd to the master is impacted by changes to the
-        # part. Pre-fix: this bridge was missing, so --down Part chains
-        # dead-ended at the part instead of cascading through the master.
+        # part. Without this bridge, --down Part stops at the part
+        # instead of cascading through the master.
         rc, out, err = _run_code_graph([
             "--src", str(tmp), "path", "--down", "Master.Upstream", "--json",
         ])
@@ -1220,12 +1211,10 @@ def fixture_path_down_part_does_not_fan_out_to_sibling_parts(src_root: Path) -> 
     but it does NOT change the rows that came from sibling parts —
     those came from independent upstream pipelines.
 
-    Pre-fix repro on real Spyglass:
-    ``code_graph.py path --down LFPV1`` reported ``LFPOutput.ImportedLFP``
-    and ``LFPOutput.CommonLFP`` as descendants of ``LFPV1`` because
-    the walk included all parts indiscriminately. The fix
-    threads a ``skip_parts`` flag through BFS so a master reached via the
-    part-bridge doesn't fan out to its siblings.
+    On real Spyglass, ``code_graph.py path --down LFPV1`` must not report
+    ``LFPOutput.ImportedLFP`` or ``LFPOutput.CommonLFP`` as descendants of
+    ``LFPV1``: a master reached through one part doesn't fan out to the
+    others.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = _write_fakepipe(Path(tmp_str), {
@@ -1318,14 +1307,11 @@ def fixture_path_walk_picks_same_package_record_for_same_qualname(src_root: Path
     rendering (file:line) and for traversal (which record's edges to
     follow next).
 
-    Pre-fix repro on real Spyglass:
-    ``code_graph.py path --up LFPBandV1`` rendered ``LFPBandSelection``
-    as ``spyglass/common/common_ephys.py:614`` (the v0 record) while showing the
-    v1-only edge evidence
-    ``-> LFPOutput.proj(lfp_merge_id='merge_id')``. After the fix, the
-    rendered file:line and the traversed edge come from the same v1
-    record because BFS is record-keyed and FK target resolution
-    prefers the same-package record.
+    On real Spyglass, ``code_graph.py path --up LFPBandV1`` must not show
+    ``LFPBandSelection`` at ``spyglass/common/common_ephys.py`` (the v0
+    record) next to the v1-only evidence
+    ``-> LFPOutput.proj(lfp_merge_id='merge_id')``. The file:line and the
+    edge must come from the same v1 record.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = _write_fakepipe(Path(tmp_str), {
@@ -1430,13 +1416,10 @@ def fixture_path_down_excludes_v0_consumers_through_master(src_root: Path) -> bo
     appear — the other version's consumers are filtered by same-package
     preference in ``_resolve_consumers``.
 
-    Pre-fix repro on real Spyglass:
-    ``code_graph.py path --down LFPV1`` included v0 ``LFPBand`` (and
-    v0 ``LFPBandSelection.LFPBandElectrode``) as descendants because
-    the walk merged v0 and v1 children. After
-    the fix, walking down from v1 ``LFPBandSelection`` only reaches
-    consumers whose FK to ``LFPBandSelection`` resolves to v1 (not v0)
-    via same-package preference.
+    On real Spyglass, ``code_graph.py path --down LFPV1`` must not include
+    v0 ``LFPBand`` or v0 ``LFPBandSelection.LFPBandElectrode``. Walking
+    down from v1 ``LFPBandSelection`` only reaches consumers whose FK to
+    ``LFPBandSelection`` resolves to v1 via same-package preference.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = _write_fakepipe(Path(tmp_str), {
@@ -1599,15 +1582,12 @@ def fixture_path_down_cascades_through_merge_master_to_deep_consumer(src_root: P
     """``--down`` impact-cascade must transit at least one merge-master
     bridge to reach a deep downstream consumer.
 
-    Pre-fix repro on real Spyglass:
-    ``code_graph.py path --down LFPV1`` returned only
-    ``[LFPOutput.LFPV1, LFPArtifactDetectionSelection, ...]`` and never
-    reached ``LFPBandV1`` / ``RippleTimesV1`` even though both are
-    obviously impacted by changes to ``LFPV1`` (the chain runs
+    On real Spyglass, ``code_graph.py path --down LFPV1`` must reach
+    ``LFPBandV1`` and ``RippleTimesV1``. The chain runs
     ``LFPV1 → LFPOutput.LFPV1 → LFPOutput → LFPBandSelection → LFPBandV1
-    → RippleLFPSelection → RippleTimesV1``). The dead-end was at
-    ``LFPOutput.LFPV1 → LFPOutput`` — the part→master containment
-    bridge was missing.
+    → RippleLFPSelection → RippleTimesV1``, and its
+    ``LFPOutput.LFPV1 → LFPOutput`` step is part→master containment, not
+    a foreign key from the master.
 
     Synthetic mirror:
         Source → MergeMaster.SourcePart → MergeMaster
@@ -1703,10 +1683,9 @@ def fixture_path_to_uses_the_record_that_has_the_edge(src_root: Path) -> bool:
     The search must consider all records with the matching qualname,
     not just the first.
 
-    Pre-fix repro on real Spyglass:
-    ``code_graph.py path --to LFPV1 RippleTimesV1`` raised RuntimeError
-    on the LFPOutput → LFPBandSelection hop because the v0 record was
-    found first and has no FK to LFPOutput.
+    On real Spyglass, ``code_graph.py path --to LFPV1 RippleTimesV1``
+    takes the LFPOutput → LFPBandSelection hop, where the v0
+    ``LFPBandSelection`` has no FK to LFPOutput.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = _write_fakepipe(Path(tmp_str), {
@@ -2087,15 +2066,11 @@ def fixture_path_hop_citation_matches_record_that_owns_edge(src_root: Path) -> b
     intermediate hop must come from the record that ACTUALLY owns the
     traversed FK edge, not from whichever record comes first.
 
-    Pre-fix repro on real Spyglass:
-    ``code_graph.py path --to LFPV1 LFPBandV1`` rendered the
-    ``LFPBandSelection`` hop with ``file: spyglass/common/common_ephys.py``
-    (the v0 record) while the
-    ``evidence`` string came from v1
-    (``-> LFPOutput.proj(lfp_merge_id='merge_id')`` lives on
-    ``spyglass/lfp/analysis/v1/lfp_band.py``). Citation and evidence
-    pointed to different files, defeating the "file:line plus evidence"
-    promise of the tool.
+    On real Spyglass, ``code_graph.py path --to LFPV1 LFPBandV1`` must not
+    show the ``LFPBandSelection`` hop with
+    ``file: spyglass/common/common_ephys.py`` (the v0 record): its
+    evidence, ``-> LFPOutput.proj(lfp_merge_id='merge_id')``, is in
+    ``spyglass/lfp/analysis/v1/lfp_band.py``.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = _write_fakepipe(Path(tmp_str), {
@@ -2508,13 +2483,16 @@ def fixture_payload_schema_stability(src_root: Path) -> bool:
             "body_methods", "inherited_methods", "parts", "warnings",
         },
         "find-method": {"method", "defined_at", "inherited_via"},
-        "not_found": {"hint"},  # `name` xor `method` depending on subcommand.
+        "not_found": {"name", "hint"},
+        "not_found from find-method": {"method", "hint"},
         "ambiguous": {"name", "candidates", "hint"},
         "info": {
             "subcommands", "exit_codes", "node_kind_values", "fk_edge_kinds",
             "ownership_kinds", "warning_kinds", "payload_envelopes",
         },
     }
+    # `suggestions` is only there when a similar name exists.
+    optional = {"suggestions"}
     node_required = {"name", "qualname", "file", "line", "record_id"}
 
     with tempfile.TemporaryDirectory() as tmp_str:
@@ -2550,7 +2528,7 @@ def fixture_payload_schema_stability(src_root: Path) -> bool:
             if payload is None:
                 print(f"  [FAIL] {cli_args}: no JSON; rc={rc}")
                 return False
-            if payload.get("kind") != expected_kind:
+            if payload.get("kind") != expected_kind.split(" from ")[0]:
                 print(
                     f"  [FAIL] {cli_args}: expected kind={expected_kind!r}, "
                     f"got {payload.get('kind')!r}"
@@ -2605,6 +2583,7 @@ def fixture_payload_schema_stability(src_root: Path) -> bool:
             (["describe", "Root"], "describe", False),
             (["find-method", "fetch_nwb"], "find-method", False),
             (["path", "--up", "Nonexistent"], "not_found", False),
+            (["find-method", "no_such_method"], "not_found from find-method", False),
             (["info"], "info", False),
         ]
         for cli_args, expected_kind, expect_node_kind in cases:
@@ -2613,9 +2592,8 @@ def fixture_payload_schema_stability(src_root: Path) -> bool:
 
         # Cross-check `info`'s declared envelopes against actual top-level
         # fields of every other payload kind. If `info` says path has fields
-        # X but the path payload only has Y, the agent's contract drift
-        # silently. This catches the exact bug shape (info envelopes lying
-        # about other payloads' shape, not just about info's own shape).
+        # X but the path payload only has Y, an agent that trusts `info`
+        # reads a field that isn't there.
         rc, out, err = _run_code_graph(["--src", str(tmp), "info", "--json"])
         info_payload = _parse_json_or_fail(out, "info envelope cross-check")
         if info_payload is None:
@@ -2627,12 +2605,8 @@ def fixture_payload_schema_stability(src_root: Path) -> bool:
             if kind not in expected_per_kind:
                 # info is documenting a payload kind the test doesn't cover.
                 continue
-            declared_set = set(declared)
+            declared_set = set(declared) - optional
             expected_set = expected_per_kind[kind]
-            # `not_found` envelope uses `name_or_method` as a docstring
-            # placeholder for the xor field; skip the strict equality there.
-            if kind == "not_found":
-                continue
             mismatch = declared_set ^ expected_set
             if mismatch:
                 print(
@@ -2804,8 +2778,7 @@ def fixture_path_merge_master_hop_kind_is_specific(src_root: Path) -> bool:
 #
 # Every fixture above runs against a synthetic Spyglass-shaped tree —
 # deterministic, hermetic, no bumps when Spyglass moves. These smoke
-# fixtures verify the same correctness on REAL Spyglass and pin the
-# specific failure shapes the second-pass review caught:
+# fixtures check on REAL Spyglass that:
 #   * `--up LFPBandV1` selects the v1 LFPBandSelection record.
 #   * `--down LFPV1` reaches RippleTimesV1.
 #   * `--down LFPV1` does NOT leak v0 LFPBand or sibling merge parts.
@@ -2860,9 +2833,8 @@ def fixture_real_spyglass_up_lfpbandv1_picks_v1_lfpbandselection(src_root: Path)
 def fixture_real_spyglass_down_lfpv1_reaches_rippletimesv1(src_root: Path) -> bool:
     """Real Spyglass: ``--down LFPV1`` must transit
     ``LFPV1 → LFPOutput.LFPV1 → LFPOutput → LFPBandSelection (v1) →
-    LFPBandV1 → RippleLFPSelection → RippleTimesV1`` to demonstrate the
-    impact-cascade promise (the original "dead-ends at LFPOutput.LFPV1"
-    bug is what this PR fixes).
+    LFPBandV1 → RippleLFPSelection → RippleTimesV1`` rather than stop at
+    ``LFPOutput.LFPV1``.
     """
     if not _real_spyglass_available(src_root):
         print(f"  [skip] real Spyglass not at {src_root!r} — synthetic suite covers this case")
@@ -2893,8 +2865,7 @@ def fixture_real_spyglass_down_lfpv1_reaches_rippletimesv1(src_root: Path) -> bo
 def fixture_real_spyglass_down_lfpv1_excludes_sibling_and_v0_leaks(src_root: Path) -> bool:
     """Real Spyglass: ``--down LFPV1`` must NOT include sibling parts
     of LFPOutput (``ImportedLFP``, ``CommonLFP``) or v0-only consumers
-    of LFPBandSelection (``LFPBand``). These are the exact leaks the
-    second-pass review flagged before the record-aware refactor.
+    of LFPBandSelection (``LFPBand``).
     """
     if not _real_spyglass_available(src_root):
         print(f"  [skip] real Spyglass not at {src_root!r} — synthetic suite covers this case")

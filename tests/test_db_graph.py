@@ -219,7 +219,7 @@ def fixture_info_advertises_required_contract_fields(
 ) -> bool:
     """info exposes every field promised by the tool-contract spec.
 
-    Plan acceptance: ``info --json`` exposes ``subcommands``, ``exit_codes``,
+    ``info --json`` exposes ``subcommands``, ``exit_codes``,
     ``payload_envelopes``, ``result_shapes``, ``security_profile``,
     ``null_policy``, and ``comparison`` vs ``code_graph.py``.
     """
@@ -261,7 +261,7 @@ def fixture_info_advertises_required_contract_fields(
             if inner not in subcommands[sc]:
                 print(f"  [FAIL] subcommands[{sc!r}] missing {inner!r}")
                 return False
-    # Exit codes the plan promises must all be documented.
+    # Every exit code must be documented.
     exit_codes = payload["exit_codes"]
     for code in ("0", "2", "3", "4", "5", "6", "7"):
         if code not in exit_codes:
@@ -524,9 +524,8 @@ def fixture_aggregate_modes_require_count_distinct(
 ) -> bool:
     """``--group-by`` / ``--group-by-table`` require ``--count-distinct``.
 
-    Plan, Grouped counts: the only MVP aggregates are paired modes. Free-
-    form aggregates are out of scope. main() enforces the pairing so a
-    malformed combination cannot reach the eventual implementation.
+    Grouped counts are the only aggregates. main() enforces the pairing so
+    a malformed combination never reaches the query.
     """
     rc1, _, err1 = _run_db_graph(
         ["find-instance", "--class", "Foo", "--group-by", "f1,f2"],
@@ -560,8 +559,8 @@ def fixture_count_distinct_requires_a_grouping(
     """``--count-distinct`` without a grouping flag is rejected.
 
     A bare ``--count-distinct FIELD`` could plausibly be misread as a
-    "distinct count over the whole relation" mode, but that is out of
-    MVP. Refuse it explicitly so an agent gets a clear error rather than
+    "distinct count over the whole relation" mode, which doesn't exist.
+    Refuse it explicitly so an agent gets a clear error rather than
     a surprising silent reinterpretation.
     """
     rc, _, err = _run_db_graph(
@@ -585,9 +584,8 @@ def fixture_group_by_and_group_by_table_are_mutually_exclusive(
 ) -> bool:
     """``--group-by`` and ``--group-by-table`` cannot both be supplied.
 
-    The plan documents two grouping forms; combining them in one query
-    is not defined. Refusing prevents a future set-op implementation
-    from having to invent semantics under deadline pressure.
+    They are two ways to say what to group by; combining them in one query
+    is not defined.
     """
     rc, _, err = _run_db_graph(
         [
@@ -663,7 +661,7 @@ def fixture_limit_hard_max_enforced(args: argparse.Namespace) -> bool:
 
 
 def fixture_unknown_subcommand_exits_2(args: argparse.Namespace) -> bool:
-    """A subcommand name not in {info, find-instance} returns exit 2."""
+    """An unknown subcommand name returns exit 2."""
     rc, _, err = _run_db_graph(["bogus"], python_env=args.python_env)
     if rc != 2:
         print(f"  [FAIL] expected rc=2, got {rc}")
@@ -2360,7 +2358,7 @@ def _write_fake_merge_module(target: Path) -> None:
 def fixture_merge_fakes_routes_part_only_field_to_part(
     args: argparse.Namespace,
 ) -> bool:
-    """Eval-#14/15/16 shape: ``--merge-master M --part P --key part_only=X``.
+    """Merge lookup: ``--merge-master M --part P --key part_only=X``.
 
     The user supplies a key (``nwb_file_name``) that exists only on the
     Part heading, not the Master. Without merge-aware routing, DataJoint
@@ -2708,9 +2706,9 @@ def fixture_merge_fakes_rows_pagination_dedupes_master_keys(
     IDs that would have fit under ``--limit``.
 
     Fixture: 150 part rows for ``m-1`` followed by a single part row
-    for ``m-2``. With the old behavior, paginating raw part rows
-    fills the page with m-1 (limit=100) and silently drops m-2 from
-    the user-visible rows / merge_ids. Expectation:
+    for ``m-2``. Paginating raw part rows would fill the page with m-1
+    (limit=100) and silently drop m-2 from the user-visible rows /
+    merge_ids. Expectation:
 
     * ``count == 2`` (true distinct master count).
     * ``len(rows) == 2`` (both m-1 and m-2 returned).
@@ -3195,10 +3193,9 @@ def fixture_path_max_depth_negative_refused(
 ) -> bool:
     """``path --max-depth -1`` is refused at argparse with exit 2.
 
-    Previously a negative depth produced ``rc=0``, ``truncated=true``,
-    ``truncated_at_depth=0``, and an empty walk — surface-level "safe"
-    but nonsensical output. Pin the rejection so a future relaxation
-    cannot silently let the bogus shape back through.
+    Accepting it would give ``rc=0``, ``truncated=true``,
+    ``truncated_at_depth=0``, and an empty walk, which looks like an
+    answer but isn't one.
 
     Pure parser test — does not need datajoint/spyglass on python_env.
     """
@@ -3225,7 +3222,7 @@ def fixture_path_max_depth_negative_refused(
 def fixture_merge_fakes_master_only_field_silent_no_op_refused(
     args: argparse.Namespace,
 ) -> bool:
-    """Eval #50 footgun: master-class restricted by part-only field is refused.
+    """A merge master restricted by a field only its part has is refused.
 
     Without ``--merge-master``/``--part``, the user's
     ``--class MasterMerge --key nwb_file_name=X`` would silently drop the
@@ -3264,7 +3261,7 @@ def fixture_merge_fakes_master_only_field_silent_no_op_refused(
         )
         return False
     print(
-        "  [ok] eval #50 footgun: master-class restricted by part-only "
+        "  [ok] merge master restricted by part-only "
         "field exits 2 with kind=invalid_query"
     )
     return True
@@ -3356,7 +3353,7 @@ def fixture_setop_flags_mutually_exclusive(
     """``--intersect`` / ``--except`` / ``--join`` cannot be combined.
 
     Pins the parser-level rule. Each flag is its own algebra; combining
-    them would require a query language to express, which is out of MVP.
+    them would require a query language to express.
     """
     rc, _, err = _run_db_graph(
         [
@@ -3516,7 +3513,7 @@ def fixture_setop_fakes_intersect_returns_shared_keys(
     """``--class Left --intersect Right`` returns rows present in both.
 
     Left has id ∈ {1, 2, 3}; Right has id ∈ {2, 4}. The intersection
-    along shared attributes (id, label) is the single row with id=2.
+    along the shared attribute, id, is the single row with id=2.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
@@ -3603,8 +3600,7 @@ def fixture_setop_fakes_except_returns_left_minus_right(
         return False
     rows = payload.get("rows", [])
     ids = sorted(r.get("id") for r in rows)
-    # Left minus Right (along shared id, label): id 1 and id 3 remain
-    # (both have labels not in Right's matching pairs).
+    # Left minus Right along the shared id: id 1 and id 3 remain.
     if ids != [1, 3]:
         print(f"  [FAIL] except rows drift: {ids!r}")
         return False
@@ -3904,7 +3900,7 @@ def _write_fake_grouping_module(target: Path) -> None:
 
     ``Electrode`` (counted) has rows tying nwb_file_name + electrode_id
     to electrode_group_name. ``Session`` (grouping) has just
-    nwb_file_name. The eval-#19 shape `Session.aggr(Electrode * Session.proj(),
+    nwb_file_name. `Session.aggr(Electrode * Session.proj(),
     n_tetrodes='count(distinct electrode_group_name)')` should produce
     one row per matching session with the count.
     """
@@ -3996,7 +3992,7 @@ def _setup_grouping_sandbox(tmp: Path) -> None:
 def fixture_grouped_count_fakes_group_by_table_eval19_shape(
     args: argparse.Namespace,
 ) -> bool:
-    """Eval #19 shape: per-session distinct electrode-group counts.
+    """Per-session distinct electrode-group counts.
 
     ``--class Electrode --key subject_id=aj80 --group-by-table Session
     --count-distinct electrode_group_name`` should produce one row per
@@ -4046,7 +4042,7 @@ def fixture_grouped_count_fakes_group_by_table_eval19_shape(
         print(f"  [FAIL] grouped counts drift: {by_session!r} != {expected!r}")
         return False
     print(
-        "  [ok] eval #19 shape: per-session distinct electrode-group "
+        "  [ok] per-session distinct electrode-group "
         f"counts {by_session}"
     )
     return True
@@ -4237,7 +4233,7 @@ def fixture_find_instance_fakes_db_error_classification(
 
     Builds a synthetic table whose fetch raises ``LostConnectionError``;
     db_graph should emit kind=db_error with error.kind=connection. Pins
-    the auth-vs-connection split (the M2 fix) on a deterministic path.
+    the auth-vs-connection split on a deterministic path.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = _setup_fakes_sandbox(
@@ -4290,7 +4286,7 @@ def fixture_find_instance_fakes_db_error_classification(
 def fixture_find_instance_no_restrgraph_or_tablechain_in_source(
     _args: argparse.Namespace,
 ) -> bool:
-    """Plan acceptance: find-instance must not invoke RestrGraph / TableChain.
+    """find-instance must not invoke RestrGraph / TableChain.
 
     Uses AST to walk Name and Attribute nodes — string literals
     (docstrings, comments, error-message text) explicitly mention
@@ -4314,8 +4310,8 @@ def fixture_find_instance_no_restrgraph_or_tablechain_in_source(
     if bad:
         print(
             f"  [FAIL] db_graph.py source code references "
-            f"{[f'{n}@{ln}' for n, ln in bad]!r}; the plan forbids "
-            "these in find-instance to keep the direct-relation fast path."
+            f"{[f'{n}@{ln}' for n, ln in bad]!r}; find-instance queries "
+            "the table directly instead, which is faster."
         )
         return False
     print(
@@ -4473,7 +4469,7 @@ def fixture_find_instance_blob_restriction_refused(args: argparse.Namespace) -> 
 
 
 def fixture_find_instance_null_key_value_refused(args: argparse.Namespace) -> bool:
-    """``--key field=null`` is refused; DataJoint silently drops it otherwise.
+    """``--key field=null`` is refused: it could mean NULL or the text "null".
 
     Pure parser test — does not need datajoint/spyglass on python_env
     because the parser fires before the resolver imports anything.
@@ -4546,9 +4542,8 @@ def fixture_find_instance_fields_key_mixed_with_explicit_fields_refused(
 
 def fixture_find_instance_null_keyjson_value_refused(args: argparse.Namespace) -> bool:
     """``--key-json field=null`` is refused for the same reason ``--key
-    field=null`` is — JSON ``null`` would otherwise sneak past the
-    scalar-parser refusal and let DataJoint silently drop the
-    restriction, returning the unrestricted relation.
+    field=null`` is. DataJoint would turn a JSON ``null`` into ``IS NULL``,
+    which db_graph.py doesn't offer.
 
     Pure parser test — does not need datajoint/spyglass on python_env.
     """
@@ -4697,8 +4692,8 @@ def fixture_describe_fakes_returns_heading_and_adjacency(
     """``describe CLASS`` returns runtime heading + parent/child/part names.
 
     Builds a synthetic class with a known heading and adjacency lists,
-    runs describe, and verifies every plan-required field appears in
-    the payload at the right shape.
+    runs describe, and verifies every documented field appears in the
+    payload at the right shape.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)

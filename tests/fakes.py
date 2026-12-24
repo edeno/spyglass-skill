@@ -325,8 +325,7 @@ class FakeRelation:
         field they share, secondary ones included. The joined rows are then
         grouped by ``self``'s primary key.
         Only ``count(distinct FIELD)`` is supported; anything else
-        raises ``NotImplementedError`` (test fakes mirror the bounded
-        MVP surface, no more).
+        raises ``NotImplementedError``, because db_graph.py uses no other.
         """
         import re
         from collections import defaultdict

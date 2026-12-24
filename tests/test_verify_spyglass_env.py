@@ -445,8 +445,7 @@ def test_check_dj_connection_fails_on_exception(verify_module, monkeypatch):
     result = verify_module.check_dj_connection(timeout=5)
     assert result.status == "fail"
     # Exception class name is reported; the underlying message is NOT
-    # (reviewer-flagged invariant: traceback strings may contain the
-    # connection string with credentials).
+    # (it may contain the connection string with credentials).
     assert "RuntimeError" in result.message
     assert "deliberately-failing-creds" not in result.message
 

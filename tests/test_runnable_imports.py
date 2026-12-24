@@ -14,7 +14,7 @@ offline AST data and must not require spyglass (or its optional extras
 like DLC/moseq) to be importable. This harness DOES import the target
 modules, so it runs as an opt-in check:
 
-    python3 spyglass/tests/test_runnable_imports.py --spyglass-src PATH
+    python3 tests/test_runnable_imports.py --spyglass-src PATH
 
 Exit codes:
     0: every import either resolved or was skipped as env noise
