@@ -1,20 +1,6 @@
 #!/usr/bin/env python3
 """Source-only code-graph traversal for Spyglass.
 
-Lifecycle
----------
-
-Prototype here. Upstream candidate: ``spyglass.utils.code_graph`` (or
-``spyglass.cli.code_graph``) — Spyglass has no equivalent today. The
-three subcommands shipped here (``describe`` / ``path`` /
-``find-method``) form a self-contained CLI family. DB-resolved
-variants (live ``Table.descendants()`` / ``dj.Diagram``) are out of
-scope for this source-only tool — the user's analysis session is the
-authoritative source for those. When upstream merges, retire the
-local module and update the skill's references to route at
-``python -m spyglass.code_graph``. The companion `_index.py` migrates
-together; see its own Lifecycle paragraph.
-
 Boundary
 --------
 
@@ -28,17 +14,17 @@ database state. Use source reads or project references for scientific
 meaning, parameter consequences, and behavior that depends on code
 inside ``make`` bodies or third-party packages.
 
-Three subcommands, all consuming ``_index.py``:
+Subcommands, all consuming ``_index.py``:
 
 * ``code_graph.py describe <Class>`` — node view (bases, methods,
   schema fields, FK edges).
 * ``code_graph.py path (--to A B | --up CLASS | --down CLASS)`` — FK
-  edge traversal. ``--to`` BFS bridges master-part containment in
-  both directions; ``--up`` / ``--down`` walk the directional graph
-  only.
+  edge traversal. Every mode also crosses between a merge master and
+  its parts, but never from one part to a sibling part.
 * ``code_graph.py find-method <method-name>`` — reverse method index
   ("which classes define METHOD_NAME at body level?") plus mixin
   inherited-availability summary.
+* ``code_graph.py info`` — exit codes, payload kinds and enums.
 
 What ``path`` catches well
 --------------------------
@@ -48,9 +34,10 @@ What ``path`` catches well
   containment so cascade chains through merge masters (LFPV1 →
   LFPOutput.LFPV1 → LFPOutput → LFPBandSelection → LFPBandV1) are
   findable rather than dead-ending at the master.
-* Every hop carries ``file:line`` plus an ``evidence`` string (the
-  source line that justified the hop) so the agent has a citation per
-  edge, not a paraphrase.
+* Every hop carries ``file:line`` plus an ``evidence`` string, the
+  foreign-key line that declares it, so the agent has a citation per
+  edge, not a paraphrase. It is empty for a hop between a part and its
+  master, which no line declares.
 * Multi-file class names ("BodyPart" — defined 6+ times in the position
   pipeline) surface as exit-3 ambiguity rather than silent first-match.
 
@@ -124,12 +111,8 @@ EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_AMBIGUOUS = 3
 EXIT_NOT_FOUND = 4
-# A traversal needed a heuristic to disambiguate a same-qualname collision
-# (multiple records with the same qualname; same-package preference picked
-# one). Distinct from EXIT_AMBIGUOUS (which is "user-supplied input
-# ambiguous, please re-run with --file"). Only emitted when the user
-# opts in via ``--fail-on-heuristic``; otherwise the heuristic resolution
-# is reported in the payload's top-level ``warnings`` block instead.
+# A foreign key could mean several same-named classes, and one was guessed.
+# Distinct from EXIT_AMBIGUOUS, which is about the name the user gave.
 EXIT_HEURISTIC = 5
 
 # Single source for ``--help`` and ``info``.
@@ -145,15 +128,16 @@ EXIT_CODES = {
         "`suggestions` (close-name matches)."
     ),
     "5": (
-        "traversal needed a heuristic to disambiguate a same-qualname "
-        "collision; only emitted under --fail-on-heuristic. Otherwise "
-        "the resolution(s) appear in the payload's top-level "
-        "`warnings` block."
+        "a foreign key could mean several same-named classes, and neither "
+        "its import nor its own file settled which, so the one with the "
+        "closest file path was assumed. Only emitted under "
+        "--fail-on-heuristic; otherwise each guess is listed in the "
+        "payload's top-level `warnings` block."
     ),
 }
 
 # Top-level provenance fields stamped on every JSON payload. ``graph``
-# distinguishes this from a future DB-truth payload; ``authority`` is
+# distinguishes this from a db_graph.py payload; ``authority`` is
 # the agent-readable warning that this is source-only (not runtime/DB).
 GRAPH_KIND = "code"
 AUTHORITY = "source-only"
@@ -217,14 +201,12 @@ def _node_kind(idx: _index.ClassIndex, rec: _index.ClassRecord) -> str:
 
 
 class _HeuristicLog:
-    """Accumulates same-qualname heuristic resolutions made during a
-    single CLI invocation.
+    """The guesses made between same-named classes in one CLI invocation.
 
-    ``_resolve_target_record`` calls ``record(...)`` whenever it picks
-    one record from multiple candidates sharing a qualname (same-package
-    preference). The log is then attached to the payload as a top-level
-    ``warnings`` array so consumers (and ``--fail-on-heuristic``) can
-    see exactly which calls used a heuristic.
+    ``_resolve_target_record`` calls ``record(...)`` when neither an import
+    nor the same file settles which candidate is meant. The log is then
+    attached to the payload as a top-level ``warnings`` array, and
+    ``--fail-on-heuristic`` acts on it.
 
     De-duplicated per ``(qualname, anchor_file, selected_id)`` tuple to
     keep the warnings array bounded for walks that traverse the same
@@ -371,8 +353,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_path.add_argument(
         "--fail-on-heuristic", action="store_true",
-        help="Exit %(prog)s with code 5 if any same-qualname collision was "
-        "resolved by the same-package heuristic during traversal. Use this "
+        help="Exit %(prog)s with code 5 if a foreign key could mean several "
+        "same-named classes and one had to be guessed. Use this "
         "in validators or agents that should refuse to guess; rerun with "
         "--from-file/--to-file/--file to disambiguate explicitly. The "
         "resolution(s) are also reported in the JSON 'warnings' block.",
@@ -407,16 +389,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "at body level, plus mixin inherited-availability summary.",
     )
     p_find.add_argument("method_name", metavar="METHOD_NAME")
-    # No --include-private flag on any subcommand. The shared scan in
-    # _index.py filters private methods (except `__lshift__` /
-    # `__rshift__`, the DataJoint operator overloads kept by
-    # `_KEPT_DUNDERS`) before they land in `ClassRecord.methods`. The
-    # scan is `lru_cache`d, so a CLI flag that "re-scanned with
-    # privates included" would invalidate the cached index for every
-    # other consumer in the same process — a tradeoff with no
-    # documented workflow on the other side. If a future need
-    # genuinely requires private methods, change `_extract_methods` to
-    # keep them and filter at the consumer site instead.
+    # Private methods can't be looked up: _index.py leaves them out of
+    # `ClassRecord.methods`, except the operators in `_KEPT_DUNDERS`.
     p_find.add_argument(
         "--no-inherited", action="store_true",
         help="Suppress the inherited-via summary "
@@ -500,11 +474,6 @@ def _resolve_class(
 
 
 # ---------------------------------------------------------------------------
-# Graph construction (parent / child maps + master-part bridge for cascades)
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 # Record-aware traversal helpers.
 #
 # Walks visit records, not qualnames: v0 and v1 classes can share a qualname,
@@ -521,7 +490,7 @@ def _resolve_class(
 def _shared_path_components(file_a: str, file_b: str) -> int:
     """Count of shared leading path components.
 
-    Used to score same-package preference: ``spyglass/lfp/analysis/v1/lfp_band.py``
+    Scores how close two files are: ``spyglass/lfp/analysis/v1/lfp_band.py``
     matches itself with score 5; against ``spyglass/common/common_ephys.py``
     the shared prefix is just ``("spyglass",)`` so score 1.
     """
@@ -1192,9 +1161,9 @@ def cmd_path(args: argparse.Namespace) -> int:
         # an interactive user notices the heuristic resolution.
         if not json_out and log:
             print(
-                f"\n(note: {len(log.entries)} same-qualname resolution(s) "
-                f"used same-package preference; pass --json to inspect "
-                f"the warnings block, or --fail-on-heuristic to refuse)"
+                f"\n(note: {len(log.entries)} foreign key(s) could mean "
+                f"several same-named classes and were guessed; pass --json to "
+                f"inspect the warnings block, or --fail-on-heuristic to refuse)"
             )
         return exit_code
 
@@ -1435,9 +1404,8 @@ def _describe_payload(
     # ``LFPBandSelection.LFPBandElectrode``), the bare qualname lookup
     # returns the first match in the index regardless of which master
     # we anchored on. ``_resolve_target_record(..., anchor_rec=rec)``
-    # applies the same same-package preference used elsewhere in this
-    # module (FK target resolution, parts-of-master, BFS), so the v1
-    # master gets the v1 part.
+    # takes the part from the master's own file, so the v1 master gets
+    # the v1 part.
     part_kind = (
         "merge_part" if _is_merge_master(rec) else "nested_part"
     )
@@ -1835,12 +1803,12 @@ def cmd_info(args: argparse.Namespace) -> int:
         "fk_edge_kinds": list(FK_EDGE_KIND_VALUES),
         "ownership_kinds": list(OWNERSHIP_KIND_VALUES),
         # Warning kinds emitted in payload `warnings` arrays. Top-level
-        # `warnings` on path/walk payloads carries `heuristic_resolution`
-        # entries from same-package preference. The describe payload
+        # `warnings` on path/walk payloads carries a `heuristic_resolution`
+        # entry per guess between same-named classes. The describe payload
         # carries `no_schema`, and `unresolved_transitive_base` and
         # `depth_truncated` from the inheritance walk.
         "warning_kinds": [
-            "heuristic_resolution",       # path/walk: same-qualname disambiguated
+            "heuristic_resolution",       # path/walk: guessed between namesakes
             "unresolved_transitive_base", # describe: inheritance chain dead-end
             "depth_truncated",            # describe: inheritance walk hit depth cap
             "no_schema",                  # describe: no literal `definition`
@@ -1880,7 +1848,8 @@ def cmd_info(args: argparse.Namespace) -> int:
                 "body_methods", "inherited_methods", "parts", "warnings",
             ],
             "find-method": ["method", "defined_at", "inherited_via"],
-            "not_found": ["name_or_method", "hint", "suggestions"],
+            "not_found": ["name", "hint", "suggestions"],
+            "not_found from find-method": ["method", "hint", "suggestions"],
             "ambiguous": ["name", "candidates", "hint"],
             "info": [
                 "subcommands", "exit_codes", "node_kind_values",

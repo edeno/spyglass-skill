@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """DB-resolved Spyglass inspection (sends no writes through DataJoint).
 
-Lifecycle
----------
-
-Prototype here. Upstream candidate: ``spyglass.utils.db_graph`` or
-``spyglass.cli.db_graph``. Sibling to ``code_graph.py`` (source-only): this
-script answers "what rows / runtime DataJoint tables exist in the
-configured session?" rather than "what does the checked-out source
-declare?"
+Sibling to ``code_graph.py`` (source-only): this script answers "what rows /
+runtime DataJoint tables exist in the configured session?" rather than "what
+does the checked-out source declare?"
 
 Read-only enforcement
 ---------------------
@@ -56,6 +51,10 @@ Subcommands
   cost.
 * ``db_graph.py find-instance --class CLS [...]`` — bounded row lookup,
   count, merge-key resolution, conservative set ops, and grouped counts.
+* ``db_graph.py describe CLASS`` — a table's heading, parents, children and
+  parts as the server has them, and optionally its row count.
+* ``db_graph.py path (--to A B | --up CLS | --down CLS)`` — foreign-key
+  traversal over the server's tables.
 
 Exit codes
 ----------
@@ -204,8 +203,10 @@ RESULT_SHAPE_VALUES = (
 )
 
 # Timings keys promised by the contract: every successful DB-reaching
-# payload has all of these populated (integer milliseconds; ``total >=
-# sum(parts) - 1`` to allow rounding).
+# payload has all of these (integer milliseconds; ``total >= sum(parts) - 1``
+# to allow rounding). Importing the module and connecting happen while the
+# class is resolved, so they count as ``resolve``, and ``import`` and
+# ``connect`` are always 0.
 TIMINGS_KEYS = (
     "import",
     "connect",
@@ -268,11 +269,10 @@ def _stamp_envelope(
 class _Timer:
     """Cumulative ms timer tracked across the canonical phases.
 
-    The keys mirror ``TIMINGS_KEYS``; ``total`` is filled by ``finalize()``
-    rather than tracked as a phase, because the phases may overlap (e.g.,
-    serialize starts before query fully closes when streaming) and ``total``
-    is wall-clock. Use ``mark(name)`` to start a phase and ``stop()`` to
-    end the most recently started one. Missing phases stay ``0``.
+    The keys mirror ``TIMINGS_KEYS``; ``total`` is the wall-clock time and
+    also covers what happens outside any phase. ``mark(name)`` ends the
+    current phase and starts another; ``stop()`` only ends it. Missing phases
+    stay ``0``.
     """
 
     def __init__(self) -> None:
@@ -644,7 +644,7 @@ def _import_module(user_name: str, module_name: str) -> object:
 def _select_src_root(arg_src: str | None) -> Path | None:
     """Pick a Spyglass source root, with installed-package fallback.
 
-    Plan order:
+    In order:
 
     1. ``--src PATH`` if supplied (highest priority).
     2. Installed-package parent (located, not imported).
@@ -875,9 +875,8 @@ def resolve_class(
 _EVERY_PAYLOAD = ["schema_version", "kind", "graph", "authority", "source_root"]
 _ERROR_PAYLOAD = [*_EVERY_PAYLOAD, "db", "query", "error", "timings_ms"]
 
-# Every payload kind's top-level field set, in stable order. Field validation
-# errors (exit 2) and empty-success results (exit 0, count: 0) reuse the
-# ``find-instance`` envelope; the values differ but the shape does not.
+# Every payload kind's top-level field set, in stable order. A query that
+# matches nothing (exit 0, count: 0) is an ordinary ``find-instance`` payload.
 PAYLOAD_ENVELOPES: dict[str, list[str]] = {
     "every_payload": _EVERY_PAYLOAD,
     "find-instance": [
@@ -1002,10 +1001,8 @@ def _nonnegative_int(raw: str) -> int:
     """argparse ``type=`` validator: parse ``raw`` as an int >= 0.
 
     Raises ``argparse.ArgumentTypeError`` on negatives and on values
-    that are not parseable ints. Used by ``path --max-depth`` because
-    a negative depth was previously accepted and produced a payload
-    with ``truncated: true``, ``truncated_at_depth: 0``, and an
-    empty walk — surface-level "safe" but nonsensical for the caller.
+    that are not parseable ints. Used by ``path --max-depth``, where a
+    negative depth would give an empty walk that looks like an answer.
     """
     try:
         value = int(raw)
@@ -1065,7 +1062,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_info.add_argument("--json", action="store_true", help="Emit JSON.")
 
     # describe — runtime introspection. Smaller surface than
-    # `code_graph.py describe`: heading, parent/child/part class names,
+    # `code_graph.py describe`: heading, parent/child/part full table names,
     # optional row count. Where ``code_graph.py describe`` is the
     # canonical source-only view (definitions, body methods, mixin
     # inheritance), ``db_graph.py describe`` is the runtime-truth
@@ -1076,7 +1073,8 @@ def _build_parser() -> argparse.ArgumentParser:
         **common,
         help=(
             "Runtime view: heading (PK / secondary attrs / types), "
-            "parent / child / part class names, optional row count."
+            "the full table names of its parents, children and parts, "
+            "optional row count."
         ),
         description=(
             "Read-only runtime introspection of a DataJoint table. "
@@ -1314,7 +1312,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fi.add_argument(
         "--json",
         action="store_true",
-        help="Emit JSON (the only output format in MVP).",
+        help="Emit JSON (the only output format).",
     )
 
     return parser
@@ -1444,8 +1442,8 @@ def cmd_info(args: argparse.Namespace) -> int:
             "purpose": (
                 "Runtime introspection of a DataJoint table: heading "
                 "(primary_key / secondary_attributes / per-attribute "
-                "type), parent / child / part class names from the "
-                "live server, optional row count. The runtime-truth "
+                "type), the full table names of its parents, children and "
+                "parts, optional row count. The runtime-truth "
                 "sibling of `code_graph.py describe` (source-only)."
             ),
             "modes": {
@@ -2419,7 +2417,7 @@ def _safe_serialize_value(
 ) -> object:
     """Coerce DataJoint fetch values to JSON-safe forms, per-field.
 
-    Per the plan: per-field substitution, never aborting the whole
+    Substitutes per field, so one value never aborts the whole
     payload. UUID → string, bytes → ``{type:"bytes", length}``, ndarray
     → ``{type:"ndarray", shape, dtype}``, datetime → ISO-8601, NumPy
     scalars → Python scalars, everything else falls back to ``repr`` if
@@ -2612,10 +2610,8 @@ def _emit_invalid_query(
 ) -> int:
     """Print the invalid_query payload, return exit 2.
 
-    Reuses the find-instance envelope shape with an explicit ``error``
-    block so an LLM sees both the resolved-class context (when the
-    resolution succeeded but the query was malformed) and the specific
-    field that caused the rejection.
+    Its ``error`` block names the field that caused the rejection, and
+    ``query`` the class, when that was resolved.
     """
     payload = _stamp_envelope("invalid_query", source_root=src_root)
     payload["db"] = _build_db_envelope() if resolved is not None else None
@@ -2781,8 +2777,9 @@ def _cmd_find_instance_merge(
     fields the user wants to filter on), the part-master link is
     identified via DataJoint's structural metadata, and the master is
     queried by the resolved key set rather than by the user's keys
-    directly. ``query.restriction`` echoes the user's keys verbatim;
-    the ``merge`` block records which class actually saw them.
+    directly. ``query.restriction`` has the user's keys with their values
+    converted to the columns' types; the ``merge`` block records which class
+    actually saw them.
 
     Failure modes:
 
@@ -2977,9 +2974,9 @@ def _cmd_find_instance_setop(
       which also drops the rows of L whose link to R is NULL.
     * join:      ``L * R`` — DataJoint natural join.
 
-    Shared-attribute requirement: at least one heading attribute name
-    must appear in both ``L.heading.names`` and ``R.heading.names``.
-    Zero overlap is refused with exit 2 (``invalid_query`` /
+    Shared-attribute requirement: at least one attribute of L must also be in
+    R, for intersect and except in R's primary key, which is all that
+    ``R.proj()`` keeps. Zero overlap is refused with exit 2 (``invalid_query`` /
     ``no_shared_attributes``); silently degenerating to a Cartesian
     product would be the wrong-shape footgun this tool exists to close.
     """
@@ -3065,7 +3062,7 @@ def _cmd_find_instance_setop(
                 fields=dependent,
             )
 
-        # Narrower-owner restriction routing per plan:
+        # Each restriction field goes to the operand that has it:
         #
         # * field unique to the base → applied as ``L & {field: val}``.
         # * field unique to the partner → applied as ``R & {field: val}``
@@ -3180,9 +3177,7 @@ def _cmd_find_instance_setop(
     payload["count"] = count
     payload["limit"] = args.limit
     payload["truncated"] = truncated
-    # Set ops run DB-side; ``incomplete`` reserves the
-    # bounded-Python-fallback marker for a future iteration. Always
-    # False today.
+    # Set ops run on the server, so the answer is never partial.
     payload["incomplete"] = False
     payload["timings_ms"] = timer.finalize()
     payload["rows"] = serialized_rows
@@ -3206,7 +3201,7 @@ def _cmd_find_instance_grouped_count(
     named fields and returns a stable, bounded JSON shape; DataJoint
     remains responsible for the actual group-by / count-distinct query.
 
-    Two forms (per plan):
+    Two forms:
 
     * Explicit fields: ``--group-by f1,f2 --count-distinct FIELD`` →
       group by (f1, f2) on the counted relation, count distinct
@@ -4147,7 +4142,7 @@ def _classify_dj_error(exc: BaseException) -> str:
     auth failures — classifying that as ``connection`` would point an
     LLM at the wrong recovery (network / VPN troubleshooting instead
     of credential review). Message-text wins on the auth path; the
-    class-name list is the second-pass guard for true network failures.
+    class-name list then catches true network failures.
     """
     for cause in _exception_chain(exc):
         if hasattr(cause, "blocked"):
@@ -4287,7 +4282,7 @@ def _dispatch(
         if (args.group_by or args.group_by_table) and not args.count_distinct:
             parser.error(
                 "--group-by / --group-by-table require --count-distinct FIELD; "
-                "free-form aggregates are out of MVP"
+                "free-form aggregates are not supported"
             )
         if args.count_distinct and not (args.group_by or args.group_by_table):
             parser.error(

@@ -39,10 +39,7 @@ EVALS_DIR = REPO_ROOT / "evals"
 # Shared module that powers the skill's code_graph.py. The validator
 # uses `_index.scan` as the single source of truth for class
 # discovery — every class declared in `$SPYGLASS_SRC/spyglass/` is
-# auto-discovered. The previous hand-curated KNOWN_CLASSES dict has
-# been removed; if a future case needs an override layer for classes
-# outside `$SPYGLASS_SRC`, see the comment block where KNOWN_CLASSES
-# used to live (just below this import) for the design constraints.
+# auto-discovered.
 #
 # The sys.path insert is needed because `_index` is a private
 # module (under skills/spyglass/scripts/), not a pip-installable package.
@@ -962,7 +959,7 @@ _INSERT_SHAPED_METHODS = frozenset({
 
 
 # Suffix pairs whose singular/plural collision is the most frequent typo
-# class observed in audit rounds (e.g. `position_info_param_name` vs
+# class (e.g. `position_info_param_name` vs
 # `position_info_params_name`, `trodes_pos_param_name` vs
 # `trodes_pos_params_name`). Narrow allowlist on purpose: fuzzy matching
 # across every word in every file would generate noise.
@@ -1150,10 +1147,10 @@ def check_insert_key_shape(src_root, results):
     """Warn when `Class.insert1/insert/populate/insert_selection({...})`
     uses dict keys that don't exist in the table's schema (after projections).
 
-    Would have caught the Apr 21 `linearization_pipeline.md` bug:
-    `LinearizationSelection.insert1({"merge_id": ..., "interval_list_name": ...})`
-    used the un-projected parent field `merge_id` (real name: `pos_merge_id`)
-    and an extraneous `interval_list_name` field that isn't in the schema.
+    For example, `LinearizationSelection.insert1({"merge_id": ...,
+    "interval_list_name": ...})` uses the un-projected parent field `merge_id`
+    (real name: `pos_merge_id`) and an `interval_list_name` field that isn't
+    in the schema.
 
     `**name` spreads, and a bare variable passed as the row, are followed
     back to the dict or `insert_selection(...)` result assigned to that name
@@ -1163,7 +1160,7 @@ def check_insert_key_shape(src_root, results):
     Fail-open: if the class isn't discoverable, any transitive parent can't
     be resolved, or a spread can't be followed, the whole call is skipped
     rather than emit a false positive. Warning (not failure) because the
-    parser is approximate — see resolve_insert_fields for the projection
+    parser is approximate — see ``ClassIndex.fields_for`` for the projection
     semantics we apply.
     """
     idx = _index.scan(src_root)
@@ -1485,8 +1482,7 @@ def check_prose_assertions(results: ValidationResult):
     """Check a small set of high-risk prose claims for drift.
 
     These are assertions whose wording matters for LLM correctness but lives
-    outside code blocks. Each rule pairs a required statement with an ID so
-    reviewers can add/remove rules without hunting for magic strings.
+    outside code blocks. Each rule pairs a required statement with an ID.
 
     The `needle` field accepts either a single string (pass if that
     substring is present, case-insensitive) or a list of strings (pass if
@@ -1567,8 +1563,8 @@ def check_prose_assertions(results: ValidationResult):
         (
             "references/custom_pipeline_authoring.md",
             "authoring-devdocs-links",
-            "authoring ref links to all five ForDevelopers docs",
-            "custompipelines.md",  # just check one; the others are tested below
+            "authoring ref points to Spyglass's own guide",
+            "custompipelines.md",
         ),
     ]
 
@@ -1622,8 +1618,8 @@ def _strip_fenced_blocks(content):
 
 # Citations like "PR #1234" in prose. Banned because:
 #   1. PR numbers are frozen in time; git history reorganizes across branches.
-#   2. Prior audits in this skill twice got the direction of a PR wrong
-#      (narrative said "bumped from X" when the PR actually pinned to X).
+#   2. It is easy to get the direction of a PR wrong (saying "bumped from X"
+#      when the PR pinned to X).
 #   3. Current-state citations ("Spyglass currently pins X") stay accurate
 #      without depending on the maintainer's memory of PR ordering.
 PR_CITATION_PATTERN = re.compile(r"\bPR\s+#\d+\b")
@@ -1664,14 +1660,14 @@ def check_no_pr_citations(results: ValidationResult):
             f"{location}: avoid `{m.group(0)}` in prose — "
             f"cite current source state (e.g. 'current pyproject.toml pins "
             f"X, earlier releases pinned Y') rather than PR history; PR "
-            f"numbers are frozen in time and prior audits twice reversed "
-            f"the direction of a PR narrative"
+            f"numbers are frozen in time, and a PR's direction is easily "
+            f"told backwards"
         )
 
 
 # Duplication detector: 5-line rolling window over stripped, non-import,
 # non-blank lines. Catches the "bloat via accumulation" failure mode where
-# similar examples leak into multiple references during per-PR review.
+# similar examples leak into multiple references one change at a time.
 DUPLICATION_WINDOW_SIZE = 5
 
 
@@ -2024,7 +2020,7 @@ def _citation_matches_identifier(all_lines, lo, hi, ident):
       (a) Literal substring match within ±8 lines of the cited range.
           Covers direct citations like `merge_delete_parent at :468`.
       (b) The cited line sits INSIDE a `def <ident>(...)` or
-          `class <ident>:` block that starts within 60 lines above `lo`.
+          `class <ident>:` block that starts within 120 lines above `lo`.
           Covers citations that point into a function body — e.g. a cite
           of :499 where the enclosing `def merge_delete_parent` is at :468.
 
@@ -2278,8 +2274,8 @@ def _looks_code_like(s: str, registry=None) -> bool:
     Bare-word examples (_looks_code_like returns False — the check will
     warn): `Manual`, `legacy`, `noise`, `Raw`, `derivative`, `restart`,
     `kernel`.
-    Code-looking examples (returns True — skipped): `Manual table`
-    (has space), `SpikeSorting.populate` (dotted), `raise_err=True`
+    Code-looking examples (returns True — skipped):
+    `SpikeSorting.populate` (dotted), `raise_err=True`
     (has `=`), `target_sampling_rate` (underscored), `LFPV1` (digit),
     `--dry-run` (CLI flag), `['raw']` (dict-key), `Electrode` (known
     Spyglass class — discriminating even though the string itself looks
@@ -2333,9 +2329,7 @@ def check_eval_required_substring_hygiene(
     Both are warnings, not failures — author may intentionally want a
     bare match (e.g., for a rare domain term) or an exact form. Silence
     per-eval by adding `assertions.required_substrings_exempt: [...]`
-    with the exact substring. Author-discipline: the exempt list is
-    itself audit-worthy — every entry should be a conscious choice that
-    the substring discriminates despite being bare.
+    with the exact substring, if it discriminates despite being bare.
     """
     if registry is None:
         registry = _ClassRegistry(src_root)
@@ -2378,13 +2372,8 @@ def check_eval_required_substring_hygiene(
 def check_evals_content(src_root, results: ValidationResult, registry=None):
     """Scan evals.json for method/class references that don't resolve.
 
-    The same author-discipline failures that the validator catches in
-    reference prose and code blocks also happen when writing eval
-    expected_output: hallucinated kwargs, nonexistent methods, misspelled
-    class names. Previously the validator ignored the evals/ directory
-    entirely, so eval 6 shipped twice with bugs that code review caught
-    instead of CI (interval_list_name missing, reference_electrodes vs
-    reference_electrode_list, etc.).
+    An eval's expected_output can name a nonexistent method or a misspelled
+    class, just like the references.
 
     This check applies the same method-existence logic to eval prose via
     a regex scan — AST parsing isn't usable here because expected_output
@@ -2444,7 +2433,7 @@ def check_notebook_names(src_root, results: ValidationResult):
     upstream, the skill silently ships a dead pointer. We scan all skill
     markdown for the NN_Word.ipynb OR NN_Word.py pattern. The .ipynb
     tutorial is canonical (notebooks/); the .py form in notebooks/py_scripts/
-    is a PR-review mirror — accept either suffix as valid.
+    is a mirror of it — accept either suffix as valid.
     """
     nb_dir_ipynb = src_root.parent / "notebooks"
     nb_dir_py = src_root.parent / "notebooks" / "py_scripts"
@@ -2663,8 +2652,7 @@ ANTI_PATTERNS = [
         # Spyglass mixin. Handles multi-line
         # class declarations — the negative lookahead spans leading
         # whitespace so `class Foo(\n    SpyglassMixin, dj.X):` correctly
-        # passes (earlier `(?!SpyglassMixin\b)` at a fixed position would
-        # let the engine backtrack `\s*` and sneak past the mixin check).
+        # passes.
         lambda body: [
             (m.start(), m.group(0))
             for m in re.finditer(

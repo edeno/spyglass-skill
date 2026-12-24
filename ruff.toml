@@ -1,6 +1,6 @@
-# Ruff config for the skill repo's Python surface (validator + tests + eval
-# scripts, all stdlib-only, ~600 LOC total). Standalone ruff.toml — no
-# pyproject.toml because there's nothing else that would live there.
+# Ruff config for the repo's Python: the skill's scripts, the validator, the
+# tests and the eval scripts. Standalone ruff.toml — no pyproject.toml because
+# there's nothing else that would live there.
 
 target-version = "py39"
 line-length = 100

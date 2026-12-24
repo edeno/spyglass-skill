@@ -1,23 +1,8 @@
 """Source-only AST index of Spyglass classes.
 
-Imported by `code_graph.py` (its three subcommands all consume this module's
-`scan()` output). No CLI; runs an in-module smoke test under ``__main__`` so
-a developer can sanity-check the AST walk against ``$SPYGLASS_SRC`` before
-building consumers.
-
-Lifecycle
----------
-
-Prototype here. Upstream candidate: ``spyglass.utils.code_graph._index``
-(or wherever Spyglass eventually exposes a structured class-index API).
-Once Spyglass ships an equivalent, retire this module locally and have
-``code_graph.py`` import the upstream module. The three dataclasses
-(``ClassRecord`` / ``FKEdge`` / ``FieldSpec``) and the ``MIXIN_REGISTRY``
-/ ``MIXIN_ALIASES`` shape are stable enough to migrate as-is; the
-``parse_definition`` and ``scan`` functions overlap with what the
-validator's hand-curated ``KNOWN_CLASSES`` does, so an upstream merge
-would naturally fold ``KNOWN_CLASSES`` auto-derivation in at the same
-time.
+Imported by `code_graph.py`, `db_graph.py` and the repo's validator. No CLI;
+run as a script it scans ``$SPYGLASS_SRC`` and prints the class count and the
+time taken.
 
 Contract guarantees:
 
@@ -27,7 +12,7 @@ Contract guarantees:
   parsed doesn't stop the scan; it is listed in ``ClassIndex.skipped``.
 * Cached per-process via ``lru_cache(maxsize=1)``. Multiple CLI invocations
   each pay the ~0.4s walk once.
-* Multi-file class returns a list, not a single record. Consumers decide
+* A name maps to every class that has it, not to a single record. Consumers decide
   whether to disambiguate, error, or union.
 
 Schema is at ``schema_version == 1``. The fields below are part of the
@@ -56,8 +41,8 @@ _VERSION_FROM_PATH_RE = re.compile(r"/v(\d+)/")
 
 # Substrings that mark a `definition` as a non-DataJoint sentinel rather
 # than a real schema string. Spyglass's `common/custom_nwbfile.py` uses
-# "managed by SpyglassAnalysis" for its `AnalysisNwbfile` shadow; future
-# placeholders will use similar prose. Detection is content-based (not
+# "managed by SpyglassAnalysis" for its `AnalysisNwbfile` shadow.
+# Detection is content-based (not
 # parse-output-based) so a `parse_definition` regression that produced
 # empty fields for a real class is NOT silenced by the same filter.
 _PLACEHOLDER_DEFINITION_MARKERS = (
@@ -81,9 +66,7 @@ def _version_from_path(path: str | None) -> str | None:
 
 def is_placeholder(rec: ClassRecord) -> bool:
     """True when ``rec.definition`` is a sentinel placeholder rather
-    than a real DataJoint schema. Public because ``code_graph.py``
-    consumes it cross-module — the previous underscore prefix lied
-    about scope."""
+    than a real DataJoint schema."""
     if rec.definition is None:
         return True
     text = rec.definition
@@ -135,9 +118,7 @@ MIXIN_REGISTRY: MappingProxyType[str, str] = MappingProxyType({
 # The merge-master base names that appear in ``ClassRecord.bases`` for
 # classes inheriting from the Merge mixin. Includes the ``_Merge`` alias
 # (see MIXIN_ALIASES below) so ``"_Merge" in MERGE_BASE_NAMES`` is the
-# single membership test downstream consumers use. Hardcoded both forms
-# rather than deriving from MIXIN_ALIASES because future merge bases
-# might not all live behind aliases.
+# single membership test downstream consumers use.
 MERGE_BASE_NAMES = frozenset({"Merge", "_Merge"})
 
 MIXIN_ALIASES: MappingProxyType[str, str] = MappingProxyType({
@@ -379,9 +360,7 @@ class ClassIndex(Mapping[str, tuple[ClassRecord, ...]]):
           ``<!-- pipeline-version: vN -->`` marker."
 
         Strict by design — schema SHAPE is a per-version contract that
-        must not be silently merged. Compare with `methods_for`, which
-        unions across versions (method existence is a yes/no question
-        that unions cleanly).
+        must not be silently merged.
         """
         records = self.schema_records(class_name)
         if len(records) <= 1:
@@ -585,17 +564,13 @@ def _edge_parent_name(child: ClassRecord, edge: FKEdge) -> str:
 
 
 def resolve_src_root(arg_src: str | None) -> Path:
-    """Pick the Spyglass src/ directory: --src flag wins, else $SPYGLASS_SRC.
-
-    Public because ``code_graph.py`` consumes it cross-module — the
-    previous underscore prefix lied about scope.
-    """
+    """Pick the Spyglass src/ directory: --src flag wins, else $SPYGLASS_SRC."""
     if arg_src:
         return Path(arg_src).resolve()
     env = os.environ.get("SPYGLASS_SRC")
     if env:
         return Path(env).resolve()
-    # Exit 2 = usage error per code_graph.py's documented exit codes.
+    # Exit 2 = usage error, as in EXIT_CODES of the CLIs.
     print(
         "ERROR: pass --src PATH or set $SPYGLASS_SRC to the directory "
         "containing the `spyglass/` package.\n"
@@ -986,9 +961,8 @@ def scan(src_root: Path) -> ClassIndex:
     Multi-file class names map to a tuple of records (no silent
     first-wins). Files that fail to parse (rare) don't abort the walk;
     they are listed in ``ClassIndex.skipped``. Cached per-process via
-    ``lru_cache`` so consumers calling repeatedly pay the walk once. ``src_root``
-    is normalized via ``.resolve()`` so callers passing equivalent
-    paths (``Path("/x")`` vs ``Path("/x/")``) hit the same cache entry.
+    ``lru_cache``, keyed on ``src_root`` as given, so consumers calling
+    repeatedly pay the walk once.
 
     The returned ``ClassIndex`` is frozen and tuple-backed — consumers
     cannot mutate the cached value.
@@ -996,7 +970,7 @@ def scan(src_root: Path) -> ClassIndex:
     src_root = src_root.resolve()
     pkg = src_root / "spyglass"
     if not pkg.is_dir():
-        # Exit 2 = usage error per code_graph.py's documented exit codes.
+        # Exit 2 = usage error, as in EXIT_CODES of the CLIs.
         print(
             f"ERROR: {src_root} does not contain a `spyglass/` package. "
             f"Pass --src pointing at the directory containing it.",
@@ -1138,13 +1112,7 @@ def _finalize_fk_kinds(
 
 
 def _smoke() -> int:
-    """Two-line sanity check for the AST walk.
-
-    Run with ``python skills/spyglass/scripts/_index.py`` (after exporting
-    ``$SPYGLASS_SRC``). Prints class count + scan time. Anything richer
-    is intentionally out of scope per the impl plan — deeper validation
-    lands with the consumer subcommands.
-    """
+    """Print the class count and scan time for ``$SPYGLASS_SRC``."""
     import time
 
     src_root = resolve_src_root(None)

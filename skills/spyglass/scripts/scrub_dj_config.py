@@ -17,13 +17,6 @@ without header contamination.
 
 Exit codes are listed by --help. On any failure stdout is empty: the raw
 file is never printed as a fallback. Python 3.9+, standard library only.
-
-Lifecycle: this is a prototype. Upstream candidate is
-``spyglass.settings.scrub_config()`` + a ``python -m spyglass.settings``
-entry point. The pure functions (``is_sensitive_key``, ``scrub``,
-``load_config``) are structured to lift verbatim; CLI glue stays here
-until upstream decides where the entry point belongs. Retire this file
-from the skill when the upstream merges land.
 """
 
 from __future__ import annotations
