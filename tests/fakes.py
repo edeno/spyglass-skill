@@ -83,10 +83,14 @@ class FakeHeading:
 
 
 class _FakeAttribute:
-    """Tiny stand-in for ``datajoint.heading.Attribute``."""
+    """Tiny stand-in for ``datajoint.heading.Attribute``.
+
+    A type that ends in " null" makes the attribute nullable.
+    """
 
     def __init__(self, type_str: str) -> None:
-        self.type = type_str
+        self.type = type_str.removesuffix(" null")
+        self.nullable = type_str.endswith(" null")
         self.is_attachment = type_str.startswith("attach")
 
 

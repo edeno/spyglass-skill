@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -292,6 +293,26 @@ def test_cli_exits_3_on_invalid_json(tmp_path):
     assert "invalid json" in result.stderr.lower()
 
 
+def test_cli_default_lookup_prefers_the_working_directory(tmp_path):
+    """Without a path: ./dj_local_conf.json, then ~/.datajoint_config.json."""
+    home, work = tmp_path / "home", tmp_path / "work"
+    for folder, name in ((home, ".datajoint_config.json"), (work, "dj_local_conf.json")):
+        folder.mkdir()
+        (folder / name).write_text(json.dumps({"database.user": folder.name}))
+
+    def shown_user():
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH)],
+            capture_output=True, text=True, check=True,
+            cwd=work, env={**os.environ, "HOME": str(home)},
+        )
+        return json.loads(result.stdout)["database.user"]
+
+    assert shown_user() == "work"
+    (work / "dj_local_conf.json").unlink()
+    assert shown_user() == "home"
+
+
 def test_cli_success_masks_password_on_real_fixture():
     result = _run_cli([str(FIXTURES_DIR / "basic.json")])
     assert result.returncode == 0
@@ -360,7 +381,7 @@ def test_cli_never_prints_raw_file_on_error(monkeypatch, scrub_module):
     """
 
     def boom(*_args, **_kwargs):
-        raise RuntimeError("simulated mid-scrub failure")
+        raise RuntimeError("cannot mask s3cr3t-password")
 
     monkeypatch.setattr(scrub_module, "scrub", boom)
 

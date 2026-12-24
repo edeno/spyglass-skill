@@ -315,6 +315,39 @@ def test_check_base_dir_exists_writable_fail_missing(
     assert "does not exist" in result.message
 
 
+@pytest.fixture
+def read_only_dir(tmp_path):
+    """A directory that exists but can't be written to."""
+    folder = tmp_path / "read_only"
+    folder.mkdir()
+    folder.chmod(0o500)
+    if os.access(folder, os.W_OK):
+        pytest.skip("this user can write to a read-only directory")
+    yield folder
+    folder.chmod(0o700)
+
+
+def test_check_base_dir_fails_when_not_writable(
+    verify_module, dj_custom, read_only_dir
+):
+    dj_custom["spyglass_dirs"]["base"] = str(read_only_dir)
+    result = verify_module.check_base_dir_exists_writable()
+    assert result.status == "fail"
+    assert str(read_only_dir) in result.message
+    assert "does not exist" not in result.message
+
+
+def test_check_subdirs_fails_when_one_is_not_writable(
+    verify_module, dj_custom, read_only_dir, tmp_path
+):
+    for name in ("raw", "analysis", "recording", "spikesorting", "waveforms"):
+        (tmp_path / name).mkdir()
+    dj_custom["spyglass_dirs"] = {"base": str(tmp_path), "temp": str(read_only_dir)}
+    result = verify_module.check_subdirs_exist_writable()
+    assert result.status == "fail"
+    assert result.evidence["subdirs"]["temp"] == "not_writable"
+
+
 def test_base_dir_expands_home(verify_module, dj_custom, monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     dj_custom["spyglass_dirs"]["base"] = "~/data"
@@ -480,6 +513,21 @@ def test_check_version_pins_skips_without_spyglass(verify_module, monkeypatch):
     assert result.status == "skip"
 
 
+def test_check_version_pins_warns_outside_the_pin(verify_module, monkeypatch):
+    monkeypatch.setattr(
+        verify_module.importlib.metadata, "requires",
+        lambda _dist: ["datajoint>=0.14.5,<2.0", "pynwb>=3.1.3"],
+    )
+    monkeypatch.setattr(
+        verify_module.importlib.metadata, "version", lambda _pkg: "2.0.1"
+    )
+    result = verify_module.check_version_pins()
+    assert result.status == "warn"
+    assert result.evidence["packages"]["datajoint"]["status"] == "outside"
+    assert "datajoint 2.0.1" in result.message
+    assert "pynwb 2.0.1" in result.message
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -557,6 +605,20 @@ def test_cli_selected_check_only_runs_that_check():
     assert len(lines) == 2
 
 
+def test_cli_passes_the_timeout_to_the_connection_check(verify_module, monkeypatch):
+    seen = []
+
+    def connect(timeout):
+        seen.append(timeout)
+        return verify_module.CheckResult("dj_connection", "ok", "connected")
+
+    monkeypatch.setitem(verify_module.CHECKS, "dj_connection", connect)
+    args = ["--check", "dj_connection"]
+    assert verify_module.main([*args, "--timeout", "3"]) == 0
+    assert verify_module.main(args) == 0
+    assert seen == [3, verify_module._CONNECT_TIMEOUT_S]
+
+
 def test_cli_strict_promotes_warn_to_nonzero(verify_module):
     """Use the module-level runner so we can inject a warn result."""
     warn_result = verify_module.CheckResult(
@@ -617,9 +679,12 @@ def test_cli_json_roundtrips_nested_evidence(tmp_path):
         capture_output=True,
         text=True,
         env={
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if not k.startswith("SPYGLASS_")},
             "SPYGLASS_BASE_DIR": str(tmp_path),
+            # Not the developer's DataJoint config.
+            "HOME": str(tmp_path),
         },
+        cwd=tmp_path,
         check=False,
     )
     payload = json.loads(result.stdout)

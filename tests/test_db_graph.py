@@ -4716,7 +4716,7 @@ def fixture_describe_fakes_returns_heading_and_adjacency(
                     "        attributes={",
                     "            'id': 'int',",
                     "            'name': 'varchar(64)',",
-                    "            'value': 'float',",
+                    "            'value': 'float null',",
                     "        },",
                     "    )",
                     "    _rows = [",
@@ -4772,6 +4772,9 @@ def fixture_describe_fakes_returns_heading_and_adjacency(
         return False
     if attrs.get("name", {}).get("type") != "varchar(64)":
         print(f"  [FAIL] attributes.name.type drift: {attrs.get('name')!r}")
+        return False
+    if [attrs[n].get("nullable") for n in ("id", "name", "value")] != [False, False, True]:
+        print(f"  [FAIL] attributes nullable: {attrs!r}")
         return False
     if sorted(desc.get("parents", [])) != [
         "schema.upstream_a",
@@ -6526,6 +6529,144 @@ def fixture_password_in_the_host_setting_is_not_shown(
         print(f"  [FAIL] a plain host is not reported: rc={rc}, {out[:300]!r}")
         return False
     print("  [ok] password in database.host: refused, and never printed")
+    return True
+
+
+def fixture_merge_part_without_master_exits_3(args: argparse.Namespace) -> bool:
+    """A part that names no master is refused, not joined on a guessed key."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        fakes.prepare_sandbox(tmp)
+        _write_fake_merge_module(tmp)
+        (tmp / "fakeorphan.py").write_text(
+            "from fakemerge import PartA\n\n\nclass Orphan(PartA):\n    master = None\n"
+        )
+        rc, out, _ = _run_db_graph(
+            [
+                "find-instance", "--import", "fakeorphan",
+                "--merge-master", "fakemerge:MasterMerge",
+                "--part", "fakeorphan:Orphan", "--key", "nwb_file_name=a.nwb",
+            ],
+            python_env=args.python_env,
+            extra_env={"PYTHONPATH": str(tmp)},
+        )
+    payload = _parse_json_or_fail(out, "part without master")
+    if payload is None:
+        return False
+    if rc != 3 or "no `.master`" not in payload.get("hint", ""):
+        print(f"  [FAIL] expected rc=3 and a hint, got {rc}: {payload}")
+        return False
+    print("  [ok] a part without a master is refused")
+    return True
+
+
+def fixture_numpy_values_are_serialized(args: argparse.Namespace) -> bool:
+    """NumPy scalars become numbers, a NumPy NaN its envelope, an array a summary."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        _setup_fakes_sandbox(
+            tmp, module_name="fakenumpy", class_name="Values",
+            primary_key=("id",), names=("id", "n", "nan", "trace"),
+            attributes={
+                "id": "int", "n": "float", "nan": "longblob", "trace": "varchar(8)",
+            },
+            rows=[{"id": 1, "n": 0, "nan": 0, "trace": 0}],
+        )
+        # What db_graph.py uses of NumPy, so the test needs no NumPy.
+        (tmp / "numpy.py").write_text(
+            "class generic:\n"
+            "    def __init__(self, value): self.value = value\n"
+            "    def item(self): return self.value\n"
+            "    def __float__(self): return float(self.value)\n\n\n"
+            "class ndarray:\n"
+            "    shape = (2, 3)\n"
+            "    dtype = 'float64'\n"
+        )
+        module = tmp / "fakenumpy.py"
+        module.write_text(
+            module.read_text()
+            + "\n\nimport numpy as np\n"
+            "Values._rows[0].update(\n"
+            "    n=np.generic(1.5), nan=np.generic(float('nan')), trace=np.ndarray()\n"
+            ")\n"
+        )
+        rc, out, err = _run_db_graph(
+            ["find-instance", "--import", "fakenumpy", "--class", "fakenumpy:Values",
+             "--fields", "id,n,nan,trace"],
+            python_env=args.python_env,
+            extra_env={"PYTHONPATH": str(tmp)},
+        )
+    payload = _parse_json_or_fail(out, "numpy values")
+    if payload is None:
+        return False
+    row = (payload.get("rows") or [{}])[0]
+    trace = row.get("trace")
+    ok = (
+        rc == 0
+        and row.get("n") == 1.5
+        and isinstance(row.get("nan"), dict)
+        and isinstance(trace, dict)
+        and trace.get("shape") == [2, 3]
+    )
+    print(f"  [{'ok' if ok else 'FAIL'}] numpy values: {row if not ok else 'serialized'}")
+    if not ok:
+        print(f"         rc={rc}; {out[-700:]!r}; stderr: {err[:300]!r}")
+    return ok
+
+
+def fixture_stock_table_by_name(args: argparse.Namespace) -> bool:
+    """``--class Session`` finds the table in the installed Spyglass.
+
+    A stand-in ``spyglass`` package keeps this running where Spyglass isn't
+    installed. The installed package wins over ``$SPYGLASS_SRC``; ``--src``
+    wins over both.
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str) / "site"
+        common = tmp / "spyglass" / "common"
+        common.mkdir(parents=True)
+        for package in (common.parent, common):
+            (package / "__init__.py").write_text("")
+        (common.parent / "settings.py").write_text("prepopulate = True\n")
+        fakes.prepare_sandbox(tmp)
+        fakes.write_fake_test_module(
+            common, module_name="common_session", class_name="Session",
+            primary_key=("nwb_file_name",), names=("nwb_file_name",),
+            attributes={"nwb_file_name": "varchar(64)"},
+            rows=[{"nwb_file_name": "a.nwb"}],
+        )
+        module = common / "common_session.py"
+        module.write_text(module.read_text().replace(
+            "class Session(Manual):\n",
+            'class Session(Manual):\n    definition = """\n'
+            '    nwb_file_name: varchar(64)\n    ---\n    """\n',
+        ))
+        empty = Path(tmp_str) / "empty"
+        empty.mkdir()
+
+        def find(*options: str) -> tuple[int, str, str]:
+            return _run_db_graph(
+                ["find-instance", *options, "--class", "Session"],
+                python_env=args.python_env,
+                extra_env={"PYTHONPATH": str(tmp), "SPYGLASS_SRC": str(empty)},
+            )
+
+        rc, out, err = find()
+        src_rc, src_out, _ = find("--src", str(empty))
+    if rc != 0:
+        print(f"  [FAIL] expected rc=0, got {rc}; stderr: {err[:300]!r}")
+        return False
+    if not _expect_resolved_payload(
+        out,
+        expected_module="spyglass.common.common_session",
+        expected_qualname="Session",
+        expected_resolution_source="stock_index",
+    ):
+        return False
+    if src_rc != 4 or json.loads(src_out).get("kind") != "not_found":
+        print(f"  [FAIL] --src should win over the installed package: rc={src_rc}")
+        return False
+    print("  [ok] a stock table is found by name; --src wins, $SPYGLASS_SRC doesn't")
     return True
 
 

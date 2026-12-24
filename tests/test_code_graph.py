@@ -4243,6 +4243,135 @@ def fixture_lookups_belong_to_their_own_index(src_root: Path) -> bool:
     return True
 
 
+def fixture_no_path_says_if_the_search_was_cut_short(src_root: Path) -> bool:
+    """``path --to`` without a result tells "none exists" from "none this near"."""
+    chain = "".join(
+        f'''
+        class T{i}:
+            definition = """
+            {f'-> T{i - 1}' if i else 'id: int'}
+            ---
+            """
+        '''
+        for i in range(4)
+    )
+    ok = True
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), {"pipe/chain.py": chain})
+        for start, end, depth, truncated in [
+            ("T0", "T3", "2", True), ("T3", "T0", "5", False),
+        ]:
+            payload = _payload_or_fail(_run_code_graph([
+                "--src", str(src), "path", "--to", start, end,
+                "--max-depth", depth, "--json",
+            ]), f"{start} to {end}", rc=0)
+            if payload is None:
+                return False
+            ok &= _check_equal(
+                f"{start} to {end} within {depth}",
+                (payload["kind"], payload["truncated"], "larger --max-depth"
+                 in payload["reason"], payload["truncated_at_depth"]),
+                ("no_path", truncated, truncated, int(depth) if truncated else None),
+            )
+    if ok:
+        print("  [ok] no_path: says whether the search was cut short")
+    return ok
+
+
+def fixture_describe_warns_about_a_missing_base(src_root: Path) -> bool:
+    """The payload names a mixin's parent that can't be found, since the
+    methods inherited from it are missing."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), {
+            "utils/dj_mixin.py": "class SpyglassMixin(GoneMixin):\n    pass\n",
+            "pipe/a.py": '''
+                class Table(SpyglassMixin):
+                    definition = """
+                    id: int
+                    """
+            ''',
+        })
+        payload = _payload_or_fail(
+            _run_code_graph(["--src", str(src), "describe", "Table", "--json"]),
+            "describe", rc=0,
+        )
+    if payload is None or not _check_equal(
+        "warnings", [(w["kind"], w.get("base")) for w in payload["warnings"]],
+        [("unresolved_transitive_base", "GoneMixin")],
+    ):
+        return False
+    print("  [ok] describe: a base that can't be found is in the warnings")
+    return True
+
+
+def fixture_findmethod_cites_the_method(src_root: Path) -> bool:
+    """``find-method`` gives the line of the ``def``, not of the class."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), {
+            "pipe/a.py": "class Table:\n    id = 1\n\n    def load(self):\n        pass\n",
+        })
+        payload = _payload_or_fail(
+            _run_code_graph(["--src", str(src), "find-method", "load", "--json"]),
+            "find-method", rc=0,
+        )
+    if payload is None:
+        return False
+    owner = payload["defined_at"][0]
+    if not _check_equal(
+        "line, evidence", (owner["line"], owner["evidence"].strip()),
+        (4, "def load(self):"),
+    ):
+        return False
+    print("  [ok] find-method: cites the method's own line")
+    return True
+
+
+def fixture_file_hint_matching_several_files(src_root: Path) -> bool:
+    """A ``--file`` that fits two files lists both instead of picking one."""
+    table = 'class Table:\n    definition = """\n    id: int\n    """\n'
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), {
+            f"{name}/a.py": table for name in ("one", "two", "three")
+        })
+        (src / "spyglass/three/a.py").rename(src / "spyglass/three/other.py")
+        payload = _payload_or_fail(_run_code_graph([
+            "--src", str(src), "describe", "Table", "--file", "a.py", "--json",
+        ]), "ambiguous --file", rc=3)
+    if payload is None or not _check_equal(
+        "candidates", sorted(c["file"] for c in payload["candidates"]),
+        ["spyglass/one/a.py", "spyglass/two/a.py"],
+    ):
+        return False
+    print("  [ok] --file: two matches are both listed")
+    return True
+
+
+def fixture_a_guess_between_versions_is_the_newest(src_root: Path) -> bool:
+    """Where nothing says which version a foreign key means, v1 is assumed
+    over v0, and the guess is reported."""
+    table = 'class Source:\n    definition = """\n    id: int\n    """\n'
+    with tempfile.TemporaryDirectory() as tmp_str:
+        src = _write_fakepipe(Path(tmp_str), {
+            "pipe/v0/a.py": table,
+            "pipe/v1/a.py": table,
+            "other/b.py": (
+                'class Child:\n    definition = """\n    -> Source\n    """\n'
+            ),
+        })
+        payload = _payload_or_fail(_run_code_graph([
+            "--src", str(src), "path", "--up", "Child", "--json",
+        ]), "v0/v1 tie", rc=0)
+    if payload is None or not _check_equal(
+        "parent, warnings",
+        ([n["file"] for n in payload["nodes"] if n["name"] == "Source"],
+         len(payload["warnings"])),
+        (["spyglass/pipe/v1/a.py"], 1),
+    ):
+        return False
+    print("  [ok] a guess between v0 and v1 picks v1 and is reported")
+    return True
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 
