@@ -2117,6 +2117,10 @@ def fixture_warnings_explain_a_misleading_count(args: argparse.Namespace) -> boo
             if got != (0, count, unlinked, unused) or not as_expected:
                 print(f"  [FAIL] {flags}: {got}, warnings {warnings}")
                 return False
+            # Too large for the column: MySQL reads an echoed ``inf`` as a name.
+            if float("inf") in query.get("restriction", {}).values():
+                print(f"  [FAIL] {flags}: value turned into infinity")
+                return False
     print("  [ok] shared group counts and float restrictions carry a warning")
     return True
 
