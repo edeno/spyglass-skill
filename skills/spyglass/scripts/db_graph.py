@@ -1469,21 +1469,29 @@ def cmd_info(args: argparse.Namespace) -> int:
                 "--to FROM TO": (
                     "Find a runtime parent→child path between two "
                     "classes. Returns `hops` (ordered list of "
-                    "full_table_name + depth) when reachable; empty "
+                    "full_table_name, depth and kind) when reachable; empty "
                     "hops when no path was found within --max-depth."
                 ),
                 "--up CLASS": (
-                    "BFS over `parents()` from CLASS, bounded by "
+                    "BFS over `parents()` from CLASS, and from a master to "
+                    "its parts, bounded by "
                     "--max-depth. Returns `nodes` + `edges` with "
                     "`mode: 'ancestors'`."
                 ),
                 "--down CLASS": (
-                    "BFS over `children()` from CLASS, bounded by "
+                    "BFS over `children()` from CLASS, and from a part to "
+                    "its master, bounded by "
                     "--max-depth. Returns `nodes` + `edges` with "
                     "`mode: 'descendants'`."
                 ),
             },
             "hints": [
+                (
+                    "`kind` on a hop or edge is `fk`, or `part` for the link "
+                    "from a part to its master (null on the first hop). No "
+                    "mode goes from a part through its master to a sibling "
+                    "part: a master row comes from one part."
+                ),
                 (
                     f"--max-depth defaults to {MAX_DEPTH_DEFAULT}; check `truncated` and "
                     "`truncated_at_depth` to decide whether to re-run "
@@ -1515,9 +1523,11 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "absent."
                 ),
                 (
-                    "Returns DataJoint full table names. To map back "
-                    "to Python class qualnames, use `code_graph.py "
-                    "describe` or `db_graph.py describe`."
+                    "Returns DataJoint full table names. The class name is "
+                    "the table name in CamelCase, without the leading `#` "
+                    "(Lookup), `_` (Imported) or `__` (Computed); "
+                    "`master__part` is a part. `code_graph.py describe` "
+                    "takes that class name, not the table name."
                 ),
             ],
         },
@@ -3440,6 +3450,47 @@ def _path_neighbors(name: str, *, direction: str) -> tuple[list[str], str | None
     return list(result) if result is not None else [], None
 
 
+def _master_of(full_table_name: str) -> str | None:
+    r"""The master of a part table, or None for any other table.
+
+    DataJoint names a part ``\`schema\`.\`master__part\```.
+    """
+    match = re.fullmatch(r"(`[^`]+`\.`#?\w+)__\w+`", full_table_name)
+    return f"{match[1]}`" if match else None
+
+
+def _path_steps(
+    name: str, *, direction: str, skip_parts: bool
+) -> tuple[list[tuple[str, str, bool]], str | None]:
+    """The next tables of a walk, and the error if a lookup failed.
+
+    Each step is ``(table, kind, skip_parts for that table)``. ``kind`` is
+    ``"fk"``, or ``"part"`` between a part and its master: a master's rows
+    stand for those of its parts, so a walk down goes from a part to its
+    master, and a walk up from a master to its parts.
+
+    A master row comes from one part. A walk that reached the master from a part
+    (``skip_parts``) therefore leaves out the master's other parts.
+    """
+    neighbors, error = _path_neighbors(name, direction=direction)
+    master = _master_of(name)
+    if direction == "parents":
+        steps = [(parent, "fk", parent == master) for parent in neighbors]
+        if not skip_parts:
+            children, children_error = _path_neighbors(name, direction="children")
+            error = error or children_error
+            steps += [(c, "part", False) for c in children if _master_of(c) == name]
+        return steps, error
+    steps = [
+        (child, "fk", False)
+        for child in neighbors
+        if not (skip_parts and _master_of(child) == name)
+    ]
+    if master is not None:
+        steps.append((master, "part", True))
+    return steps, error
+
+
 def _bfs_walk(
     start: str, *, direction: str, max_depth: int
 ) -> tuple[list[dict], list[dict], bool, int | None]:
@@ -3447,48 +3498,50 @@ def _bfs_walk(
 
     Returns ``(nodes, edges, truncated, truncated_at_depth)``. Each
     node carries ``full_table_name`` and ``depth``; each edge carries
-    ``parent`` and ``child`` (canonical direction regardless of walk
-    direction). ``truncated_at_depth`` records the depth at which the
-    walk hit the cap so an LLM can decide whether to re-run with a
-    larger ``--max-depth``.
+    ``parent``, ``child`` (canonical direction regardless of walk
+    direction) and ``kind`` (see ``_path_steps``). ``truncated_at_depth``
+    records the depth at which the walk hit the cap so an LLM can decide
+    whether to re-run with a larger ``--max-depth``.
     """
-    visited: dict[str, int] = {start: 0}
-    nodes: list[dict] = [{"full_table_name": start, "depth": 0, "error": None}]
-    edges: list[dict] = []
+    visited = code_graph.Visited(start)
+    nodes = {start: {"full_table_name": start, "depth": 0, "error": None}}
+    edges: dict[tuple[str, str], str] = {}
     truncated = False
     truncated_at_depth: int | None = None
-    queue: deque[tuple[str, int]] = deque([(start, 0)])
+    queue: deque[tuple[str, int, bool]] = deque([(start, 0, False)])
     while queue:
-        name, depth = queue.popleft()
+        name, depth, skip_parts = queue.popleft()
         if depth >= max_depth:
             if not truncated:
                 truncated = True
                 truncated_at_depth = depth
             continue
-        neighbors, err = _path_neighbors(name, direction=direction)
+        steps, err = _path_steps(name, direction=direction, skip_parts=skip_parts)
         if err is not None:
             # Annotate the originating node; do not abort the walk.
-            for node in nodes:
-                if node["full_table_name"] == name and node["error"] is None:
-                    node["error"] = err
-                    break
-            continue
-        for neighbor in neighbors:
-            if direction == "parents":
-                edges.append({"parent": neighbor, "child": name})
-            else:
-                edges.append({"parent": name, "child": neighbor})
-            if neighbor not in visited:
-                visited[neighbor] = depth + 1
-                nodes.append(
-                    {
-                        "full_table_name": neighbor,
-                        "depth": depth + 1,
-                        "error": None,
-                    }
-                )
-                queue.append((neighbor, depth + 1))
-    return nodes, edges, truncated, truncated_at_depth
+            nodes[name]["error"] = err
+        for neighbor, kind, next_skip in steps:
+            edge = (neighbor, name) if direction == "parents" else (name, neighbor)
+            # A part and its master point at each other; the first link counts.
+            if edge[::-1] not in edges:
+                edges.setdefault(edge, kind)
+            if not visited.is_news(neighbor, next_skip):
+                continue
+            visited.add(neighbor, next_skip)
+            nodes.setdefault(
+                neighbor,
+                {"full_table_name": neighbor, "depth": depth + 1, "error": None},
+            )
+            queue.append((neighbor, depth + 1, next_skip))
+    return (
+        list(nodes.values()),
+        [
+            {"parent": parent, "child": child, "kind": kind}
+            for (parent, child), kind in edges.items()
+        ],
+        truncated,
+        truncated_at_depth,
+    )
 
 
 def _bfs_path(
@@ -3499,8 +3552,8 @@ def _bfs_path(
     Returns ``(hops, truncated, truncated_at_depth, errors, incomplete)``.
 
     * ``hops`` is empty when no path was found within ``max_depth``;
-      otherwise it is the sequence of full-table names from
-      ``from_name`` to ``to_name``.
+      otherwise it lists the tables from ``from_name`` to ``to_name``, each
+      with its ``depth`` and the ``kind`` of link to it (see ``_path_steps``).
     * ``errors`` is a list of ``{"full_table_name", "error"}`` entries
       for every node whose ``children()`` lookup raised. The walk
       continues past those nodes — one bad neighbor lookup does not
@@ -3512,41 +3565,49 @@ def _bfs_path(
       the payload should treat the latter as "the tool does not know"
       rather than "no path."
     """
-    parent_of: dict[str, str | None] = {from_name: None}
-    queue: deque[tuple[str, int]] = deque([(from_name, 0)])
+    visited = code_graph.Visited(from_name)
+    # State (table, skip_parts) → the state before it and the kind of link.
+    came_from: dict[tuple[str, bool], tuple[tuple[str, bool] | None, str | None]] = {
+        (from_name, False): (None, None)
+    }
+    queue: deque[tuple[tuple[str, bool], int]] = deque([((from_name, False), 0)])
     truncated = False
     truncated_at_depth: int | None = None
-    errors: list[dict] = []
-    incomplete = False
+    errors: dict[str, str] = {}
+    hops: list[dict] = []
     while queue:
-        name, depth = queue.popleft()
+        state, depth = queue.popleft()
+        name, skip_parts = state
         if name == to_name:
-            chain: list[str] = []
-            current: str | None = name
+            current: tuple[str, bool] | None = state
             while current is not None:
-                chain.append(current)
-                current = parent_of[current]
-            chain.reverse()
-            hops = [
-                {"full_table_name": p, "depth": i}
-                for i, p in enumerate(chain)
-            ]
-            return hops, truncated, truncated_at_depth, errors, incomplete
+                before, kind = came_from[current]
+                hops.append({"full_table_name": current[0], "kind": kind})
+                current = before
+            hops.reverse()
+            for i, hop in enumerate(hops):
+                hop["depth"] = i
+            break
         if depth >= max_depth:
             if not truncated:
                 truncated = True
                 truncated_at_depth = depth
             continue
-        children, err = _path_neighbors(name, direction="children")
+        steps, err = _path_steps(name, direction="children", skip_parts=skip_parts)
         if err is not None:
-            errors.append({"full_table_name": name, "error": err})
-            incomplete = True
-            continue
-        for child in children:
-            if child not in parent_of:
-                parent_of[child] = name
-                queue.append((child, depth + 1))
-    return [], truncated, truncated_at_depth, errors, incomplete
+            errors[name] = err
+        for child, kind, next_skip in steps:
+            if visited.is_news(child, next_skip):
+                visited.add(child, next_skip)
+                came_from[child, next_skip] = (state, kind)
+                queue.append(((child, next_skip), depth + 1))
+    return (
+        hops,
+        truncated,
+        truncated_at_depth,
+        [{"full_table_name": n, "error": e} for n, e in errors.items()],
+        bool(errors),
+    )
 
 
 def _handle_resolve(

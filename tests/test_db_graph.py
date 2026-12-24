@@ -6366,6 +6366,135 @@ def fixture_not_found_names_unreadable_source_files(args: argparse.Namespace) ->
     return True
 
 
+# {table: its parents} on a fake server: two sources feed the parts of one merge
+# table. `far` meets the merge table first through a part, then without one.
+_MERGE_GRAPH = {
+    "source_a": [],
+    "source_b": [],
+    "out": [],
+    "out__part_a": ["out", "source_a"],
+    "out__part_b": ["out", "source_b"],
+    "__consumer": ["out"],
+    "middle": ["__consumer"],
+    "near_b": ["out__part_b"],
+    "far": ["out__part_b", "middle"],
+    # DataJoint puts `#` before the name of a Lookup table, and so of its parts.
+    "#group": [],
+    "#group__member": ["#group"],
+}
+
+
+def _run_on_merge_graph(
+    args: argparse.Namespace, *command: str, setup: str = "",
+) -> tuple[int, dict | None]:
+    """Run ``path`` on ``_MERGE_GRAPH``; the class for a table has its name."""
+
+    def full(table: str) -> str:
+        return f"`lab`.`{table}`"
+
+    graph = {
+        full(table): {
+            "parents": [full(p) for p in parents],
+            "children": [full(c) for c, ps in _MERGE_GRAPH.items() if table in ps],
+        }
+        for table, parents in _MERGE_GRAPH.items()
+    }
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        fakes.prepare_sandbox(tmp)
+        (tmp / "mergegraph.py").write_text(textwrap.dedent(f"""
+            import datajoint
+            from datajoint.user_tables import Manual
+            datajoint._TABLE_GRAPH.update({graph!r})
+            for table in {list(_MERGE_GRAPH)!r}:
+                globals()[table] = type(
+                    table, (Manual,), {{"full_table_name": f"`lab`.`{{table}}`"}})
+        """) + textwrap.dedent(setup))
+        rc, out, err = _run_db_graph(
+            ["path", *command],
+            python_env=args.python_env,
+            extra_env={"PYTHONPATH": str(tmp)},
+        )
+    payload = _parse_json_or_fail(out, f"path {command}")
+    if payload is None:
+        print(f"         stderr: {err[-300:]!r}")
+    return rc, payload
+
+
+def _tables(nodes: list[dict]) -> list[str]:
+    return [node["full_table_name"].split("`")[3] for node in nodes]
+
+
+def fixture_path_goes_through_merge_tables(args: argparse.Namespace) -> bool:
+    """A walk passes a merge table through its parts in either direction, and
+    never from one part to its sibling."""
+    all_out = {"out", "out__part_a", "out__part_b", "source_a", "source_b"}
+    for mode, name, want in (
+        ("--down", "source_a", {"out__part_a", "out", "__consumer", "middle", "far"}),
+        ("--up", "out", all_out - {"out"}),
+        ("--up", "__consumer", all_out),
+        ("--up", "out__part_b", {"out", "source_b"}),
+        ("--up", "near_b", {"out__part_b", "out", "source_b"}),
+        ("--up", "far", all_out | {"middle", "__consumer"}),
+        ("--up", "#group", {"#group__member"}),
+    ):
+        rc, payload = _run_on_merge_graph(args, mode, f"mergegraph:{name}")
+        if payload is None:
+            return False
+        tables = _tables(payload["nodes"])
+        if rc != 0 or tables[0] != name or sorted(tables[1:]) != sorted(want):
+            print(f"  [FAIL] {mode} {name}: expected {sorted(want)}, got {tables}")
+            return False
+        pairs = [(e["parent"], e["child"]) for e in payload["edges"]]
+        if len(set(pairs)) != len(pairs) or any(p[::-1] in pairs for p in pairs):
+            print(f"  [FAIL] {mode} {name}: repeated or opposite edges: {pairs}")
+            return False
+    for start, end, want in (
+        ("source_a", "__consumer", ["source_a", "out__part_a", "out", "__consumer"]),
+        ("source_a", "out__part_b", []),
+        ("source_a", "near_b", []),
+        ("source_b", "near_b", ["source_b", "out__part_b", "near_b"]),
+    ):
+        rc, payload = _run_on_merge_graph(
+            args, "--to", f"mergegraph:{start}", f"mergegraph:{end}",
+        )
+        if payload is None:
+            return False
+        if rc != 0 or _tables(payload["hops"]) != want or payload["incomplete"]:
+            print(f"  [FAIL] --to {start} {end}: got {payload['hops']}")
+            return False
+        kinds = [hop["kind"] for hop in payload["hops"]]
+        if want[:1] == ["source_a"] and kinds != [None, "fk", "part", "fk"]:
+            print(f"  [FAIL] --to {start} {end}: hop kinds {kinds}")
+            return False
+    print("  [ok] path: goes through merge tables, not between sibling parts")
+    return True
+
+
+def fixture_path_lookup_error_keeps_the_known_step(args: argparse.Namespace) -> bool:
+    """A part's name says what its master is, so the walk goes on to it even if
+    the part's own children can't be looked up, and is marked incomplete."""
+    rc, payload = _run_on_merge_graph(
+        args, "--to", "mergegraph:source_a", "mergegraph:__consumer",
+        setup="""
+            original = datajoint.FreeTable.children
+            def children(self):
+                if self.full_table_name == "`lab`.`out__part_a`":
+                    raise RuntimeError("no access")
+                return original(self)
+            datajoint.FreeTable.children = children
+        """,
+    )
+    if payload is None:
+        return False
+    want = ["source_a", "out__part_a", "out", "__consumer"]
+    if rc != 0 or _tables(payload["hops"]) != want or not payload["incomplete"]:
+        print(f"  [FAIL] rc={rc}, hops={payload['hops']}, errors={payload['errors']}")
+        return False
+    print("  [ok] path: a failed lookup doesn't lose the part's master")
+    return True
+
+
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
 
 

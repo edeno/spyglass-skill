@@ -86,7 +86,7 @@ Check only the rows your answer depends on. If one version isn't available, say 
 
 The database is authoritative for runtime facts. It can differ from source because of schema drift or a different installed version. For example, a field left out of an insert gets the database's default, which editing the source `definition` doesn't change. Each script's JSON says which it used (`"authority": "source-only"` or `"runtime-db"`); keep that distinction in the answer.
 
-- **An empty result can mean a failed lookup.** In `db_graph.py path` output, `incomplete: true` means traversal failed. `path --down` also stops at the part of a merge table; continue from the merge master. In `describe`, check `relationship_metadata_status` before reporting no parents or children.
+- **An empty result can mean a failed lookup.** In `db_graph.py path` output, `incomplete: true` means traversal failed. In `describe`, check `relationship_metadata_status` before reporting no parents or children.
 - **Exit code 5 differs.** In `db_graph.py` it is an environment, import, or database error (`error.kind` says which); fall back to code the user runs in their own session. Exit code 6 means it refused because the request would write. In `code_graph.py` it is a refusal to guess between same-named classes under `--fail-on-heuristic`.
 
 `<script> --help` lists the subcommands and exit codes.

@@ -110,7 +110,7 @@ import difflib
 import json
 import sys
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
@@ -687,27 +687,28 @@ def _record_descendants(
     return out
 
 
-class _Visited:
-    """The classes a walk has reached, and whether with ``skip_parts``.
+class Visited:
+    """The tables a walk has reached, and whether with ``skip_parts``.
 
     A master first reached from one of its parts can turn up again on a way
     that doesn't pass a part. Its parts count then, so it is walked again.
+    ``db_graph.py`` uses this too, with table names for records.
     """
 
-    def __init__(self, root: _index.ClassRecord) -> None:
+    def __init__(self, root: Hashable) -> None:
         self._skip_parts = {root: False}
 
-    def __contains__(self, rec: _index.ClassRecord) -> bool:
-        return rec in self._skip_parts
+    def __contains__(self, table: Hashable) -> bool:
+        return table in self._skip_parts
 
-    def is_news(self, rec: _index.ClassRecord, skip_parts: bool) -> bool:
-        """Whether reaching ``rec`` this way can lead to anything new."""
-        if rec not in self:
+    def is_news(self, table: Hashable, skip_parts: bool) -> bool:
+        """Whether reaching ``table`` this way can lead to anything new."""
+        if table not in self:
             return True
-        return self._skip_parts[rec] and not skip_parts
+        return self._skip_parts[table] and not skip_parts
 
-    def add(self, rec: _index.ClassRecord, skip_parts: bool) -> None:
-        self._skip_parts[rec] = skip_parts
+    def add(self, table: Hashable, skip_parts: bool) -> None:
+        self._skip_parts[table] = skip_parts
 
 
 def _bfs_walk_records(
@@ -738,7 +739,7 @@ def _bfs_walk_records(
     neighbors_of = _record_ancestors if is_ancestors else _record_descendants
     nodes: list[tuple[_index.ClassRecord, int]] = []
     edges: list[tuple[_index.ClassRecord, _index.ClassRecord, str, str]] = []
-    visited = _Visited(root_rec)
+    visited = Visited(root_rec)
     truncated = False
     queue: deque[tuple[_index.ClassRecord, int, bool]] = deque([(root_rec, 0, False)])
     while queue:
@@ -801,7 +802,7 @@ def _record_path_to(
         # No edges to replay either, so the caller's log is untouched.
         return [(src_rec, "fk", None)], False
 
-    visited = _Visited(dst_rec)
+    visited = Visited(dst_rec)
     # State (record, skip_parts) → the hop from it toward dst_rec: the next
     # state, the kind, and the foreign key declared on its end.
     end = (dst_rec, False)
