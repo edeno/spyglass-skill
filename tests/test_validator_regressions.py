@@ -12,9 +12,12 @@ Exit 0 if every fixture is still caught, 1 otherwise.
 
 import argparse
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -3048,6 +3051,7 @@ def fixture_uncertain_receivers_are_left_alone(src_root):
         "rel = Session()\nfor rel in things:\n    rel.bogus()",
         "rel = Session()\nrel.attr.bogus()",
         "from pathlib import Path\nPath(p).exists()",
+        "Path(p).exists()",
         "import pathlib\npathlib.Path(p).exists()",
         "ROOT = helper()\nROOT.exists()",
         "sgc.helper.bogus()",
@@ -3301,6 +3305,112 @@ def fixture_each_duplicated_block_is_reported(src_root):
         and "a.md:14 — b.md:14" in r.warnings[1],
         "duplication: both blocks reported, once each", f"{r.warnings}",
     )
+
+
+def fixture_the_program_runs_every_check(src_root):
+    """One mistake per check, planted in a copy of the skill: each is reported.
+
+    The other fixtures call a check directly, so they can't tell when ``main``
+    stops running it, or stops failing on what it finds.
+    """
+    repo = Path(v.__file__).resolve().parent.parent
+    tmp = Path(tempfile.mkdtemp())
+    ignore = shutil.ignore_patterns("__pycache__")
+    for part in ("scripts", "skills/spyglass", "evals"):
+        shutil.copytree(repo / part, tmp / part, ignore=ignore)
+    source = tmp / "source" / "src"
+    shutil.copytree(src_root / "spyglass", source / "spyglass", ignore=ignore)
+    for sibling in ("docs", "notebooks", "scripts"):
+        (tmp / "source" / sibling).symlink_to(src_root.resolve().parent / sibling)
+
+    def validate(*options):
+        return subprocess.run(
+            [sys.executable, "-B", "scripts/validate_skill.py",
+             "--spyglass-src", str(source), *options],
+            cwd=tmp, capture_output=True, text=True,
+        )
+
+    clean = validate("--strict")
+    ok = _expect(
+        clean.returncode == 0, "main: exit 0 without problems", clean.stdout[-600:]
+    )
+    references = tmp / "skills/spyglass/references"
+    page = references / "export.md"
+    page.write_text(page.read_text() + "\nSee PR #1234.\n")
+    options = [[], ["--strict"], ["--baseline-warnings", "0"],
+               ["--baseline-warnings", "1"]]
+    with ThreadPoolExecutor() as pool:
+        codes = [run.returncode for run in pool.map(lambda o: validate(*o), options)]
+    ok &= _expect(
+        codes == [0, 1, 1, 0], "main: a warning fails only when asked to", f"{codes}"
+    )
+
+    (source / "spyglass/broken.py").write_text("def broken(:\n")
+    same = "".join(f"same_{i} = {i}\n" for i in range(6))
+    (references / "planted.md").write_text(
+        "# Planted\n\n```python\n"
+        "from spyglass.common import NoSuchClass\n"
+        "Session().no_such_method()\n"
+        "PositionOutput.merge_get_part(key, no_such_kwarg=1)\n"
+        "(PositionOutput & key).merge_delete()\n"
+        "Session & {'no_such_field': 1}\n"
+        "Session.insert1({'no_such_column': 1})\n"
+        "SpikeSortingOutput.merge_restrict({'nwb_file_name': f})\n"
+        f"{same}```\n\n```python\nunclosed = (\n```\n"
+        "See src/spyglass/no_such_file.py, 99_No_Such_Notebook.py,\n"
+        "[text](no_such_page.md), [zebra](export.md),\n"
+        "src/spyglass/settings.py:99999 and\n"
+        "`no_such_identifier` (`src/spyglass/settings.py:1`).\n\n"
+        "## Long section\n" + "\n" * 160
+    )
+    (references / "planted_too.md").write_text(f"```python\n{same}```\n")
+    (references / "planted_huge.md").write_text("# Huge\n" + "\n" * 710)
+    ingestion = references / "ingestion.md"
+    ingestion.write_text(ingestion.read_text().replace("get_nwb_copy_filename", ""))
+    merges = references / "merge_methods.md"
+    merges.write_text(merges.read_text().replace("| `LFPOutput`", "| LFPOutput"))
+    evals = tmp / "evals/evals.json"
+    data = json.loads(evals.read_text())
+    data["evals"][0]["expected_output"] = "Call `Session().no_such_eval_method()`."
+    data["evals"][0]["assertions"]["required_substrings"] = ["bareword"]
+    evals.write_text(json.dumps(data))
+
+    planted = validate()
+    problems = [
+        line for line in planted.stdout.splitlines()
+        if "[FAIL]" in line or "[warn]" in line
+    ]
+    for check, expected in [
+        ("source parses", "broken.py: cannot be parsed"),
+        ("imports", "'NoSuchClass' NOT FOUND"),
+        ("methods", "no_such_method"),
+        ("kwargs", "no_such_kwarg"),
+        ("structure", "planted.md NOT linked"),
+        ("prose claims", "prose[filename-convention]"),
+        ("syntax", "SyntaxError"),
+        ("paths", "no_such_file.py' does not"),
+        ("notebooks", "99_No_Such_Notebook.py"),
+        ("links", "broken link target 'no_such_page.md'"),
+        ("anti-patterns", "merge-classmethod-discard"),
+        ("restrictions", "no_such_field"),
+        ("citation lines", "[99999] out of range"),
+        ("evals", "no_such_eval_method"),
+        ("PR numbers", "PR #1234"),
+        ("file budget", "exceeds hard cap"),
+        ("section budget", "section 'Long section' is"),
+        ("link landing", "link 'zebra'"),
+        ("citation content", "no_such_identifier"),
+        ("duplicates", "duplication: planted.md"),
+        ("inserts", "no_such_column"),
+        ("merge registry", "merge-registry:"),
+        ("session filters", "silently skips"),
+        ("eval substrings", "'bareword' is a bare word"),
+    ]:
+        ok &= _expect(
+            any(expected in line for line in problems), f"main: runs {check}",
+            f"no problem containing {expected!r}",
+        )
+    return ok & _expect(planted.returncode == 1, "main: failures give exit 1")
 
 
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]

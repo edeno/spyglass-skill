@@ -93,6 +93,8 @@ DOC_PLACEHOLDERS = {
     "MyComputed", "AnyTable", "Master",
     # Loop variable (`for T in [...]: T().insert_from_nwbfile(...)`)
     "T",
+    # pathlib's, in examples that leave out the import
+    "Path",
 }
 
 
