@@ -7,6 +7,7 @@ Follow [Required workflow](#required-workflow) for anything that removes rows or
 ## Contents
 
 - [Required workflow](#required-workflow)
+- [If a checked delete stops](#if-a-checked-delete-stops)
 - [Merge-table deletes](#merge-table-deletes)
 - [Session-wide deletes](#session-wide-deletes)
 - [When a delete is refused](#when-a-delete-is-refused)
@@ -65,10 +66,17 @@ preview = preview_delete(target)
 for name, rows in preview.items():
     print(len(rows), name)
 
-# Whose data is it? Lists every session named in the preview.
-sessions = {k["nwb_file_name"] for rows in preview.values() for k in rows if "nwb_file_name" in k}
+# Whose data is it? The sessions these rows name, and the tables that name none.
+sessions, unnamed = set(), []
+for name, rows in preview.items():
+    table = dj.FreeTable(dj.conn(), name) & rows
+    if "nwb_file_name" in table.heading.names:
+        sessions |= set(table.fetch("nwb_file_name"))
+    else:
+        unnamed.append(name)
 owners = Session.Experimenter & [{"nwb_file_name": s} for s in sessions]
 print(sessions, owners.fetch("nwb_file_name", "lab_member_name", as_dict=True))
+print("no session name in:", unnamed)
 
 # Files that will go from disk: the ones this delete releases ...
 for name in ("`common_nwbfile`.`nwbfile`", "`common_nwbfile`.`analysis_nwbfile`"):
@@ -82,8 +90,9 @@ for store in ("raw", "analysis"):
 - **An ignored key field** means the restriction is wider than it looks: DataJoint drops dict fields the table doesn't have. Fix the key first.
 - **Zero rows** means the key is wrong. Stop. **More rows than expected** also means stop and ask.
 - **Use `preview_delete`, not `Table.descendants()`.** `descendants()` stops at a merge table's part, but the delete goes on through the merge master to linearization, ripple, decoding and custom tables. It also takes the whole group when one member goes, so another session's results can be in the list.
-- **`.delete()` on a group's part table deletes the group.** `(SortedSpikesGroup.Units & group_key).delete()` runs from the master, so the group and every result built on it go. With a field only the part has, such as `spikesorting_merge_id`, it is refused, and the preview raises `Attribute ... is not found`. Don't use the `force=True` that the refusal suggests: it changes the members under results already computed from them. To change the members, make a new group.
-- **Another person's session in the list** means asking them first. Spyglass's own check [can miss it](#when-a-delete-is-refused). `CurationV1` and `LinearizedPositionV1` don't carry the session name, so look up the session if one of those is the target.
+- **`.delete()` on a group's part table deletes the group.** `(SortedSpikesGroup.Units & group_key).delete()` runs from the master, so the group and every result built on it go. With a field only the part has, such as `spikesorting_merge_id`, it is refused, and the preview raises ``Attribute `...` is not found``. Don't use the `force=True` that the refusal suggests: it changes the members under results already computed from them. To change the members, make a new group.
+- **``Attribute `nwb_file_name` is not found``** also comes up for a merge table's part restricted by session. Use the source row as the target, see [Merge-table deletes](#merge-table-deletes).
+- **Another person's session in the list** means asking them first. Spyglass's own check [can miss it](#when-a-delete-is-refused). An empty or short list is not proof that nobody else is affected: tables such as `CurationV1`, `LinearizedPositionV1` and the merge masters don't hold the session name. Deleting a `TrackGraph` row can take several people's linearizations and list no session. For each table printed under `no session name in`, look up the sessions behind its rows.
 - **It only sees schemas this account can read.** An admin sees everything. For anyone else, rows in a hidden schema make the delete fail and roll back. On a large database the preview can take minutes.
 - **The file preview is not optional.** After the row delete, `.delete()` on a `SpyglassMixin` table physically removes *every* unused tracked file in the common raw and analysis stores, lab-wide (`cautious_delete.py`, `CautiousDeleteMixin.cautious_delete`). If the list holds files the user doesn't recognize, stop and ask whoever runs the database.
 - `delete(dry_run=True)` is not a preview: it returns `None`. `cautious_delete(dry_run=True)` returns only the unused-file lists, never the rows.
@@ -115,6 +124,8 @@ def checked_delete(target, preview, **options):
 
     class CountRows(logging.Handler):
         def emit(self, record):
+            if record.getMessage() == "Nothing to delete.":
+                raise RuntimeError("Nothing was deleted. The target came up empty.")
             if m := re.match(r"Deleting (\d+) rows from (.+)", record.getMessage()):
                 removed[m[2]] += int(m[1])
 
@@ -143,18 +154,7 @@ checked_delete(target, preview)
 
 It needs an interactive session; if yours isn't, give the user the code to run. Answering **"no" restores the rows, but the unused-file removal still runs**, so settle the file question before calling, not at the prompt. Files behind the restored rows are still referenced, so they stay; what goes is files that were already unused, possibly someone else's. If it stops with an error or Ctrl-C at the prompt, neither rows nor files are removed.
 
-**If it stops with an error**, nothing was deleted. Don't switch to a plain `.delete()`, which would go through with the wrong rows:
-
-- **`The rows changed since the preview`**: someone added, removed or replaced rows. Preview again and show the new result.
-- **Fewer rows in a merge table** such as `decoding_output`, and in what depends on it: the delete reached that table more than once. See [Merge tables reached more than once](#merge-tables-reached-more-than-once).
-- **More rows in a custom table**: a DataJoint bug with renamed key fields, such as `-> Event.proj(other_event="event_id")`. Delete that table's previewed rows first, `CustomTable() & preview[CustomTable.full_table_name]`, as its own previewed and confirmed step.
-- **`Exceeded maximum number of delete attempts.`, or more rows in the target itself**: the target is restricted by a field outside its primary key, or by `dj.Top`. Use `target = Table() & target.fetch("KEY")` and preview again.
-- **`TypeError: ... unexpected keyword argument`**: the target is a merge table or one of its parts. See [Merge-table deletes](#merge-table-deletes).
-
-Two cases need care:
-
-- **A plain `.delete()` that was interrupted at its prompt is still open.** Creating a new schema in that session commits it. Run `dj.conn().cancel_transaction()` before anything else, which restores the rows.
-- **`RecordingRecompute.delete()` can't be checked this way.** It removes the attempt files once `Delete attempt files?` is answered "yes"; v1 then deletes the rows without another prompt or any comparison.
+If it stops with an error, nothing was deleted: see [If a checked delete stops](#if-a-checked-delete-stops).
 
 **5. Verify.**
 
@@ -164,6 +164,21 @@ print(len(Table() & neighbor_key))     # unchanged: something that should surviv
 ```
 
 `drop()` (removes a whole table) and `delete_quick()` (no cascade, prompt, permission check, or file cleanup) are schema-maintenance tools, not ways to delete rows. Offer `.delete()` instead, or send the user to the schema owner.
+
+## If a checked delete stops
+
+Nothing was deleted. Don't switch to a plain `.delete()`, which would go through with the wrong rows:
+
+- **`The rows changed since the preview`**: someone added, removed or replaced rows. Preview again and show the new result.
+- **Fewer rows in a merge table** such as `decoding_output`, and in what depends on it: the delete reached that table more than once. See [Merge tables reached more than once](#merge-tables-reached-more-than-once).
+- **More rows in a custom table**: a DataJoint bug with renamed key fields, such as `-> Event.proj(other_event="event_id")`. Delete that table's previewed rows first, `CustomTable() & preview[CustomTable.full_table_name]`, as its own previewed and confirmed step.
+- **`Exceeded maximum number of delete attempts.`, `The target came up empty`, or more rows in the target itself**: the target is restricted by another table, by a field outside its primary key, or by `dj.Top`. Use `target = Table() & target.fetch("KEY")` and preview again.
+- **`TypeError: ... unexpected keyword argument`**: the target is a merge table or one of its parts. See [Merge-table deletes](#merge-table-deletes).
+
+Two cases need care:
+
+- **A plain `.delete()` that was interrupted at its prompt is still open.** Creating a new schema in that session commits it. Run `dj.conn().cancel_transaction()` before anything else, which restores the rows.
+- **`RecordingRecompute.delete()` can't be checked this way.** It removes the attempt files once `Delete attempt files?` is answered "yes"; v1 then deletes the rows without another prompt or any comparison.
 
 ## Merge-table deletes
 
@@ -187,15 +202,20 @@ This removes the merge entry and leaves the source row (e.g. `TrodesPosV1`). Res
 
 DataJoint cleans up each merge table only the first time a delete reaches it. Rows reached later lose their source row, but their merge entries stay, with everything computed from them. It happens when a session was decoded with both decoders, sorted twice, or has two position sources. It also happens with a single source, for instance when one interval was used for encoding in one decode and for decoding in another. `checked_delete` stops there. To get through:
 
-1. Keep the original preview: `original = preview`.
+1. Keep the original preview and target, because the next steps reuse both names. Restricted by its stored keys, the target still finds its rows after those steps:
+
+   ```python
+   original, original_target = preview, Table() & target.fetch("KEY")
+   ```
+
 2. Of the merge tables the error names, take the most downstream one: `DecodingOutput`, then `LinearizedPositionOutput`, then `PositionOutput`, `SpikeSortingOutput` or `LFPOutput`.
-3. Delete the previewed rows of **each** of its sources, one source at a time, each through the full workflow. For `DecodingOutput`, that is this target and then the same for `SortedSpikesDecodingV1`:
+3. Delete the previewed rows of **each** of its sources that is in `original`, one source at a time, each through the full workflow. A source that isn't there raises `KeyError` here; it has nothing to delete. For `DecodingOutput`, that is this target and then the same for `SortedSpikesDecodingV1`:
 
    ```python
    target = ClusterlessDecodingV1() & original[ClusterlessDecodingV1.full_table_name]
    ```
 
-4. Preview the original target again and run it. If it stops at another merge table, repeat from step 1.
+4. Set `target = original_target`, preview it again and run it. If it stops at another merge table, repeat from step 1.
 
 A session with several sources in every pipeline can take about ten such deletes. All these rows were in the first preview, so nothing extra is lost. If the user stops halfway, the results deleted so far are gone and the rest is intact.
 
@@ -229,7 +249,7 @@ for Master in (LFPOutput, PositionOutput, SpikeSortingOutput,
 **The check does not protect everything.** It only warns, then proceeds, for tables with no path to `Session` (shared lookups such as `FirFilterParameters`) and for tables that carry the lab-member key themselves. `delete_orphans(dry_run=False)` skips it entirely. Two gaps give no warning at all:
 
 - **Only the target's own sessions are checked**, not the others the delete reaches. Deleting your own `CurationV1` row also removes a colleague's decoding if their group includes your sort.
-- **`LFPBandV1`, `LFPBandSelection`, `SpikeSortingOutput` and `AnalysisNwbfile` can pass for anyone.** The check follows a path that need not lead to the row's session, such as the old v0 `LFP` table, and takes "no experimenter found" as permission.
+- **Some tables can pass for anyone.** Known so far: `LFPBandV1`, `LFPBandSelection`, `LinearizationSelection`, `LinearizedPositionV1`, `PositionOutput`, `LinearizedPositionOutput`, `SpikeSortingOutput` and `AnalysisNwbfile`; there may be others. The check follows a path that need not lead to the row's session, such as one through the old v0 `LFP` table or `MuaEventsV1`, and takes "no experimenter found" as permission.
 
 In all these cases your inspection is the only safeguard: compare the owners listed in [step 1](#required-workflow) with the user.
 
