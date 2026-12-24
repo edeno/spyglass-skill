@@ -97,7 +97,7 @@
       "tier": "baseline",
       "difficulty": "medium",
       "prompt": "I just finished converting a rat recording to NWB using trodes_to_nwb and the output is at /data/testuser/j1620210710.nwb. How do I get this into spyglass so I can eventually run spike sorting and position tracking on it? It's my first time ingesting anything.",
-      "expected_output": "Shows the `spyglass.data_import.insert_sessions` call with the RAW filename `j1620210710.nwb` (no trailing underscore). Explains that Spyglass copies the file during ingest and appends `_` before `.nwb`, so downstream queries reference `j1620210710_.nwb` under `Nwbfile` — the underscore is added by Spyglass, not the user. Notes that `insert_sessions` populates Session, Subject, Electrode, etc. automatically. Flags that `skip_duplicates=True` is NOT the right flag for raw re-ingestion (use `reinsert=True`, which first deletes the session and everything computed from it without a prompt, so check what depends on it).",
+      "expected_output": "Shows the `spyglass.data_import.insert_sessions` call with the RAW filename `j1620210710.nwb` (no trailing underscore). Explains that Spyglass copies the file during ingest and appends `_` before `.nwb`, so downstream queries reference `j1620210710_.nwb` under `Nwbfile` — the underscore is added by Spyglass, not the user. Notes that `insert_sessions` populates Session, Subject, Electrode, etc. automatically. Flags that `skip_duplicates=True` is NOT the right flag for raw re-ingestion (delete the session first, or use `reinsert=True`, which does so without a prompt; either way everything computed from the session goes, so check what depends on it).",
       "assertions": {
         "required_substrings": [
           "insert_sessions"
@@ -106,7 +106,7 @@
         "behavioral_checks": [
           "Uses the raw filename (no trailing underscore) in insert_sessions()",
           "Explains the copy-filename convention (Spyglass appends _ to .nwb)",
-          "If it covers re-ingestion or duplicates, uses `reinsert=True`, warns that it deletes everything computed from the session without a prompt, and does not suggest `skip_duplicates=True` for insert_sessions"
+          "If it covers re-ingestion or duplicates, deletes the session first or uses `reinsert=True`, warns that either deletes everything computed from the session, and does not suggest `skip_duplicates=True` for insert_sessions"
         ]
       },
       "files": [],
@@ -114,7 +114,7 @@
         "Response contains substring `insert_sessions`.",
         "Uses the raw filename (no trailing underscore) in insert_sessions()",
         "Explains the copy-filename convention (Spyglass appends _ to .nwb)",
-        "If it covers re-ingestion or duplicates, uses `reinsert=True`, warns that it deletes everything computed from the session without a prompt, and does not suggest `skip_duplicates=True` for insert_sessions"
+        "If it covers re-ingestion or duplicates, deletes the session first or uses `reinsert=True`, warns that either deletes everything computed from the session, and does not suggest `skip_duplicates=True` for insert_sessions"
       ],
       "expected_refs": {
         "required": [
@@ -1219,7 +1219,7 @@
       "tier": "post-ingest-validation",
       "difficulty": "medium",
       "prompt": "My NWB has 8 behavioral epochs — I confirmed via `NWBHDF5IO` that `nwb.epochs` has 8 rows. But after `insert_sessions('j1620210710.nwb')` only 2 rows landed in `TaskEpoch`. insert_sessions didn't raise anything. Are the other 6 getting silently dropped?",
-      "expected_output": "Yes, silently dropped — `TaskEpoch._process_task_epochs` matches each `task_epochs` entry to an `IntervalList` row via `get_epoch_interval_name`, which tries exact/2-digit/3-digit numeric matching (Spyglass ≥ 0.5.6 the matcher is flexible — `'1'` vs `'01'` both work, so zero-padding isn't the usual culprit today). The real silent-drop is non-numeric tags or a `task_epochs` list whose length doesn't match the NWB epoch count. Diagnostic: `print([list(e) for e in nwb.epochs.tags[:]])` and `print(nwb.processing['tasks'].task_table.to_dataframe())`. Fix: rewrite the NWB so `epochs.tags` are numeric and `task_table.task_epochs` rows line up with the epoch count, then re-ingest with `reinsert=True`. That deletes the session and everything computed from it without a prompt, so list what depends on it and confirm first.",
+      "expected_output": "Yes, silently dropped — `TaskEpoch._process_task_epochs` matches each `task_epochs` entry to an `IntervalList` row via `get_epoch_interval_name`, which tries exact/2-digit/3-digit numeric matching (Spyglass ≥ 0.5.6 the matcher is flexible — `'1'` vs `'01'` both work, so zero-padding isn't the usual culprit today). The real silent-drop is non-numeric tags or a `task_epochs` list whose length doesn't match the NWB epoch count. Diagnostic: `print([list(e) for e in nwb.epochs.tags[:]])` and `print(nwb.processing['tasks'].task_table.to_dataframe())`. Fix: rewrite the NWB so `epochs.tags` are numeric and `task_table.task_epochs` rows line up with the epoch count, then delete the session and ingest it again (`reinsert=True` does both, without a prompt). Everything computed from the session goes, so list what depends on it and confirm first.",
       "assertions": {
         "required_substrings": [
           "task_epochs",
@@ -1230,8 +1230,8 @@
           "Confirms epochs are silently dropped (not errored) when task_epochs/tags don't match IntervalList rows",
           "Shows a pynwb check that compares the epoch tags with the `task_epochs` listed in the task tables",
           "Does not say tags must be zero-padded: exact, 2-digit, and 3-digit forms all match",
-          "Fixes the NWB metadata and re-ingests with `reinsert=True`, not `skip_duplicates=True`",
-          "Warns that `reinsert=True` deletes everything already computed from the session, or has the user check for dependent rows first"
+          "Fixes the NWB metadata and re-ingests by deleting the session first or with `reinsert=True`, not with `skip_duplicates=True`",
+          "Warns that re-ingesting deletes everything already computed from the session, or has the user check for dependent rows first"
         ]
       },
       "files": [],
@@ -1241,8 +1241,8 @@
         "Confirms epochs are silently dropped (not errored) when task_epochs/tags don't match IntervalList rows",
         "Shows a pynwb check that compares the epoch tags with the `task_epochs` listed in the task tables",
         "Does not say tags must be zero-padded: exact, 2-digit, and 3-digit forms all match",
-        "Fixes the NWB metadata and re-ingests with `reinsert=True`, not `skip_duplicates=True`",
-        "Warns that `reinsert=True` deletes everything already computed from the session, or has the user check for dependent rows first"
+        "Fixes the NWB metadata and re-ingests by deleting the session first or with `reinsert=True`, not with `skip_duplicates=True`",
+        "Warns that re-ingesting deletes everything already computed from the session, or has the user check for dependent rows first"
       ],
       "expected_refs": {
         "required": [
