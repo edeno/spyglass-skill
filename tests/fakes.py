@@ -37,6 +37,7 @@ while still removing the live-DB requirement.
 from __future__ import annotations
 
 import textwrap
+from decimal import Decimal
 from pathlib import Path
 
 # Cached copy of this file's source so per-fixture sandbox builds do not
@@ -95,6 +96,18 @@ def _sql_equal(row: dict, other: dict, fields: list[str]) -> bool | None:
     if any(None not in pair and pair[0] != pair[1] for pair in pairs):
         return False
     return None if any(None in pair for pair in pairs) else True
+
+
+def _refuse_dependent(left: FakeHeading, right: FakeHeading) -> None:
+    """DataJoint compares two relations only on fields in either's primary key."""
+    dependent = set(left.names) & set(right.names) - {
+        *left.primary_key, *right.primary_key
+    }
+    if dependent:
+        raise ValueError(
+            "Cannot join query expressions on dependent attribute "
+            f"`{min(dependent)}`"
+        )
 
 
 class FakeRelation:
@@ -156,6 +169,7 @@ class FakeRelation:
         #   match at least one row in the restricting relation. This
         #   is the ``L & R.proj()`` pattern used by --intersect.
         if isinstance(restriction, FakeRelation):
+            _refuse_dependent(self.heading, restriction.heading)
             shared = sorted(
                 set(self.heading.names) & set(restriction.heading.names)
             )
@@ -182,9 +196,18 @@ class FakeRelation:
             filtered = [
                 r
                 for r in self._rows
-                if all(r.get(k) == v for k, v in restriction.items())
+                if all(self._holds(k, r.get(k), v) for k, v in restriction.items())
             ]
         return FakeRelation(heading=self.heading, rows=filtered)
+
+    def _holds(self, field: str, stored: object, value: object) -> bool:
+        """Compare as MySQL does: decimals by value, enums ignoring case."""
+        attr = self.heading.attributes.get(field)
+        if attr is not None and attr.type.startswith("decimal"):
+            return Decimal(str(stored)) == Decimal(str(value))
+        if attr is not None and attr.type.startswith("enum"):
+            return str(stored).lower() == str(value).lower()
+        return stored == value
 
     def __len__(self) -> int:
         return len(self._rows)
@@ -245,14 +268,7 @@ class FakeRelation:
         primary key of one side.
         """
         shared = sorted(set(self.heading.names) & set(other.heading.names))
-        dependent = set(shared) - {
-            *self.heading.primary_key, *other.heading.primary_key
-        }
-        if dependent:
-            raise ValueError(
-                "Cannot join query expressions on dependent attribute "
-                f"`{min(dependent)}`"
-            )
+        _refuse_dependent(self.heading, other.heading)
         out_rows: list[dict] = []
         for r1 in self._rows:
             for r2 in other._rows:
@@ -284,6 +300,7 @@ class FakeRelation:
         NULL leaves the comparison undecided. With no shared attribute, a
         non-empty ``other`` removes every row.
         """
+        _refuse_dependent(self.heading, other.heading)
         shared = sorted(set(self.heading.names) & set(other.heading.names))
         out_rows = [
             r
@@ -311,7 +328,7 @@ class FakeRelation:
         parsed: dict[str, str] = {}
         for name, expr in expressions.items():
             m = re.match(
-                r"\s*count\s*\(\s*distinct\s+(\w+)\s*\)\s*$",
+                r"\s*count\s*\(\s*distinct\s+`(\w+)`\s*\)\s*$",
                 expr,
                 re.IGNORECASE,
             )
@@ -339,11 +356,8 @@ class FakeRelation:
                 }
                 row[agg_name] = len(distinct_vals)
             out_rows.append(row)
-        new_attrs = {
-            f: self.heading.attributes[f].type
-            for f in pk
-            if f in self.heading.attributes
-        }
+        attributes = {**self.heading.attributes, **source.heading.attributes}
+        new_attrs = {f: attributes[f].type for f in pk if f in attributes}
         for n in parsed:
             new_attrs[n] = "int"
         new_heading = FakeHeading(

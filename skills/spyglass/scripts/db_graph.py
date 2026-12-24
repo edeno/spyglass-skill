@@ -94,6 +94,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import decimal
 import importlib
 import importlib.metadata
 import importlib.util
@@ -1329,7 +1330,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="except_class",
         default=None,
         metavar="CLASS",
-        help="DB-side antijoin: `L - R.proj()` along shared attributes.",
+        help="DB-side antijoin: the rows of L that --intersect leaves out.",
     )
     p_fi.add_argument(
         "--join",
@@ -1444,7 +1445,11 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "applies to R (before R.proj() for "
                     "intersect/except); a key on both applies to "
                     "both. The chosen application point is recorded "
-                    "in `query.restriction_applied_to`."
+                    "in `query.restriction_applied_to`. "
+                    "`query.shared_attributes` lists the fields compared; "
+                    "`query.warnings` says when they are only part of L's "
+                    "key, for instance because R holds the rest outside its "
+                    "primary key."
                 ),
                 "grouped_count": (
                     "--group-by f1,f2 --count-distinct FIELD: "
@@ -1457,7 +1462,9 @@ def cmd_info(args: argparse.Namespace) -> int:
                     "or, if there are none, G's other fields that are in C's "
                     "primary key. `query.unlinked_group_fields` lists the rest "
                     "of G's primary key; groups that differ only in those get "
-                    "the same count, and `query.warnings` says so. The "
+                    "the same count. `query.unused_shared_fields` lists other "
+                    "fields of G that are in C's primary key but don't link "
+                    "the rows. `query.warnings` reports both. The "
                     "FIELD must exist on the COUNTED relation C, not "
                     "the grouping table."
                 ),
@@ -2038,26 +2045,51 @@ def _coerce_key_values(
                 ),
                 field=field,
             )
-        if isinstance(value, str) and column_type.lower() == "uuid":
-            _check_uuid(field, value)
+        if isinstance(value, str):
+            _check_text_value(field, value, column_type)
         if _FLOAT_TYPE_RE.match(column_type) and isinstance(value, (int, float)):
             value = _as_single_precision(value)
         out[field] = value
     return out
 
 
-def _check_uuid(field: str, value: str) -> None:
-    import uuid
+def _check_text_value(field: str, value: str, column_type: str) -> None:
+    """Refuse a value the column can't hold, which would match nothing."""
+    kind = column_type.lower()
+    if kind == "uuid":
+        import uuid
 
-    try:
-        uuid.UUID(value)
-    except ValueError as exc:
+        try:
+            uuid.UUID(value)
+        except ValueError as exc:
+            raise _InvalidQuery(
+                "not_a_uuid",
+                f"{field!r} is a uuid column, but {value!r} is not a UUID.",
+                field=field,
+                received=value,
+            ) from exc
+    elif kind.startswith("enum("):
+        choices = [
+            c.replace("''", "'") for c in re.findall(r"'((?:[^']|'')*)'", column_type)
+        ]
+        # MySQL ignores case here.
+        if value.lower() not in [c.lower() for c in choices]:
+            raise _InvalidQuery(
+                "not_an_enum_value",
+                f"{field!r} can only be one of {choices!r}, not {value!r}.",
+                field=field,
+                received=value,
+            )
+    # MySQL refuses a bad date or datetime itself, but reads a bad time as 0.
+    elif re.match(r"time\b", kind) and not re.fullmatch(
+        r"[-0-9:. ]*[0-9][-0-9:. ]*", value
+    ):
         raise _InvalidQuery(
-            "not_a_uuid",
-            f"{field!r} is a uuid column, but {value!r} is not a UUID.",
+            "bad_value",
+            f"{field!r} is a time column, but {value!r} is not a time.",
             field=field,
             received=value,
-        ) from exc
+        )
 
 
 def _restriction_warnings(restriction: dict, heading_attributes: dict) -> list[str]:
@@ -2090,8 +2122,12 @@ def _as_single_precision(value: float) -> float:
         return value
 
 
-def _parse_number(field: str, raw: str, column_type: str) -> int | float:
-    """Read ``raw`` as a number for the numeric column ``field``."""
+def _parse_number(field: str, raw: str, column_type: str) -> int | float | str:
+    """Read ``raw`` as a number for the numeric column ``field``.
+
+    For a decimal column the digits are returned as text: MySQL compares those
+    exactly, while a Python float keeps only about 16 of them.
+    """
     raw = raw.strip()
     lowered = raw.lower()
     if lowered in ("true", "false"):
@@ -2122,6 +2158,8 @@ def _parse_number(field: str, raw: str, column_type: str) -> int | float:
             field=field,
             received=raw,
         )
+    if column_type.lower().startswith(("decimal", "numeric")):
+        return format(decimal.Decimal(raw), "f")
     return number
 
 
@@ -2973,6 +3011,35 @@ def _cmd_find_instance_merge(
 # ---------------------------------------------------------------------------
 
 
+def _unused_fields_note(table_name: str, fields: list[str]) -> str:
+    if not fields:
+        return ""
+    return f" {table_name} also has {fields!r}, which was not used to match rows."
+
+
+def _partial_match_warnings(
+    args: argparse.Namespace, partner_name: str, *, shared: list[str], base: object,
+    partner: object,
+) -> list[str]:
+    """Say when a set operation compares only part of the base's primary key.
+
+    That is what the question asks when every field that identifies a partner
+    row is compared, as for the intervals of some sessions. Otherwise the
+    partner can hold the missing field outside its primary key or under another
+    name, and all of a session's intervals count as matched when one is.
+    """
+    matched = [f for f in base.primary_key if f in shared]
+    loose = [f for f in base.primary_key if f not in shared]
+    unused = [f for f in loose if f in partner.names]
+    if not (matched and loose) or (not unused and set(partner.primary_key) <= set(shared)):
+        return []
+    return [
+        f"Rows are matched only on {shared!r}, so {args.class_name} rows that differ "
+        f"only in {loose!r} are all matched or all unmatched."
+        + _unused_fields_note(partner_name, unused)
+    ]
+
+
 def _set_op_canonical_form(op: str) -> str:
     """Render the canonical DataJoint expression for a set-op flag.
 
@@ -3291,7 +3358,13 @@ def _cmd_find_instance_setop(
         "shared_attributes": shared,
         "restriction": restriction,
         "restriction_applied_to": application_map,
-        "warnings": _restriction_warnings(restriction, heading_attrs),
+        "warnings": [
+            *_restriction_warnings(restriction, heading_attrs),
+            *_partial_match_warnings(
+                args, partner_name, shared=shared,
+                base=base_rel.heading, partner=partner_rel.heading,
+            ),
+        ],
         "fields": fetch_fields,
         "mode": "count" if args.count else "rows",
     }
@@ -3475,7 +3548,7 @@ def _cmd_find_instance_grouped_count(
 
     timer.mark("query")
     agg_name = f"count_distinct_{args.count_distinct}"
-    agg_expr = f"count(distinct {args.count_distinct})"
+    agg_expr = f"count(distinct `{args.count_distinct}`)"
     try:
         if restriction:
             base_rel = base_rel & restriction
@@ -3515,20 +3588,18 @@ def _cmd_find_instance_grouped_count(
         )
 
     timer.mark("serialize")
-    serialized_groups = _serialize_rows(
-        groups_data,
-        dict((grouping_rel if grouping_rel is not None else base_rel).heading.attributes),
-    )
+    serialized_groups = _serialize_rows(groups_data, base_heading_attrs)
     warnings = _restriction_warnings(restriction, base_heading_attrs)
-    if unlinked:
+    if unlinked or unused:
         warnings.append(
             f"{args.class_name} is linked to {args.group_by_table} only by "
-            f"{joined_on!r}, so groups that differ only in {unlinked!r} get the "
-            "same rows and the same count."
+            f"{joined_on!r}."
             + (
-                f" {args.group_by_table} also has {unused!r}, which was not used."
-                if unused else ""
+                f" Groups that differ only in {unlinked!r} get the same rows and "
+                "the same count."
+                if unlinked else ""
             )
+            + _unused_fields_note(args.group_by_table, unused)
         )
 
     payload = _stamp_envelope("grouped_count", source_root=base.src_root)

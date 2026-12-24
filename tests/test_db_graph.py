@@ -57,6 +57,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent / "skills" / "spyglass" / "scripts"
@@ -1641,7 +1642,8 @@ def fixture_find_instance_fakes_safe_serialization_envelopes(
 def _setup_typed_sandbox(tmp: Path) -> None:
     """``Typed``: text columns that hold number-like values, and number columns."""
     same_in_every_row = {
-        "big": 9007199254740993, "wide": 0.1, "amount": 1.125, "kind": "0",
+        "big": 9007199254740993, "wide": 0.1, "kind": "0",
+        "amount": "123456789012345.678", "at": "10:11:12",
         "tags": "0", "note": "0", "uid": "0", "path": "hash", "movie": "hash",
     }
     _setup_fakes_sandbox(
@@ -1658,7 +1660,8 @@ def _setup_typed_sandbox(tmp: Path) -> None:
             "is_on": "tinyint(1)",
             "big": "bigint",
             "wide": "double",
-            "amount": "decimal(8,3)",
+            "amount": "decimal(18,3)",
+            "at": "time",
             "kind": "char(1)",
             "tags": "set('0','1')",
             "note": "text",
@@ -1715,7 +1718,12 @@ def fixture_key_values_follow_the_column_type(args: argparse.Namespace) -> bool:
         ("--key", "ratio=0.1", 1),
         ("--key-json", "ratio=0.1", 1),
         ("--key", "wide=0.1", 6),
-        ("--key", "amount=1.125", 6),
+        # A Python float would round this to ...345.67.
+        ("--key", "amount=123456789012345.678", 6),
+        ("--key", "amount=123456789012345.67", 0),
+        ("--key", "at=10:11:12", 6),
+        # MySQL ignores case in an enum.
+        ("--key", "bad_channel=false", 5),
         ("--key", "kind=0", 6),
         ("--key", "tags=0", 6),
         ("--key", "note=0", 6),
@@ -1742,20 +1750,27 @@ def fixture_key_values_follow_the_column_type(args: argparse.Namespace) -> bool:
         ("--key", "path=/data/a.nwb", "file_restriction_refused"),
         ("--key", "movie=a.mp4", "file_restriction_refused"),
         ("--key", "amount=abc", "not_a_number"),
+        ("--key", "at=junk", "bad_value"),
+        ("--key", "bad_channel=0", "not_an_enum_value"),
         ("--key", "wide=abc", "not_a_number"),
         ("--key-json", "bad_channel=false", "text_column_needs_text"),
     ]
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
         _setup_typed_sandbox(tmp)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = dict(pool.map(
+                lambda case: (case[:2], _count_typed(args, tmp, *case[:2])),
+                [*counts, *refusals],
+            ))
         for flag, item, want in counts:
-            rc, payload = _count_typed(args, tmp, flag, item)
+            rc, payload = results[flag, item]
             got = None if payload is None else payload.get("count")
             if (rc, got) != (0, want):
                 print(f"  [FAIL] {flag} {item}: rc={rc} count={got}, expected {want}")
                 return False
         for flag, item, want in refusals:
-            rc, payload = _count_typed(args, tmp, flag, item)
+            rc, payload = results[flag, item]
             got = None if payload is None else payload.get("error", {}).get("kind")
             if (rc, got) != (2, want):
                 print(f"  [FAIL] {flag} {item}: rc={rc} error={got}, expected {want}")
@@ -1956,10 +1971,11 @@ def table(name, primary_key, secondary, rows, base=Manual, error=None, **extra):
 
 TEXT = "varchar(32)"
 Subject = table("Subject", {"subject_id": TEXT}, {}, [("s1",), ("s2",)])
-Session = table("Session", {"nwb": TEXT}, {"subject_id": TEXT},
-                [("a", "s1"), ("b", None), ("c", None), ("d", "s9")])
+Session = table("Session", {"nwb": TEXT}, {"subject_id": TEXT, "note": TEXT},
+                [("a", "s1", ""), ("b", None, ""), ("c", None, ""), ("d", "s9", "")])
 Interval = table("Interval", {"nwb": TEXT, "interval": TEXT}, {},
                  [("a", "1"), ("a", "2"), ("b", "1")])
+Band = table("Band", {"nwb": TEXT, "target_interval": TEXT}, {}, [("a", "1")])
 Epoch = table("Epoch", {"nwb": TEXT, "epoch": "int"}, {"interval": TEXT},
               [("a", 1, "1"), ("a", 2, "2"), ("b", 1, "1")])
 Raw = table("Raw", {"nwb": TEXT}, {"interval": TEXT}, [("a", "1"), ("b", "1")])
@@ -1970,8 +1986,10 @@ Log = table("Log", {"day": "date"}, {"at": "timestamp", "u": "uuid", "movie": "a
 Rejected = table("Rejected", {"day": "date"}, {}, [],
                  error=(1525, "Incorrect DATE value: 'x'"))
 Group = table("Group", {"g": "int"}, {"k": "int"}, [(1, 0)])
-Member = table("Member", {"g": "int", "k": "int"}, {}, [(1, 0), (1, 1)],
-               base=Part, master=Group)
+Member = table("Member", {"g": "int", "k": "int"}, {"w": "float"},
+               [(1, 0, 0.5), (1, 1, 0.5)], base=Part, master=Group)
+Rated = table("Rated", {"r": "int"}, {"rate": "float"}, [(1, None)])
+RatedPart = table("RatedPart", {"r": "int"}, {}, [(1,)], base=Part, master=Rated)
 '''
 
 
@@ -2010,6 +2028,10 @@ def fixture_null_links_and_values(args: argparse.Namespace) -> bool:
         # The part's own key field ``k`` is not the master's ``k``.
         (["--merge-master", "quirky:Group", "--part", "quirky:Member",
           "--key", "k=1", "--fields", "KEY"], [{"g": 1}]),
+        (["--merge-master", "quirky:Rated", "--part", "quirky:RatedPart",
+          "--fields", "r,rate"], [{"r": 1, "rate": None}]),
+        (["--class", "quirky:Rated", "--group-by", "rate", "--count-distinct", "r"],
+         [{"rate": None, "count_distinct_r": 1}]),
     ]
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
@@ -2021,7 +2043,8 @@ def fixture_null_links_and_values(args: argparse.Namespace) -> bool:
         for flags, want in cases:
             want = want or [{"e": 1, "x": 12.34567928314209}, {"e": 2, "x": None}]
             rc, payload = _run_quirky(args, tmp, *flags)
-            got = (rc, payload.get("count"), payload.get("rows"))
+            shown = payload.get("rows", payload.get("groups"))
+            got = (rc, payload.get("count"), shown)
             if got != (0, len(want), want):
                 print(f"  [FAIL] {flags}: {got}, expected {want}")
                 return False
@@ -2087,12 +2110,32 @@ def fixture_only_network_errors_are_connection_errors(args: argparse.Namespace) 
 
 
 def fixture_warnings_explain_a_misleading_count(args: argparse.Namespace) -> bool:
-    """Groups that share their rows, and float columns, come with a warning."""
+    """Partly matched tables, and float columns, come with a warning.
+
+    An interval belongs to a session. ``Epoch`` holds its interval outside the
+    primary key and ``Band`` under another name, so a set operation matches
+    them on the session alone.
+    """
     by_table = ["--class", "quirky:Interval", "--count-distinct", "interval",
                 "--group-by-table"]
+    interval = ["--class", "quirky:Interval"]
     cases = [
         ([*by_table, "quirky:Epoch"], 3, "epoch", ["epoch"], ["interval"]),
-        ([*by_table, "quirky:Raw"], 2, None, [], ["interval"]),
+        ([*by_table, "quirky:Epoch"], 3, "['interval'], which", ["epoch"], ["interval"]),
+        ([*by_table, "quirky:Raw"], 2, "['interval'], which", [], ["interval"]),
+        ([*by_table, "quirky:Session"], 2, None, [], []),
+        (["--class", "quirky:Electrode", "--key", "x=0.5", "--group-by", "n",
+          "--count-distinct", "e"], 0, "x", None, None),
+        ([*interval, "--except", "quirky:Epoch"], 0, "['interval'], which", None, None),
+        ([*interval, "--intersect", "quirky:Epoch"], 3, "nwb", None, None),
+        ([*interval, "--except", "quirky:Raw"], 0, "['interval'], which", None, None),
+        ([*interval, "--except", "quirky:Band"], 1, "interval", None, None),
+        ([*interval, "--join", "quirky:Band"], 2, "interval", None, None),
+        ([*interval, "--intersect", "quirky:Session"], 3, None, None, None),
+        ([*interval, "--join", "quirky:Epoch"], 3, None, None, None),
+        (["--class", "quirky:Session", "--except", "quirky:Epoch"], 2, None, None, None),
+        (["--class", "quirky:Session", "--except", "quirky:Subject"], 3, None, None, None),
+        (["--class", "quirky:Epoch", "--except", "quirky:Interval"], 0, None, None, None),
         (["--class", "quirky:Electrode", "--key", "x=12.3457"], 0, "x", None, None),
         (["--class", "quirky:Electrode", "--key", "x=1e39"], 0, "x", None, None),
         (["--class", "quirky:Electrode", "--key", "e=1"], 1, None, None, None),
@@ -2100,6 +2143,8 @@ def fixture_warnings_explain_a_misleading_count(args: argparse.Namespace) -> boo
           "--key", "x=12.3457"], 0, "x", None, None),
         (["--merge-master", "quirky:Group", "--part", "quirky:Member"], 1,
          None, None, None),
+        (["--merge-master", "quirky:Group", "--part", "quirky:Member",
+          "--key", "w=0.5"], 1, "w", None, None),
     ]
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
@@ -2110,7 +2155,7 @@ def fixture_warnings_explain_a_misleading_count(args: argparse.Namespace) -> boo
             warnings = query.get("warnings")
             as_expected = (
                 warnings == [] if about is None
-                else len(warnings or []) == 1 and repr(about) in warnings[0]
+                else len(warnings or []) == 1 and about in warnings[0]
             )
             got = (rc, payload.get("count"), query.get("unlinked_group_fields"),
                    query.get("unused_shared_fields"))
