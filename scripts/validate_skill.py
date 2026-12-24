@@ -197,39 +197,57 @@ def collect_md_files():
     return files
 
 
+_FENCE_RE = re.compile(r"\s*(?P<marks>`{3,}|~{3,})(?P<info>.*)")
+_PYTHON_TAGS = frozenset({"python", "python3", "py", "py3"})
+
+
+def _fence_spans(lines):
+    """Return ``(open_index, close_index, info)`` for each fenced code block.
+
+    ``info`` is the text after the opening marks. As in CommonMark, only a
+    bare run of the same mark, at least as long as the opening one, closes a
+    block, and a block that is never closed runs to the end of the file, so
+    its ``close_index`` is ``len(lines)``.
+    """
+    spans = []
+    marks = None
+    for i, line in enumerate(lines):
+        m = _FENCE_RE.fullmatch(line.rstrip())
+        if m is None:
+            continue
+        if marks is None:
+            if m["marks"][0] == "`" and "`" in m["info"]:
+                continue  # inline code that starts with three backticks
+            marks, start, info = m["marks"], i, m["info"].strip()
+        elif not m["info"] and m["marks"].startswith(marks):
+            spans.append((start, i, info))
+            marks = None
+    if marks is not None:
+        spans.append((start, len(lines), info))
+    return spans
+
+
 def extract_fenced_blocks(content):
-    """Yield ``(start_line, lang, body_source_str)`` for each fenced
-    code block in ``content``. ``lang`` is the string after the opening
-    triple-backtick (empty when the fence carries no language tag).
+    """Return ``(start_line, lang, body_source_str)`` for each fenced
+    code block in ``content``. ``lang`` is the first word after the opening
+    fence in lowercase (empty when the fence carries no language tag), and
+    ``"python"`` for every way of tagging Python.
     Use this when a check needs to discriminate by language; checks
     that only care about Python wrap this with a `lang == "python"`
     filter (or use ``iter_python_blocks``, which AST-parses too).
     """
+    lines = content.split("\n")
     blocks = []
-    in_code = False
-    body = []
-    block_start = 0
-    lang = ""
-
-    for line_num, line in enumerate(content.split("\n"), 1):
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            if in_code:
-                # `textwrap.dedent` is conservative: strips the common leading
-                # whitespace of all lines, so list-nested fences (3-space indent)
-                # parse under ast.parse. Blocks with mixed indentation get a
-                # zero-char common prefix and pass through unchanged.
-                blocks.append((block_start, lang, textwrap.dedent("\n".join(body))))
-                body = []
-                lang = ""
-            else:
-                lang = stripped[3:].strip()
-                block_start = line_num + 1
-            in_code = not in_code
-            continue
-        if in_code:
-            body.append(line)
-
+    for start, end, info in _fence_spans(lines):
+        lang = info.split()[0].lower() if info else ""
+        if lang in _PYTHON_TAGS:
+            lang = "python"
+        # `textwrap.dedent` is conservative: strips the common leading
+        # whitespace of all lines, so list-nested fences (3-space indent)
+        # parse under ast.parse. Blocks with mixed indentation get a
+        # zero-char common prefix and pass through unchanged.
+        body = textwrap.dedent("\n".join(lines[start + 1 : end]))
+        blocks.append((start + 2, lang, body))
     return blocks
 
 
@@ -1708,19 +1726,11 @@ def _strip_fenced_blocks(content):
     a `# fixed in PR #1234` comment in an example would trigger prose
     checks that should only apply to narrative text.
     """
-    out_lines = []
-    in_fence = False
-    for line in content.splitlines(keepends=True):
-        stripped = line.lstrip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            out_lines.append("\n")  # blank placeholder
-            continue
-        if in_fence:
-            out_lines.append("\n")
-        else:
-            out_lines.append(line)
-    return "".join(out_lines)
+    lines = content.split("\n")
+    for start, end, _info in _fence_spans(lines):
+        for i in range(start, min(end + 1, len(lines))):
+            lines[i] = ""
+    return "\n".join(lines)
 
 
 # Citations like "PR #1234" in prose. Banned because:
@@ -1921,14 +1931,8 @@ def check_section_budgets(results: ValidationResult):
         # heading to the next (or EOF).
         current_heading = None
         current_start = 0
-        in_fence = False
-        for i, line in enumerate(lines, start=1):
-            stripped = line.lstrip()
-            if stripped.startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
+        prose = _strip_fenced_blocks(content).split("\n")
+        for i, line in enumerate(prose, start=1):
             if line.startswith("## "):
                 if current_heading is not None:
                     span = i - current_start
@@ -2220,10 +2224,17 @@ def check_python_syntax(results: ValidationResult):
     Catches syntax drift (unclosed brackets, broken f-strings, bad indentation)
     before the model can learn from the mistake. Unlabeled fences are skipped
     because they may be shell, JSON, or output — only ```python means "this
-    is runnable example code."
+    is runnable example code." A block that is never closed fails too: it
+    swallows the rest of the page.
     """
     for md_file in collect_md_files():
         content = md_file.read_text()
+        lines = content.split("\n")
+        for start, end, _info in _fence_spans(lines):
+            if end == len(lines):
+                results.fail(
+                    f"{md_file.name}:{start + 1}: code block is never closed"
+                )
         for block_start, lang, body in extract_fenced_blocks(content):
             if lang != "python":
                 continue
@@ -3007,7 +3018,7 @@ def check_structure(results: ValidationResult):
     # specific API got framed as a generic example (e.g. fetch_results on
     # DecodingOutput, which does not exist on other *Output tables). This is a
     # warning, not a fail — forces a human decision rather than silent acceptance.
-    body_text_only = re.sub(r"```.*?```", "", body, flags=re.DOTALL)
+    body_text_only = _strip_fenced_blocks(body)
     body_text_only = re.sub(r"`[^`]+`", "", body_text_only)  # strip inline code too
     eg_hits = re.findall(r"\be\.g\.,?\s+\S", body_text_only)
     if eg_hits:

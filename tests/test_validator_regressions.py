@@ -110,6 +110,14 @@ def _assert_warn_contains(results, needle, label):
     return False
 
 
+def _expect(ok, label, detail=""):
+    """Print the outcome of a condition the helpers above don't cover."""
+    print(f"  [{'ok' if ok else 'FAIL'}] {label}")
+    if not ok and detail:
+        print(f"         {detail}")
+    return ok
+
+
 def fixture_syntax_ellipsis_after_kwargs(src_root):
     """Real bug from figurl.md: `f(kw=1, ...)` raises SyntaxError."""
     md = _write_md(
@@ -3096,6 +3104,36 @@ def fixture_unparsed_source_files_fail(src_root):
         print(f"  [FAIL] a file that parses was reported: {results.failed!r}")
         return False
     return _assert_contains(results, "spyglass/bad.py", "unparsed source file fails")
+
+
+def fixture_every_python_fence_is_checked(src_root):
+    """A block counts as Python however its fence is written.
+
+    A block that is never closed runs to the end of the page, and is
+    reported as well as checked.
+    """
+    ok = True
+    for opening, closing in [
+        ("```python", "```"), ("```py", "```"), ("```Python", "```"),
+        ("``` python", "```"), ('```python title="x"', "```"),
+        ("~~~python", "~~~"), ("````python", "````"), ("```python", ""),
+    ]:
+        md = _write_md(
+            f"# Test\n\n{opening}\nElectrodeGroup().no_such_method()\n{closing}\n"
+        )
+        ok &= _assert_contains(
+            _run(v.check_methods, md, src_root), "no_such_method",
+            f"fence: {opening!r} ... {closing!r} is checked",
+        )
+    ok &= _assert_contains(
+        _run(v.check_python_syntax, md), "never closed", "fence: unclosed block"
+    )
+    text = "```text\n~~~\n```python\n```\n## Heading\n"
+    ok &= _expect(
+        v._strip_fenced_blocks(text) == "\n\n\n\n## Heading\n",
+        "fence: only a bare run of the same mark closes a block",
+    )
+    return ok
 
 
 FIXTURES = [f for name, f in list(globals().items()) if name.startswith("fixture_")]
