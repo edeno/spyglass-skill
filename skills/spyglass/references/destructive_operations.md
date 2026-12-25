@@ -20,44 +20,17 @@ Follow [Required workflow](#required-workflow) for anything that removes rows or
 
 Inspect, show, confirm, act, verify, in that order. Show and act belong in different messages, so the user has time to read.
 
-**1. Inspect.** Nothing here writes.
+**1. Inspect.** Nothing here writes. `preview_delete(target)` returns the rows that deleting `target` should remove, as `{table: keys}`. A plain `.delete()` can take others, so delete only through `checked_delete`. If the session runs on a machine without the skill, copy `scripts/safe_delete.py` there and append its folder instead; don't retype it.
 
 ```python
+import sys
+
 import datajoint as dj
-from datajoint.utils import get_master
 from spyglass.common import Session
 from spyglass.common.common_nwbfile import schema as nwb_schema
 
-
-def preview_delete(target):
-    """Find the rows target.delete() would remove, as {table: keys}. Only reads."""
-    conn = target.connection
-    for name in dj.list_schemas():      # include custom and colleagues' schemas
-        dj.Schema(name, create_schema=False, create_tables=False)
-    conn.dependencies.load(force=True)
-    found, todo = {}, [(target.full_table_name, target.fetch("KEY"))]
-    master = get_master(target.full_table_name)
-    if master:                          # Spyglass deletes a part from its master
-        start = dj.FreeTable(conn, master) & target.restriction
-        todo.append((master, start.fetch("KEY")))
-    while todo:
-        name, keys = todo.pop()
-        seen = found.setdefault(name, {})
-        new = {tuple(k.values()): k for k in keys if tuple(k.values()) not in seen}
-        if not new:
-            continue
-        seen.update(new)
-        table = dj.FreeTable(conn, name) & list(new.values())
-        for child, fk in table.children(as_objects=True, foreign_key_info=True):
-            renamed = {c: p for c, p in fk["attr_map"].items() if c != p}
-            rows = child & table.proj(**renamed)
-            todo.append((child.full_table_name, rows.fetch("KEY")))
-            master = get_master(child.full_table_name)
-            if master:                  # a part row takes its master, e.g. a merge entry
-                above = dj.FreeTable(conn, master) & rows.proj()
-                todo.append((master, above.fetch("KEY")))
-    return {name: list(rows.values()) for name, rows in found.items() if rows}
-
+sys.path.append("$SPYGLASS_SKILL_DIR/scripts")     # put the real path here
+from safe_delete import checked_delete, preview_delete
 
 target = Table() & key
 print("ignored key fields:", set(key) - set(target.heading.names))  # key is a dict; must be empty
@@ -101,60 +74,13 @@ for store in ("raw", "analysis"):
 
 **3. Confirm.** Wait for a clear yes to that specific call ("yes, delete", "go ahead"). Silence, hedging, or a bare "ok" with no sign the user read the preview is not confirmation; ask again and name the call.
 
-**4. Act.** Run the delete through this function, in the session that holds the approved `preview`. DataJoint's cascade can remove more or fewer rows than it should. This first checks that the approved rows are still the ones a delete would reach. After the cascade it compares the number removed from each table with the preview, and undoes everything if any differs. Only then does it ask `Commit deletes?`.
+**4. Act.** Run the delete through `checked_delete`, in the session that holds the approved `preview`. DataJoint's cascade can remove more or fewer rows than it should. This first checks that the approved rows are still the ones a delete would reach. After the cascade it checks that every previewed row is gone and that each table lost as many rows as previewed, and undoes everything if not. Only then does it ask `Commit deletes?`.
 
 ```python
-import logging
-import re
-from collections import Counter
-from unittest import mock
-
-from datajoint.utils import user_choice
-
-
-def checked_delete(target, preview, **options):
-    """Run target.delete(**options), but undo it unless it matches the preview."""
-    def as_sets(found):
-        return {name: {tuple(k.values()) for k in keys} for name, keys in found.items()}
-
-    if as_sets(preview_delete(target)) != as_sets(preview):
-        raise RuntimeError("Nothing was deleted. The rows changed since the preview.")
-    expected = Counter({name: len(keys) for name, keys in preview.items()})
-    removed, log = Counter(), logging.getLogger("datajoint")
-
-    class CountRows(logging.Handler):
-        def emit(self, record):
-            if record.getMessage() == "Nothing to delete.":
-                raise RuntimeError("Nothing was deleted. The target came up empty.")
-            if m := re.match(r"Deleting (\d+) rows from (.+)", record.getMessage()):
-                removed[m[2]] += int(m[1])
-
-    def compare_then_ask(*args, **kwargs):
-        wrong = [f"{name}: {removed[name]} rows, preview {expected[name]}"
-                 for name in expected | removed if removed[name] != expected[name]]
-        if wrong:
-            raise RuntimeError("Nothing was deleted. " + "; ".join(wrong))
-        return user_choice(*args, **kwargs)
-
-    counter, level = CountRows(), log.level
-    log.addHandler(counter)
-    log.setLevel("INFO")
-    try:
-        with mock.patch("datajoint.table.user_choice", compare_then_ask):
-            target.delete(safemode=True, **options)
-    finally:                            # also after Ctrl-C at the prompt
-        log.removeHandler(counter)
-        log.setLevel(level)
-        if target.connection.in_transaction:
-            target.connection.cancel_transaction()
-
-
 checked_delete(target, preview)
 ```
 
-It needs an interactive session; if yours isn't, give the user the code to run. Answering **"no" restores the rows, but the unused-file removal still runs**, so settle the file question before calling, not at the prompt. Files behind the restored rows are still referenced, so they stay; what goes is files that were already unused, possibly someone else's. If it stops with an error or Ctrl-C at the prompt, neither rows nor files are removed.
-
-If it stops with an error, nothing was deleted: see [If a checked delete stops](#if-a-checked-delete-stops).
+It needs an interactive session; if yours isn't, give the user the code to run. It returns only if the rows were deleted. Answering "no" raises `Nothing was deleted. The answer was no.`, and so does not run the unused-file removal; after "no" to a plain `.delete()`, that removal still runs. For any other error, see [If a checked delete stops](#if-a-checked-delete-stops).
 
 **5. Verify.**
 
@@ -167,18 +93,23 @@ print(len(Table() & neighbor_key))     # unchanged: something that should surviv
 
 ## If a checked delete stops
 
-Nothing was deleted. Don't switch to a plain `.delete()`, which would go through with the wrong rows:
+Two messages mean that rows may be gone. Look before doing anything else:
+
+- **`The delete failed after you answered yes`**: the rows were probably deleted and the file removal was cut short. Count the previewed rows, tell the user, and don't run it again blindly.
+- **`The delete never asked for confirmation`**: the target was empty, or its table has a `.delete()` of its own. Count the target's rows. For a merge entry without a source, see the end of [Merge tables reached more than once](#merge-tables-reached-more-than-once).
+
+After any other error, nothing was deleted. Don't switch to a plain `.delete()`, which would go through with the wrong rows:
 
 - **`The rows changed since the preview`**: someone added, removed or replaced rows. Preview again and show the new result.
+- **`This connection has an open transaction`**: usually a plain `.delete()` that was interrupted at its prompt. Before anything else, run `dj.conn().cancel_transaction()`, which restores its rows; creating a new schema in that session would commit the delete. Then preview again. If the user opened the transaction, ask first: cancelling loses their unsaved writes.
+- **`Options not allowed`**: only `force_permission`, `force_masters` and `force_parts` are passed on. `transaction=False`, which some DataJoint errors suggest, would delete with no comparison and no prompt.
+- **`previewed rows not removed`**: the counts match but the rows don't. Treat it like the next two.
 - **Fewer rows in a merge table** such as `decoding_output`, and in what depends on it: the delete reached that table more than once. See [Merge tables reached more than once](#merge-tables-reached-more-than-once).
 - **More rows in a custom table**: a DataJoint bug with renamed key fields, such as `-> Event.proj(other_event="event_id")`. Delete that table's previewed rows first, `CustomTable() & preview[CustomTable.full_table_name]`, as its own previewed and confirmed step.
 - **`Exceeded maximum number of delete attempts.`, `The target came up empty`, or more rows in the target itself**: the target is restricted by another table, by a field outside its primary key, or by `dj.Top`. Use `target = Table() & target.fetch("KEY")` and preview again.
 - **`TypeError: ... unexpected keyword argument`**: the target is a merge table or one of its parts. See [Merge-table deletes](#merge-table-deletes).
 
-Two cases need care:
-
-- **A plain `.delete()` that was interrupted at its prompt is still open.** Creating a new schema in that session commits it. Run `dj.conn().cancel_transaction()` before anything else, which restores the rows.
-- **`RecordingRecompute.delete()` can't be checked this way.** It removes the attempt files once `Delete attempt files?` is answered "yes"; v1 then deletes the rows without another prompt or any comparison.
+**`RecordingRecompute.delete()` can't be checked this way.** It removes the attempt files once `Delete attempt files?` is answered "yes"; v1 then deletes the rows without another prompt or any comparison.
 
 ## Merge-table deletes
 
@@ -349,7 +280,7 @@ if new_keys:
 `update1()` is acceptable only when nothing downstream uses the row. Check first; if any other table is listed, insert a new row:
 
 ```python
-# preview_delete is defined in "Required workflow". It only reads.
+# Import preview_delete as in "Required workflow". It only reads.
 print(list(preview_delete(RippleParameters() & {"ripple_param_name": "default_trodes"})))
 # only the ripple_parameters table itself: nothing uses the row
 ```

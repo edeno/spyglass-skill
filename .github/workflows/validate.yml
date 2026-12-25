@@ -20,6 +20,15 @@ on:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    # Throwaway server for tests/test_safe_delete.py. The image has a health
+    # check, so the steps start once it accepts connections.
+    services:
+      mysql:
+        image: datajoint/mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: tutorial
+        ports:
+          - 3306:3306
     # GITHUB_TOKEN needs issues:write so the drift-detection step can
     # open/update an issue on scheduled-run failures. Everything else
     # only needs the default read scope.
@@ -80,6 +89,12 @@ jobs:
         run: |
           pip install pytest packaging
           pytest -q tests/test_scrub_dj_config.py tests/test_verify_spyglass_env.py
+
+      - name: Delete-helper tests (MySQL)
+        working-directory: spyglass-skill
+        env:
+          SAFE_DELETE_MYSQL: 127.0.0.1:3306
+        run: pytest -q -W ignore::DeprecationWarning tests/test_safe_delete.py
 
       - name: JSON sanity check
         working-directory: spyglass-skill

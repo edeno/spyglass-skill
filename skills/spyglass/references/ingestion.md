@@ -104,11 +104,11 @@ Re-ingesting means deleting the `Nwbfile` row first. That cascades to everything
 
 2. **Show** the user the counts and files, and say that sorting, curation, and decoding results for the session will be lost.
 3. **Wait for a clear yes** to this specific call.
-4. **Run it.** `checked_delete` is defined in that workflow. If it stops, nothing was deleted; follow the advice there.
+4. **Run it.** `checked_delete` is imported in that workflow. If it raises an error, don't go on to `insert_sessions`; see [If a checked delete stops](destructive_operations.md#if-a-checked-delete-stops).
 
     ```python
     checked_delete(target, preview)
-    # only after the delete was committed:
+    # reached only if the delete was committed:
     sgi.insert_sessions("my_session.nwb")
     ```
 

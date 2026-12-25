@@ -15,7 +15,7 @@ How to check a Spyglass fact: which tool answers which question, how to avoid in
 
 `code_graph.py` reads source and needs no database. `db_graph.py` reads the live database and blocks writes through DataJoint. Run both as `python "$SPYGLASS_SKILL_DIR/scripts/<name>.py" <subcommand>`.
 
-`code_graph.py` needs to know where the source is: add `--src <dir>` after the subcommand, or set `SPYGLASS_SRC=<dir>` in front of `python`. `<dir>` is the folder that contains `spyglass/`: `src` in a checkout, `site-packages` for a pip install. To find the installed one without importing Spyglass:
+`code_graph.py` needs to know where the source is: add `--src <dir>` after the subcommand. `<dir>` is the folder that contains `spyglass/`: `src` in a checkout, `site-packages` for a pip install. To find the installed one without importing Spyglass:
 
 ```bash
 python -c "import importlib.util as u, os; print(os.path.dirname(os.path.dirname(u.find_spec('spyglass').origin)))"
