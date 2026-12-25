@@ -101,7 +101,7 @@ Two messages mean that rows may be gone. Look before doing anything else:
 After any other error, nothing was deleted. Don't switch to a plain `.delete()`, which would go through with the wrong rows:
 
 - **`The rows changed since the preview`**: someone added, removed or replaced rows. Preview again and show the new result.
-- **`This connection has an open transaction`**: usually a plain `.delete()` that was interrupted at its prompt. Run `dj.conn().cancel_transaction()`, which restores its rows, and preview again. If the user opened the transaction, ask first: cancelling loses their unsaved writes.
+- **`This connection has an open transaction`**: usually a plain `.delete()` that was interrupted at its prompt. Before anything else, run `dj.conn().cancel_transaction()`, which restores its rows; creating a new schema in that session would commit the delete. Then preview again. If the user opened the transaction, ask first: cancelling loses their unsaved writes.
 - **`Options not allowed`**: only `force_permission`, `force_masters` and `force_parts` are passed on. `transaction=False`, which some DataJoint errors suggest, would delete with no comparison and no prompt.
 - **`previewed rows not removed`**: the counts match but the rows don't. Treat it like the next two.
 - **Fewer rows in a merge table** such as `decoding_output`, and in what depends on it: the delete reached that table more than once. See [Merge tables reached more than once](#merge-tables-reached-more-than-once).
@@ -109,10 +109,7 @@ After any other error, nothing was deleted. Don't switch to a plain `.delete()`,
 - **`Exceeded maximum number of delete attempts.`, `The target came up empty`, or more rows in the target itself**: the target is restricted by another table, by a field outside its primary key, or by `dj.Top`. Use `target = Table() & target.fetch("KEY")` and preview again.
 - **`TypeError: ... unexpected keyword argument`**: the target is a merge table or one of its parts. See [Merge-table deletes](#merge-table-deletes).
 
-Two cases need care:
-
-- **A plain `.delete()` that was interrupted at its prompt is still open.** Creating a new schema in that session commits it. Run `dj.conn().cancel_transaction()` before anything else, which restores the rows.
-- **`RecordingRecompute.delete()` can't be checked this way.** It removes the attempt files once `Delete attempt files?` is answered "yes"; v1 then deletes the rows without another prompt or any comparison.
+**`RecordingRecompute.delete()` can't be checked this way.** It removes the attempt files once `Delete attempt files?` is answered "yes"; v1 then deletes the rows without another prompt or any comparison.
 
 ## Merge-table deletes
 
