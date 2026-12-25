@@ -13,16 +13,15 @@ command, because the target and the approved preview are live objects:
 The full workflow is in references/destructive_operations.md.
 
 Needs Python 3.9+ and DataJoint 0.14.x. ``checked_delete`` relies on two
-internals of ``datajoint/table.py``: the ``Deleting N rows from ...`` log
-message and the ``user_choice`` prompt. If either changes, it stops with an
-error and nothing is deleted.
+internals of ``datajoint/table.py``: ``Table.delete`` removes rows through
+``delete_quick`` and asks through ``user_choice``. If either changes, it stops
+with an error and nothing is deleted.
 """
 
 from __future__ import annotations
 
-import logging
-import re
 from collections import Counter
+from functools import cache
 from unittest import mock
 
 import datajoint as dj
@@ -50,13 +49,15 @@ def preview_delete(target) -> dict[str, list[dict]]:
         affected rows are left out.
     """
     conn = target.connection
-    for name in dj.list_schemas(conn):  # include custom and colleagues' schemas
+    # Include custom and colleagues' schemas.
+    for name in set(dj.list_schemas(conn)) - set(conn.schemas):
         dj.Schema(name, connection=conn, create_schema=False, create_tables=False)
     conn.dependencies.load(force=True)
+    free_table = cache(lambda name: dj.FreeTable(conn, name))  # headings are slow to load
     found, todo = {}, [(target.full_table_name, target.fetch("KEY"))]
     master = get_master(target.full_table_name)
     if master:  # Spyglass deletes a part from its master
-        start = dj.FreeTable(conn, master) & target.restriction
+        start = free_table(master) & target.restriction
         todo.append((master, start.fetch("KEY")))
     while todo:
         name, keys = todo.pop()
@@ -65,14 +66,14 @@ def preview_delete(target) -> dict[str, list[dict]]:
         if not new:
             continue
         seen.update(new)
-        table = dj.FreeTable(conn, name) & list(new.values())
-        for child, fk in table.children(as_objects=True, foreign_key_info=True):
+        table = free_table(name) & list(new.values())
+        for child, fk in table.children(foreign_key_info=True):
             renamed = {c: p for c, p in fk["attr_map"].items() if c != p}
-            rows = child & table.proj(**renamed)
-            todo.append((child.full_table_name, rows.fetch("KEY")))
-            master = get_master(child.full_table_name)
+            rows = free_table(child) & table.proj(**renamed)
+            todo.append((child, rows.fetch("KEY")))
+            master = get_master(child)
             if master:  # a part row takes its master, e.g. a merge entry
-                above = dj.FreeTable(conn, master) & rows.proj()
+                above = free_table(master) & rows.proj()
                 todo.append((master, above.fetch("KEY")))
     return {name: list(rows.values()) for name, rows in found.items() if rows}
 
@@ -126,15 +127,18 @@ def checked_delete(target, preview: dict[str, list[dict]], **options) -> None:
     if as_sets(preview_delete(target)) != as_sets(preview):
         raise RuntimeError("Nothing was deleted. The rows changed since the preview.")
     expected = Counter({name: len(keys) for name, keys in preview.items()})
-    removed, log = Counter(), logging.getLogger("datajoint")
-    answer = None
+    removed, first, answer = Counter(), None, None
+    delete_quick = dj.Table.delete_quick
 
-    class CountRows(logging.Handler):
-        def emit(self, record):
-            if record.getMessage() == "Nothing to delete.":
-                raise RuntimeError("Nothing was deleted. The target came up empty.")
-            if m := re.match(r"Deleting (\d+) rows from (.+)", record.getMessage()):
-                removed[m[2]] += int(m[1])
+    def delete_and_count(table, get_count=False):
+        nonlocal first
+        if first is None:  # the target, or its master if the target is a part
+            first = table
+        count = delete_quick(table, get_count=True)
+        removed[table.full_table_name] += count
+        if table is first and count == 0:  # DataJoint would end without asking
+            raise RuntimeError("Nothing was deleted. The target came up empty.")
+        return count
 
     def compare_then_ask(*args, **kwargs):
         nonlocal answer
@@ -156,17 +160,11 @@ def checked_delete(target, preview: dict[str, list[dict]], **options) -> None:
             raise RuntimeError("Nothing was deleted. The answer was no.")
         return answer
 
-    counter, level = CountRows(), log.level
-    log.addHandler(counter)
-    log.setLevel("INFO")
+    counting = mock.patch.object(dj.Table, "delete_quick", delete_and_count)
+    asking = mock.patch("datajoint.table.user_choice", compare_then_ask)
     try:
-        with mock.patch("datajoint.table.user_choice", compare_then_ask):
+        with counting, asking:
             target.delete(safemode=True, **options)
-        if answer is None:
-            raise RuntimeError(
-                "The delete never asked for confirmation, so nothing was compared. "
-                "The target may be empty. Check whether its rows are still there."
-            )
     except BaseException as error:
         if answer == "yes":
             raise RuntimeError(
@@ -175,7 +173,10 @@ def checked_delete(target, preview: dict[str, list[dict]], **options) -> None:
             ) from error
         raise
     finally:  # also after Ctrl-C at the prompt
-        log.removeHandler(counter)
-        log.setLevel(level)
         if conn.in_transaction:
             conn.cancel_transaction()
+    if answer is None:
+        raise RuntimeError(
+            "The delete never asked for confirmation, so nothing was compared. "
+            "The target may be empty. Check whether its rows are still there."
+        )

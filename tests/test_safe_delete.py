@@ -8,7 +8,7 @@ Use a throwaway server: the fixture refuses one that already holds schemas.
         -p 127.0.0.1:3399:3306 datajoint/mysql:8.0
     # wait until `docker ps` shows (healthy)
     SAFE_DELETE_MYSQL=127.0.0.1:3399 \
-        uvx --with "datajoint>=0.14.5,<2" --with "setuptools<81" pytest tests/test_safe_delete.py
+        uvx --with "datajoint>=0.14.5,<2" pytest tests/test_safe_delete.py
     docker stop safe-delete-test
 
 Without SAFE_DELETE_MYSQL every test is skipped, or fails if CI is set.
@@ -20,11 +20,12 @@ one below the other, live in a schema this session hasn't loaded.
 
 from __future__ import annotations
 
-import logging
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -45,9 +46,7 @@ def dj():
     """DataJoint, connected to the throwaway server."""
     import datajoint as dj
 
-    host, port = SERVER.split(":")
-    dj.config["database.host"] = host
-    dj.config["database.port"] = int(port)
+    dj.config["database.host"] = SERVER
     dj.config["database.user"] = "root"
     dj.config["database.password"] = "tutorial"
     dj.config["database.use_tls"] = None
@@ -152,7 +151,6 @@ def _declare(dj):
 
 @pytest.fixture
 def tables(dj):
-    logging.getLogger("datajoint").setLevel("WARNING")  # checked_delete has to raise it
     tables = _declare(dj)
     # Forget the second schema, as in a session that never imported it.
     conn = dj.conn()
@@ -188,16 +186,26 @@ def answer(monkeypatch, helpers):
 
 def _contents(tables):
     """Every row of every table, as {table name: set of keys}."""
+    parts = {"Output.SortA": tables.Output.SortA, "Output.SortB": tables.Output.SortB}
     return {
         name: {tuple(row.values()) for row in table.fetch("KEY")}
-        for name, table in {
-            "Session": tables.Session(), "SortA": tables.SortA(), "SortB": tables.SortB(),
-            "Output": tables.Output(), "Output.SortA": tables.Output.SortA(),
-            "Output.SortB": tables.Output.SortB(), "Decode": tables.Decode(),
-            "Custom": tables.Custom(), "Report": tables.Report(),
-            "Event": tables.Event(), "Pair": tables.Pair(),
-        }.items()
+        for name, table in {**vars(tables), **parts}.items()
     }
+
+
+@pytest.fixture
+def nothing_deleted(tables, answer):
+    """Expect an error before the prompt, with every row still there."""
+
+    @contextmanager
+    def check(match, error=RuntimeError):
+        prompts, before = answer("yes"), _contents(tables)
+        with pytest.raises(error, match=match) as caught:
+            yield caught
+        assert prompts == []
+        assert _contents(tables) == before
+
+    return check
 
 
 def _like_spyglass(tables, cleanup):
@@ -211,11 +219,6 @@ def _like_spyglass(tables, cleanup):
             cleanup()  # removes unused files, lab-wide
 
     return Session
-
-
-def _connect(dj, user, password):
-    host, port = SERVER.split(":")
-    return dj.Connection(host, user, password, port=int(port))
 
 
 def _counts(preview):
@@ -263,7 +266,7 @@ def test_preview_of_no_rows_is_empty(helpers, tables):
 
 
 def test_preview_uses_the_connection_of_the_target(dj, helpers, tables):
-    conn = _connect(dj, "root", "tutorial")
+    conn = dj.Connection(SERVER, "root", "tutorial")
     target = dj.FreeTable(conn, tables.Session.full_table_name) & {"session": "one"}
     assert _counts(helpers.preview_delete(target))["sd_other.report"] == 1
 
@@ -339,14 +342,10 @@ def test_error_after_the_commit_says_rows_may_be_gone(helpers, tables, answer, e
 @pytest.mark.parametrize(
     "option", [{"transaction": False}, {"safemode": False}, {"dry_run": True}, {"force": True}]
 )
-def test_options_that_would_bypass_the_check_are_refused(helpers, tables, answer, option):
-    prompts = answer("yes")
-    before = _contents(tables)
+def test_options_that_would_bypass_the_check_are_refused(helpers, tables, nothing_deleted, option):
     target = tables.Event & {"name": "x", "event_id": 1}
-    with pytest.raises(ValueError, match=f"Nothing was deleted.*{next(iter(option))}"):
+    with nothing_deleted(f"Nothing was deleted.*{next(iter(option))}", ValueError):
         helpers.checked_delete(target, helpers.preview_delete(target), **SPYGLASS, **option)
-    assert prompts == []
-    assert _contents(tables) == before
 
 
 def test_open_transaction_is_refused_and_kept(dj, helpers, tables, answer):
@@ -364,34 +363,25 @@ def test_open_transaction_is_refused_and_kept(dj, helpers, tables, answer):
     assert _contents(tables)["Session"] == {("one",), ("two",), ("both",), ("mine",)}
 
 
-def test_rows_changed_since_the_preview(helpers, tables, answer):
-    prompts = answer("yes")
+def test_rows_changed_since_the_preview(helpers, tables, nothing_deleted):
     target = tables.Session & {"session": "one"}
     preview = helpers.preview_delete(target)
     tables.Output.insert1((5, "SortA"))
     tables.Output.SortA.insert1((5, "one"))
-    before = _contents(tables)
-    with pytest.raises(RuntimeError, match="The rows changed since the preview"):
+    with nothing_deleted("The rows changed since the preview"):
         helpers.checked_delete(target, preview, **SPYGLASS)
-    assert prompts == []
-    assert _contents(tables) == before
 
 
-def test_rows_gone_since_the_preview(helpers, tables, answer):
-    prompts = answer("yes")
+def test_rows_gone_since_the_preview(helpers, tables, nothing_deleted):
     target = tables.Session & {"session": "one"}
     preview = helpers.preview_delete(target)
     (tables.Report & {"merge_id": 1}).delete_quick()
-    before = _contents(tables)
-    with pytest.raises(RuntimeError, match="The rows changed since the preview"):
+    with nothing_deleted("The rows changed since the preview"):
         helpers.checked_delete(target, preview, **SPYGLASS)
-    assert prompts == []
-    assert _contents(tables) == before
 
 
-def test_a_replaced_row_counts_as_changed(helpers, tables, answer):
+def test_a_replaced_row_counts_as_changed(helpers, tables, nothing_deleted):
     """Same number of rows, different row."""
-    answer("yes")
     target = tables.Decode & "merge_id < 2"
     preview = helpers.preview_delete(target)
     tables.Report.delete_quick()
@@ -401,21 +391,15 @@ def test_a_replaced_row_counts_as_changed(helpers, tables, answer):
     tables.Decode.insert1((0,))
     tables.Custom.insert1((0,))
     tables.Report.insert1((0,))
-    before = _contents(tables)
-    with pytest.raises(RuntimeError, match="The rows changed since the preview"):
+    with nothing_deleted("The rows changed since the preview"):
         helpers.checked_delete(target, preview, **SPYGLASS)
-    assert _contents(tables) == before
 
 
-def test_merge_table_reached_twice_is_undone(helpers, tables, answer):
+def test_merge_table_reached_twice_is_undone(helpers, tables, nothing_deleted):
     """DataJoint would leave merge entry 3 or 4 behind (docs/upstream-spyglass-bugs.md #38)."""
-    prompts = answer("yes")
-    before = _contents(tables)
     target = tables.Session & {"session": "both"}
-    with pytest.raises(RuntimeError, match=r"`sd`.`output`: 1 rows, preview 2"):
+    with nothing_deleted(r"`sd`.`output`: 1 rows, preview 2"):
         helpers.checked_delete(target, helpers.preview_delete(target), **SPYGLASS)
-    assert prompts == []
-    assert _contents(tables) == before
 
 
 def test_merge_table_reached_twice_can_be_deleted_by_source(helpers, tables, answer):
@@ -435,46 +419,38 @@ def test_merge_table_reached_twice_can_be_deleted_by_source(helpers, tables, ans
     assert after["Output"] == after["Decode"] == after["Report"] == {(1,), (2,)}
 
 
-def test_extra_rows_from_a_renamed_key_are_undone(helpers, tables, answer):
+def test_extra_rows_from_a_renamed_key_are_undone(helpers, tables, nothing_deleted):
     """DataJoint would take all six pairs, not two (docs/upstream-spyglass-bugs.md #37)."""
-    prompts = answer("yes")
-    before = _contents(tables)
     target = tables.Event & {"name": "x", "event_id": 1}
-    with pytest.raises(RuntimeError, match=r"`sd`.`pair`: 6 rows, preview 2"):
+    with nothing_deleted(r"`sd`.`pair`: 6 rows, preview 2"):
         helpers.checked_delete(target, helpers.preview_delete(target), **SPYGLASS)
-    assert prompts == []
-    assert _contents(tables) == before
 
 
-def test_unrecognized_log_message_is_undone(dj, helpers, tables, answer, monkeypatch):
-    """If DataJoint rewords "Deleting N rows from", no row is counted."""
-    prompts = answer("yes")
-    before = _contents(tables)
+def test_rows_removed_another_way_are_undone(dj, helpers, tables, nothing_deleted, monkeypatch):
+    """If DataJoint's cascade stops using delete_quick, no row is counted."""
     target = tables.Session & {"session": "one"}
     preview = helpers.preview_delete(target)
-    log = logging.getLogger("datajoint")
-    reworded = SimpleNamespace(info=lambda m: log.info(m.replace("Deleting", "Removed")))
-    monkeypatch.setattr(dj.table, "logger", reworded)
-    with pytest.raises(RuntimeError, match="`sd`.`session`: 0 rows, preview 1"):
+    delete_quick = dj.Table.delete_quick
+
+    def delete(self, **kwargs):
+        with mock.patch.object(dj.Table, "delete_quick", delete_quick):  # not the counter
+            return dj.Table.delete(self, **kwargs)
+
+    monkeypatch.setattr(tables.Session, "delete", delete)
+    with nothing_deleted("`sd`.`session`: 0 rows, preview 1"):
         helpers.checked_delete(target, preview, **SPYGLASS)
-    assert prompts == []
-    assert _contents(tables) == before
 
 
-def test_table_missing_from_the_preview_is_undone(helpers, tables, answer, monkeypatch):
-    prompts = answer("yes")
-    before = _contents(tables)
+def test_table_missing_from_the_preview_is_undone(helpers, tables, nothing_deleted, monkeypatch):
     target = tables.Session & {"session": "one"}
     preview = helpers.preview_delete(target)
     del preview[tables.Report.full_table_name]
     monkeypatch.setattr(helpers, "preview_delete", lambda target: preview)
-    with pytest.raises(RuntimeError, match="`sd_other`.`report`: 1 rows, preview 0"):
+    with nothing_deleted("`sd_other`.`report`: 1 rows, preview 0"):
         helpers.checked_delete(target, preview, **SPYGLASS)
-    assert prompts == []
-    assert _contents(tables) == before
 
 
-def test_row_linked_twice_to_the_target(dj, helpers, tables, answer):
+def test_row_linked_twice_to_the_target(dj, helpers, tables, nothing_deleted):
     """One interval used for encoding in one decode and for decoding in another."""
     schema = dj.Schema("sd")
 
@@ -504,18 +480,16 @@ def test_row_linked_twice_to_the_target(dj, helpers, tables, answer):
     Run.insert([(1, 2), (3, 1)])
     Merge.insert([(1,), (2,)])
     Merge.Run.insert([(1, 1, 2), (2, 3, 1)])
-    prompts = answer("yes")
     target = Interval & {"i": 1}
     preview = helpers.preview_delete(target)
     assert {tuple(k.values()) for k in preview[Run.full_table_name]} == {(1, 2), (3, 1)}
-    with pytest.raises(RuntimeError, match="`sd`.`merge`: 1 rows, preview 2") as caught:
+    with nothing_deleted("`sd`.`merge`: 1 rows, preview 2") as caught:
         helpers.checked_delete(target, preview, **SPYGLASS)
     assert "`run`" not in str(caught.value)  # removed in two passes, counted together
-    assert prompts == []
     assert len(Interval()) == 3 and len(Run()) == len(Merge()) == 2
 
 
-def test_wrong_rows_with_the_right_count_are_undone(dj, helpers, tables, answer):
+def test_wrong_rows_with_the_right_count_are_undone(dj, helpers, tables, nothing_deleted):
     """Both DataJoint bugs at once: one merge entry too few and one too many."""
     schema = dj.Schema("sd")
 
@@ -548,48 +522,39 @@ def test_wrong_rows_with_the_right_count_are_undone(dj, helpers, tables, answer)
     Mix.insert([(1,), (2,), (3,)])
     Mix.A.insert([(1, "x", 1), (3, "x", 3), (2, "y", 9)])
     Mix.B.insert([(2, "x", 1)])
-    prompts = answer("yes")
     target = Epoch & {"name": "x", "eid": 1}
     preview = helpers.preview_delete(target)
-    with pytest.raises(RuntimeError, match="Nothing was deleted"):
+    with nothing_deleted("Nothing was deleted"):
         helpers.checked_delete(target, preview, **SPYGLASS)
-    assert prompts == []
     assert set(Mix.fetch("mid")) == {1, 2, 3}
 
 
-def test_rows_in_a_schema_the_account_cannot_see(dj, helpers, tables, answer):
-    root, prompts = dj.conn(), answer("yes")
-    before = _contents(tables)
+def test_rows_in_a_schema_the_account_cannot_see(dj, helpers, tables, nothing_deleted):
+    root = dj.conn()
     root.query("CREATE USER 'limited'@'%%' IDENTIFIED BY 'limited'")
     try:
         root.query("GRANT ALL ON `sd`.* TO 'limited'@'%%'")
-        conn = _connect(dj, "limited", "limited")
+        conn = dj.Connection(SERVER, "limited", "limited")
         target = dj.FreeTable(conn, tables.Session.full_table_name) & {"session": "one"}
         preview = helpers.preview_delete(target)
         assert "sd_other.custom" not in _counts(preview)
-        with pytest.raises(dj.DataJointError):
+        with nothing_deleted("Cascading deletes failed", dj.DataJointError):
             helpers.checked_delete(target, preview, **SPYGLASS)
     finally:
         root.query("DROP USER 'limited'@'%%'")
-    assert prompts == []
-    assert _contents(tables) == before
 
 
-def test_empty_target_is_an_error(helpers, tables, answer):
-    prompts = answer("yes")
+def test_empty_target_is_an_error(helpers, tables, nothing_deleted):
     target = tables.Session & {"session": "none"}
-    with pytest.raises(RuntimeError, match="The target came up empty"):
+    with nothing_deleted("The target came up empty"):
         helpers.checked_delete(target, {}, **SPYGLASS)
-    assert prompts == []
 
 
-def test_delete_that_never_asks_is_an_error(helpers, tables, answer):
+def test_delete_that_never_asks_is_an_error(helpers, tables, nothing_deleted):
     """Spyglass returns early when the target is empty."""
-    prompts = answer("yes")
     target = _like_spyglass(tables, lambda: None) & {"session": "none"}
-    with pytest.raises(RuntimeError, match="never asked"):
+    with nothing_deleted("never asked"):
         helpers.checked_delete(target, {})
-    assert prompts == []
 
 
 @pytest.mark.parametrize("reply", [KeyboardInterrupt(), EOFError()])
@@ -597,14 +562,13 @@ def test_interrupted_prompt_restores_everything(dj, helpers, tables, answer, rep
     """Ctrl-C, or a session with no terminal."""
     answer(reply)
     before = _contents(tables)
-    log = logging.getLogger("datajoint")
-    state = (log.level, list(log.handlers), dj.table.user_choice)
+    state = (dj.Table.delete_quick, dj.table.user_choice)
     target = tables.Session & {"session": "one"}
     with pytest.raises(type(reply)):
         helpers.checked_delete(target, helpers.preview_delete(target), **SPYGLASS)
     assert not dj.conn().in_transaction
     assert _contents(tables) == before
-    assert (log.level, list(log.handlers), dj.table.user_choice) == state
+    assert (dj.Table.delete_quick, dj.table.user_choice) == state
 
 
 def test_safemode_off_still_asks(dj, helpers, tables, answer):
